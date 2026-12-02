@@ -4,7 +4,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="LocalSend-inspired zero-internet Linux (Wayland/PipeWire) to Android TV screen mirroring"
 arch=('x86_64')
-url="https://github.com/local/localcast"
+url="https://github.com/oguzkaganeren/linux-local-cast"
 license=('MIT')
 depends=(
   'gstreamer'
