@@ -1,6 +1,6 @@
 # Maintainer: LocalCast Contributors
 pkgname=localcast
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 pkgdesc="LocalSend-inspired zero-internet Linux (Wayland/PipeWire) to Android TV screen mirroring"
 arch=('x86_64')
