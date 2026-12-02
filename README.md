@@ -25,22 +25,35 @@
 
 ---
 
-## 1. Linux (CachyOS / Arch) Setup & Build
+## 1. Linux (CachyOS / Arch) Installation & Build
 
-### Dependencies
+### Option A: Install from AUR (Recommended)
+LocalCast is available on the AUR as [`localcast-bin`](https://aur.archlinux.org/packages/localcast-bin) (pre-built binary with all required GStreamer/PipeWire dependencies):
+
+```bash
+yay -S localcast-bin
+# or
+paru -S localcast-bin
+```
+
+*(Optional: install `android-tools` if you want one-click ADB APK installation to your Android TV: `sudo pacman -S android-tools`.)*
+
+### Option B: Build from Source
+
+#### Dependencies
 Most packages are already installed on CachyOS. To install any missing dependencies (including `android-tools` if you want one-click ADB APK installation):
 ```bash
 sudo pacman -S rust gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-plugin-pipewire xdg-desktop-portal android-tools
 ```
 
-### Build & Run
+#### Build & Run
 ```bash
 cd linux-sender
 cargo build --release
 ./target/release/localcast
 ```
 
-### Optional: Install as a Native Arch / CachyOS Package
+#### Optional: Install Locally via `PKGBUILD`
 ```bash
 cd packaging/arch
 makepkg -si
