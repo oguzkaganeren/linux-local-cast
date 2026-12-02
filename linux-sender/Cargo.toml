@@ -1,6 +1,6 @@
 [package]
 name = "localcast"
-version = "0.1.0"
+version = "1.0.1"
 edition = "2021"
 description = "LocalSend-inspired zero-internet Linux (Wayland/PipeWire) to Android TV screen mirroring"
 license = "MIT"
