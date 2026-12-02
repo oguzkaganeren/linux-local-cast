@@ -1,6 +1,8 @@
 [Desktop Entry]
 Name=LocalCast
-Comment=Yerel ağ üzerinden Android TV ekran yansıtma
+Comment=Cast your Linux screen to Android TV over local network
+Comment[tr]=Yerel ağ üzerinden Android TV ekran yansıtma
+Comment[de]=Linux-Bildschirm über das lokale Netzwerk auf Android TV spiegeln
 Exec=/usr/bin/localcast
 Icon=video-display
 Terminal=false
