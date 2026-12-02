@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- TV frame -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M28,33 L80,33 C82.2,33 84,34.8 84,37 L84,67 C84,69.2 82.2,71 80,71 L28,71 C25.8,71 24,69.2 24,67 L24,37 C24,34.8 25.8,33 28,33 Z"
+        android:strokeWidth="4.5"
+        android:strokeColor="#F8FAFC"
+        android:strokeLineJoin="round" />
+
+    <!-- TV stand -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43,78 L65,78 M54,71 L54,78"
+        android:strokeWidth="4.5"
+        android:strokeColor="#94A3B8"
+        android:strokeLineCap="round" />
+
+    <!-- Cast signal dot -->
+    <path
+        android:fillColor="#2DD4BF"
+        android:pathData="M34,62 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0" />
+
+    <!-- Cast inner arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,53 A11,11 0 0,1 45,64"
+        android:strokeWidth="3.8"
+        android:strokeColor="#2DD4BF"
+        android:strokeLineCap="round" />
+
+    <!-- Cast outer arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,44 A20,20 0 0,1 54,64"
+        android:strokeWidth="3.8"
+        android:strokeColor="#14B8A6"
+        android:strokeLineCap="round" />
+</vector>
