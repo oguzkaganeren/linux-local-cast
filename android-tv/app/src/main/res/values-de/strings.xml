@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">LocalCast TV</string>
+    <string name="waiting_title">Bereit zum Spiegeln</string>
+    <string name="waiting_subtitle">Öffnen Sie LocalCast auf Ihrem PC und wählen Sie diesen TV aus.</string>
+    <string name="hint_back">Drücken Sie während der Übertragung ZURÜCK auf der Fernbedienung zum Beenden.</string>
+    <string name="no_network">Kein Netzwerk</string>
+</resources>

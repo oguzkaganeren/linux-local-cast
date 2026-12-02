@@ -1,0 +1,153 @@
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
+
+pub const DISCOVERY_PORT: u16 = 53318;
+pub const STREAM_PORT: u16 = 53320;
+pub const MULTICAST_ADDR: &str = "224.0.0.167";
+pub const PROTOCOL_VERSION: u32 = 1;
+
+pub const FRAME_TYPE_VIDEO: u8 = 0x01;
+pub const FRAME_TYPE_AUDIO: u8 = 0x02;
+#[allow(dead_code)]
+pub const FRAME_TYPE_PING: u8 = 0x03;
+pub const FRAME_TYPE_STOP: u8 = 0x04;
+
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB safety cap
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveryProbe {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub version: u32,
+}
+
+impl DiscoveryProbe {
+    pub fn new() -> Self {
+        Self {
+            msg_type: "localcast_discover".to_string(),
+            version: PROTOCOL_VERSION,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceiverBeacon {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub version: u32,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_stream_port")]
+    pub stream_port: u16,
+    #[serde(default = "default_width")]
+    pub width: u32,
+    #[serde(default = "default_height")]
+    pub height: u32,
+}
+
+fn default_stream_port() -> u16 {
+    STREAM_PORT
+}
+fn default_width() -> u32 {
+    1920
+}
+fn default_height() -> u32 {
+    1080
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartHandshake {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub version: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub video_codec: String,
+    pub audio_enabled: bool,
+    pub audio_sample_rate: u32,
+    pub audio_channels: u32,
+    pub audio_format: String,
+    pub sender_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeReply {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Write a single framed packet: [type: u8][pts_us: u64 BE][len: u32 BE][payload]
+pub fn write_frame<W: Write>(
+    writer: &mut W,
+    frame_type: u8,
+    pts_us: u64,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut header = [0u8; 13];
+    header[0] = frame_type;
+    header[1..9].copy_from_slice(&pts_us.to_be_bytes());
+    header[9..13].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    writer.write_all(&header)?;
+    if !payload.is_empty() {
+        writer.write_all(payload)?;
+    }
+    Ok(())
+}
+
+/// Read a single framed packet. Returns (frame_type, pts_us, payload).
+pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(u8, u64, Vec<u8>)> {
+    let mut header = [0u8; 13];
+    reader.read_exact(&mut header)?;
+    let frame_type = header[0];
+    let pts_us = u64::from_be_bytes(header[1..9].try_into().unwrap());
+    let len = u32::from_be_bytes(header[9..13].try_into().unwrap()) as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Frame payload too large: {} bytes", len),
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut payload)?;
+    }
+    Ok((frame_type, pts_us, payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn frame_roundtrip_video_and_audio() {
+        let mut buf = Vec::new();
+        let video_payload = vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x1e];
+        let audio_payload = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        write_frame(&mut buf, FRAME_TYPE_VIDEO, 123_456, &video_payload).unwrap();
+        write_frame(&mut buf, FRAME_TYPE_AUDIO, 125_000, &audio_payload).unwrap();
+        write_frame(&mut buf, FRAME_TYPE_STOP, 0, &[]).unwrap();
+
+        let mut cursor = Cursor::new(buf);
+        let (t1, p1, d1) = read_frame(&mut cursor).unwrap();
+        assert_eq!(t1, FRAME_TYPE_VIDEO);
+        assert_eq!(p1, 123_456);
+        assert_eq!(d1, video_payload);
+
+        let (t2, p2, d2) = read_frame(&mut cursor).unwrap();
+        assert_eq!(t2, FRAME_TYPE_AUDIO);
+        assert_eq!(p2, 125_000);
+        assert_eq!(d2, audio_payload);
+
+        let (t3, p3, d3) = read_frame(&mut cursor).unwrap();
+        assert_eq!(t3, FRAME_TYPE_STOP);
+        assert_eq!(p3, 0);
+        assert!(d3.is_empty());
+    }
+}

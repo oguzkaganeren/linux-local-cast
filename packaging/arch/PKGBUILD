@@ -1,0 +1,30 @@
+# Maintainer: LocalCast Contributors
+pkgname=localcast
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="LocalSend-inspired zero-internet Linux (Wayland/PipeWire) to Android TV screen mirroring"
+arch=('x86_64')
+url="https://github.com/local/localcast"
+license=('MIT')
+depends=(
+  'gstreamer'
+  'gst-plugins-base'
+  'gst-plugins-good'
+  'gst-plugins-bad'
+  'gst-plugins-ugly'
+  'gst-plugin-pipewire'
+  'xdg-desktop-portal'
+  'libpulse'
+)
+makedepends=('cargo' 'rust')
+
+build() {
+  cd "$startdir/../../linux-sender"
+  cargo build --release --locked 2>/dev/null || cargo build --release
+}
+
+package() {
+  cd "$startdir/../../linux-sender"
+  install -Dm755 "target/release/localcast" "$pkgdir/usr/bin/localcast"
+  install -Dm644 "$startdir/localcast.desktop" "$pkgdir/usr/share/applications/localcast.desktop"
+}

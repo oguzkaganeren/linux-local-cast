@@ -1,0 +1,28 @@
+[package]
+name = "localcast"
+version = "0.1.0"
+edition = "2021"
+description = "LocalSend-inspired zero-internet Linux (Wayland/PipeWire) to Android TV screen mirroring"
+license = "MIT"
+
+[dependencies]
+gpui = "0.2.2"
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+ashpd = { version = "0.9", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.5", features = ["all"] }
+hostname = "0.4"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[patch.crates-io]
+xattr = { path = "patches/xattr" }

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=LocalCast
+Comment=Yerel ağ üzerinden Android TV ekran yansıtma
+Exec=/usr/bin/localcast
+Icon=video-display
+Terminal=false
+Type=Application
+Categories=AudioVideo;Network;Utility;
+Keywords=mirror;cast;tv;screen;wayland;localsend;

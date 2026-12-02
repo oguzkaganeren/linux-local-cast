@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">LocalCast TV</string>
+    <string name="waiting_title">Ready to Cast</string>
+    <string name="waiting_subtitle">Open LocalCast on your PC and select this TV.</string>
+    <string name="hint_back">Press BACK on your remote during casting to stop.</string>
+    <string name="no_network">No network</string>
+</resources>

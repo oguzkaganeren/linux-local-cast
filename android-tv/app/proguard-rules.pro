@@ -1,0 +1,1 @@
+# LocalCast TV ProGuard rules

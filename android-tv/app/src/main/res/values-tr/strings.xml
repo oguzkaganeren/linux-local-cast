@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">LocalCast TV</string>
+    <string name="waiting_title">Yayına Hazır</string>
+    <string name="waiting_subtitle">Bilgisayarınızdan LocalCast uygulamasını açıp bu TV\'yi seçin.</string>
+    <string name="hint_back">Yayın sırasında çıkmak için kumandadan GERİ tuşuna basın.</string>
+    <string name="no_network">Ağ bulunamadı</string>
+</resources>

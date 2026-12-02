@@ -1,0 +1,27 @@
+# Rust / Cargo
+/linux-sender/target/
+**/*.rs.bk
+
+# Android / Gradle
+/android-tv/.gradle/
+/android-tv/build/
+/android-tv/app/build/
+/android-tv/local.properties
+/android-tv/.idea/
+/android-tv/.kotlin/
+*.iml
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Arch Linux packaging artifacts
+/packaging/arch/pkg/
+/packaging/arch/src/
+*.pkg.tar.zst
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+*~
