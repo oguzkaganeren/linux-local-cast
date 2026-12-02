@@ -1,11 +1,13 @@
-# Maintainer: LocalCast Contributors
-pkgname=localcast
+# Maintainer: Oguz Kagan Eren <oguzkaganeren@gmail.com>
+pkgname=localcast-bin
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="LocalSend-inspired zero-internet Linux (Wayland/PipeWire) to Android TV screen mirroring"
 arch=('x86_64')
 url="https://github.com/oguzkaganeren/linux-local-cast"
 license=('MIT')
+provides=('localcast')
+conflicts=('localcast')
 depends=(
   'gstreamer'
   'gst-plugins-base'
@@ -16,15 +18,13 @@ depends=(
   'xdg-desktop-portal'
   'libpulse'
 )
-makedepends=('cargo' 'rust')
-
-build() {
-  cd "$startdir/../../linux-sender"
-  cargo build --release --locked 2>/dev/null || cargo build --release
-}
+optdepends=(
+  'android-tools: Install Android TV APK over network via ADB'
+)
+source=("https://github.com/oguzkaganeren/linux-local-cast/releases/download/v${pkgver}/localcast-v${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
 
 package() {
-  cd "$startdir/../../linux-sender"
-  install -Dm755 "target/release/localcast" "$pkgdir/usr/bin/localcast"
-  install -Dm644 "$startdir/localcast.desktop" "$pkgdir/usr/share/applications/localcast.desktop"
+  install -Dm755 "$srcdir/localcast" "$pkgdir/usr/bin/localcast"
+  install -Dm644 "$srcdir/localcast.desktop" "$pkgdir/usr/share/applications/localcast.desktop"
 }
