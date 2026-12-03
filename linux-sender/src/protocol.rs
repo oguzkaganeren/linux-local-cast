@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 pub const DISCOVERY_PORT: u16 = 53318;
 pub const STREAM_PORT: u16 = 53320;
@@ -8,11 +8,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 pub const FRAME_TYPE_VIDEO: u8 = 0x01;
 pub const FRAME_TYPE_AUDIO: u8 = 0x02;
-#[allow(dead_code)]
 pub const FRAME_TYPE_PING: u8 = 0x03;
 pub const FRAME_TYPE_STOP: u8 = 0x04;
 
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB safety cap
+pub const MAX_AUDIO_FRAME_SIZE: usize = 256 * 1024; // 256 KiB cap for PCM audio chunks
+pub const MAX_HANDSHAKE_LINE_SIZE: u64 = 16 * 1024; // 16 KiB cap for JSON handshake line
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryProbe {
@@ -81,6 +82,19 @@ pub struct HandshakeReply {
     pub reason: Option<String>,
 }
 
+/// Read a single UTF-8 line capped at `max_bytes` to prevent unbounded memory allocation.
+pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: u64) -> io::Result<String> {
+    let mut line = String::new();
+    let n = reader.take(max_bytes + 1).read_line(&mut line)?;
+    if n as u64 > max_bytes && !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Handshake line exceeded {} bytes", max_bytes),
+        ));
+    }
+    Ok(line)
+}
+
 /// Write a single framed packet: [type: u8][pts_us: u64 BE][len: u32 BE][payload]
 pub fn write_frame<W: Write>(
     writer: &mut W,
@@ -88,6 +102,17 @@ pub fn write_frame<W: Write>(
     pts_us: u64,
     payload: &[u8],
 ) -> io::Result<()> {
+    let max_size = if frame_type == FRAME_TYPE_AUDIO {
+        MAX_AUDIO_FRAME_SIZE
+    } else {
+        MAX_FRAME_SIZE
+    };
+    if payload.len() > max_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Frame payload too large: {} bytes", payload.len()),
+        ));
+    }
     let mut header = [0u8; 13];
     header[0] = frame_type;
     header[1..9].copy_from_slice(&pts_us.to_be_bytes());
@@ -106,7 +131,12 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(u8, u64, Vec<u8>)> {
     let frame_type = header[0];
     let pts_us = u64::from_be_bytes(header[1..9].try_into().unwrap());
     let len = u32::from_be_bytes(header[9..13].try_into().unwrap()) as usize;
-    if len > MAX_FRAME_SIZE {
+    let max_size = if frame_type == FRAME_TYPE_AUDIO {
+        MAX_AUDIO_FRAME_SIZE
+    } else {
+        MAX_FRAME_SIZE
+    };
+    if len > max_size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Frame payload too large: {} bytes", len),
@@ -149,5 +179,23 @@ mod tests {
         assert_eq!(t3, FRAME_TYPE_STOP);
         assert_eq!(p3, 0);
         assert!(d3.is_empty());
+    }
+
+    #[test]
+    fn rejects_oversized_audio_frame_and_handshake_line() {
+        let mut buf = Vec::new();
+        let big_audio = vec![0u8; MAX_AUDIO_FRAME_SIZE + 1];
+        assert!(write_frame(&mut buf, FRAME_TYPE_AUDIO, 0, &big_audio).is_err());
+
+        let long_line = "a".repeat(MAX_HANDSHAKE_LINE_SIZE as usize + 10);
+        let mut reader = std::io::BufReader::new(long_line.as_bytes());
+        assert!(read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_SIZE).is_err());
+
+        let ok_line = "{\"type\":\"ok\"}\n";
+        let mut ok_reader = std::io::BufReader::new(ok_line.as_bytes());
+        assert_eq!(
+            read_bounded_line(&mut ok_reader, MAX_HANDSHAKE_LINE_SIZE).unwrap(),
+            ok_line
+        );
     }
 }

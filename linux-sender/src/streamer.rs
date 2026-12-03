@@ -2,13 +2,13 @@ use crate::audio::get_default_audio_monitor;
 use crate::i18n::{StreamError, StreamState};
 use crate::portal::request_screen_cast;
 use crate::protocol::{
-    write_frame, HandshakeReply, StartHandshake, FRAME_TYPE_AUDIO, FRAME_TYPE_STOP,
-    FRAME_TYPE_VIDEO, PROTOCOL_VERSION,
+    read_bounded_line, write_frame, HandshakeReply, StartHandshake, FRAME_TYPE_AUDIO,
+    FRAME_TYPE_PING, FRAME_TYPE_STOP, FRAME_TYPE_VIDEO, MAX_HANDSHAKE_LINE_SIZE, PROTOCOL_VERSION,
 };
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::net::TcpStream;
 use std::os::fd::IntoRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -347,11 +347,9 @@ fn run_with_portal_cast(
         .flush()
         .map_err(|e| StreamError::Internal(e.to_string()))?;
 
-    // Read JSON reply line
+    // Read JSON reply line (bounded to prevent unbounded allocation from a misbehaving peer)
     let mut reader = BufReader::new(stream);
-    let mut reply_line = String::new();
-    reader
-        .read_line(&mut reply_line)
+    let reply_line = read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_SIZE)
         .map_err(|e| StreamError::TvNoResponse(e.to_string()))?;
     let reply: HandshakeReply = serde_json::from_str(reply_line.trim())
         .map_err(|e| StreamError::TvInvalidResponse(e.to_string()))?;
@@ -371,18 +369,14 @@ fn run_with_portal_cast(
         config.fps,
     );
 
-    let pw_fd_for_gst = portal_cast
-        .pipewire_fd
-        .try_clone()
-        .map_err(|e| StreamError::PipeWireFdCloneFailed(e.to_string()))?
-        .into_raw_fd();
-
     // Note: Raw frame dropping happens BEFORE the encoder (`leaky=downstream`).
     // Post-encoder `video_sink` MUST use `drop=false` so encoded H.264 P-frames are never
     // dropped (which would corrupt the stream until the next IDR keyframe).
     // `profile=high` guarantees standard 4:2:0 output decodable by all Android TV hardware decoders.
+    // `fd` on `pipewiresrc` and `device` on `pulsesrc` are assigned programmatically after launch
+    // to prevent FD leaks on parse failure and avoid GStreamer pipeline string injection.
     let video_branch = format!(
-        "pipewiresrc fd={} path=\"{}\" do-timestamp=true keepalive-time=1000 ! \
+        "pipewiresrc name=pw_src path=\"{}\" do-timestamp=true keepalive-time=1000 ! \
          queue max-size-buffers=3 leaky=downstream ! \
          {} ! \
          queue max-size-buffers=2 leaky=downstream ! \
@@ -390,20 +384,17 @@ fn run_with_portal_cast(
          h264parse config-interval=-1 ! \
          video/x-h264,profile=high,stream-format=byte-stream,alignment=au ! \
          appsink name=video_sink sync=false drop=false max-buffers=8 emit-signals=false",
-        pw_fd_for_gst,
-        portal_cast.node_id,
-        preprocess_snippet,
-        enc_snippet
+        portal_cast.node_id, preprocess_snippet, enc_snippet
     );
 
-    let full_pipeline_desc = if let Some(ref mon) = audio_monitor {
+    let full_pipeline_desc = if audio_monitor.is_some() {
         format!(
-            "{}  pulsesrc device=\"{}\" buffer-time=20000 latency-time=10000 ! \
+            "{}  pulsesrc name=audio_src buffer-time=20000 latency-time=10000 ! \
              queue max-size-buffers=8 leaky=downstream ! \
              audioconvert ! audioresample ! \
              audio/x-raw,format=S16LE,rate=48000,channels=2 ! \
              appsink name=audio_sink sync=false drop=true max-buffers=8 emit-signals=false",
-            video_branch, mon
+            video_branch
         )
     } else {
         video_branch
@@ -415,6 +406,22 @@ fn run_with_portal_cast(
         .map_err(|e| StreamError::PipelineCreateFailed(e.to_string()))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| StreamError::Internal("Pipeline downcast failed".to_string()))?;
+
+    let pw_src = pipeline
+        .by_name("pw_src")
+        .ok_or_else(|| StreamError::Internal("pw_src element not found".to_string()))?;
+    let pw_fd_for_gst = portal_cast
+        .pipewire_fd
+        .try_clone()
+        .map_err(|e| StreamError::PipeWireFdCloneFailed(e.to_string()))?
+        .into_raw_fd();
+    pw_src.set_property("fd", pw_fd_for_gst);
+
+    if let Some(ref mon) = audio_monitor {
+        if let Some(audio_src) = pipeline.by_name("audio_src") {
+            audio_src.set_property("device", mon.as_str());
+        }
+    }
 
     let video_sink = pipeline
         .by_name("video_sink")
@@ -469,10 +476,13 @@ fn run_with_portal_cast(
                                 .map(|t| t.useconds())
                                 .unwrap_or_else(|| start_instant.elapsed().as_micros() as u64);
                             let data = map.as_slice();
-                            let write_res = {
-                                let mut w = v_writer.lock().unwrap();
-                                write_frame(&mut *w, FRAME_TYPE_VIDEO, pts_us, data)
-                                    .and_then(|_| w.flush())
+                            let write_res = match v_writer.lock() {
+                                Ok(mut w) => write_frame(&mut *w, FRAME_TYPE_VIDEO, pts_us, data)
+                                    .and_then(|_| w.flush()),
+                                Err(_) => Err(std::io::Error::new(
+                                    std::io::ErrorKind::Other,
+                                    "writer lock poisoned",
+                                )),
                             };
                             if let Err(e) = write_res {
                                 log::warn!("Video TCP write failed: {}", e);
@@ -514,10 +524,15 @@ fn run_with_portal_cast(
                                     .map(|t| t.useconds())
                                     .unwrap_or_else(|| start_instant.elapsed().as_micros() as u64);
                                 let data = map.as_slice();
-                                let write_res = {
-                                    let mut w = a_writer.lock().unwrap();
-                                    write_frame(&mut *w, FRAME_TYPE_AUDIO, pts_us, data)
-                                        .and_then(|_| w.flush())
+                                let write_res = match a_writer.lock() {
+                                    Ok(mut w) => {
+                                        write_frame(&mut *w, FRAME_TYPE_AUDIO, pts_us, data)
+                                            .and_then(|_| w.flush())
+                                    }
+                                    Err(_) => Err(std::io::Error::new(
+                                        std::io::ErrorKind::Other,
+                                        "writer lock poisoned",
+                                    )),
                                 };
                                 if let Err(e) = write_res {
                                     log::warn!("Audio TCP write failed: {}", e);
@@ -544,10 +559,22 @@ fn run_with_portal_cast(
     let mut applied_bitrate = config.bitrate_kbps;
     let bus = pipeline.bus().expect("Pipeline bus");
     let mut last_tick = Instant::now();
+    let mut last_ping = Instant::now();
     let mut last_bytes = 0u64;
     let mut pipeline_err: Option<String> = None;
 
     while !stop_flag.load(Ordering::SeqCst) {
+        // Send periodic keepalive ping so the receiver's read timeout stays alive on static screens
+        if last_ping.elapsed() >= Duration::from_secs(4) {
+            last_ping = Instant::now();
+            if let Ok(mut w) = shared_writer.lock() {
+                if let Err(e) = write_frame(&mut *w, FRAME_TYPE_PING, 0, &[]).and_then(|_| w.flush()) {
+                    log::warn!("Keepalive ping write failed: {}", e);
+                    stop_flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
         let desired_bitrate = live_bitrate_kbps.load(Ordering::Relaxed);
         if desired_bitrate != applied_bitrate {
             if let Some(ref enc) = vid_enc {

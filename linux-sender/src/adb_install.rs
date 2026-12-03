@@ -1,10 +1,11 @@
+use crate::discovery::get_local_ipv4_addrs;
 use crate::i18n::AdbStatus;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct AdbDevice {
@@ -23,28 +24,36 @@ pub struct AdbInstallState {
     pub is_error: bool,
 }
 
-/// Attempts to locate a prebuilt LocalCast TV APK relative to the executable or working directory.
+/// Attempts to locate a prebuilt LocalCast TV APK from trusted system or executable-relative paths
+/// (never from untrusted arbitrary current working directories).
 pub fn find_default_apk_path() -> String {
-    let candidates = [
-        "android-tv/app/build/outputs/apk/release/app-release.apk",
-        "android-tv/app/build/outputs/apk/debug/app-debug.apk",
-        "../android-tv/app/build/outputs/apk/release/app-release.apk",
-        "../android-tv/app/build/outputs/apk/debug/app-debug.apk",
-        "/usr/share/localcast/localcast-tv.apk",
-    ];
-    for c in candidates {
-        if Path::new(c).exists() {
-            return c.to_string();
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("/usr/share/localcast/localcast-tv.apk")];
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // Dev build: linux-sender/target/{debug,release}/localcast -> repo root
+            for ancestor in dir.ancestors().take(4) {
+                candidates.push(ancestor.join("android-tv/app/build/outputs/apk/release/app-release.apk"));
+                candidates.push(ancestor.join("android-tv/app/build/outputs/apk/debug/app-debug.apk"));
+            }
         }
     }
-    "../android-tv/app/build/outputs/apk/debug/app-debug.apk".to_string()
+
+    for c in candidates {
+        if c.is_file() {
+            if let Ok(canon) = std::fs::canonicalize(&c) {
+                return canon.to_string_lossy().to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 /// Scans local IPv4 /24 subnets in parallel for Android TVs listening on ADB TCP port 5555.
 /// Completes in ~300ms using non-blocking async TCP connect probes.
 pub fn scan_adb_tvs(state: Arc<Mutex<AdbInstallState>>) {
     {
-        let mut s = state.lock().unwrap();
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         if s.scanning {
             return;
         }
@@ -118,36 +127,16 @@ async fn scan_subnets_async() -> Vec<AdbDevice> {
     devices
 }
 
-fn get_local_ipv4_addrs() -> Vec<Ipv4Addr> {
-    let mut ips = Vec::new();
-    let Ok(output) = Command::new("ip").args(["-4", "-o", "addr", "show"]).output() else {
-        return ips;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        for w in tokens.windows(2) {
-            if w[0] == "inet" {
-                if let Some(ip_str) = w[1].split('/').next() {
-                    if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                        if !ip.is_loopback() && !ip.is_link_local() && !ips.contains(&ip) {
-                            ips.push(ip);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    ips
-}
-
 pub fn install_apk_over_adb(
     tv_ip: String,
     apk_path: String,
     state: Arc<Mutex<AdbInstallState>>,
 ) {
     {
-        let mut s = state.lock().unwrap();
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.in_progress {
+            return;
+        }
         s.in_progress = true;
         s.is_error = false;
         s.status = Some(AdbStatus::Connecting {
@@ -157,7 +146,7 @@ pub fn install_apk_over_adb(
 
     thread::spawn(move || {
         let result = run_adb_flow(&tv_ip, &apk_path, &state);
-        let mut s = state.lock().unwrap();
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         s.in_progress = false;
         match result {
             Ok(status) => {
@@ -191,24 +180,72 @@ fn find_adb_binary() -> Option<String> {
     None
 }
 
+fn parse_adb_target(tv_ip: &str) -> Result<String, String> {
+    let trimmed = tv_ip.trim();
+    if let Ok(addr) = trimmed.parse::<SocketAddrV4>() {
+        return Ok(addr.to_string());
+    }
+    if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+        return Ok(SocketAddrV4::new(ip, 5555).to_string());
+    }
+    Err(format!("Invalid IPv4 address: '{}'", trimmed))
+}
+
+fn run_command_with_timeout(
+    bin: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<Output> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let start = Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output();
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Command timed out after {}s", timeout.as_secs()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn run_adb_flow(
     tv_ip: &str,
     apk_path: &str,
     state: &Arc<Mutex<AdbInstallState>>,
 ) -> Result<AdbStatus, AdbStatus> {
-    if !Path::new(apk_path).exists() {
+    let target = parse_adb_target(tv_ip).map_err(|detail| AdbStatus::ConnectFailed {
+        target: tv_ip.to_string(),
+        detail,
+    })?;
+
+    let canon_apk = std::fs::canonicalize(apk_path).map_err(|_| AdbStatus::ApkNotFound {
+        apk_path: apk_path.to_string(),
+    })?;
+    let is_apk = canon_apk
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("apk"))
+        .unwrap_or(false);
+    if !canon_apk.is_file() || !is_apk {
         return Err(AdbStatus::ApkNotFound {
             apk_path: apk_path.to_string(),
         });
     }
+    let safe_apk_path = canon_apk.to_string_lossy().to_string();
 
     let adb_bin = find_adb_binary().ok_or(AdbStatus::AdbNotFound)?;
-
-    let target = if tv_ip.contains(':') {
-        tv_ip.to_string()
-    } else {
-        format!("{}:5555", tv_ip)
-    };
 
     update_status(
         state,
@@ -217,9 +254,7 @@ fn run_adb_flow(
         },
     );
 
-    let conn = Command::new(&adb_bin)
-        .args(["connect", &target])
-        .output()
+    let conn = run_command_with_timeout(&adb_bin, &["connect", &target], Duration::from_secs(15))
         .map_err(|e| AdbStatus::ConnectError {
             detail: e.to_string(),
         })?;
@@ -240,16 +275,18 @@ fn run_adb_flow(
     update_status(
         state,
         AdbStatus::InstallingApk {
-            apk_path: apk_path.to_string(),
+            apk_path: safe_apk_path.clone(),
         },
     );
 
-    let install = Command::new(&adb_bin)
-        .args(["-s", &target, "install", "-r", apk_path])
-        .output()
-        .map_err(|e| AdbStatus::InstallError {
-            detail: e.to_string(),
-        })?;
+    let install = run_command_with_timeout(
+        &adb_bin,
+        &["-s", &target, "install", "-r", &safe_apk_path],
+        Duration::from_secs(60),
+    )
+    .map_err(|e| AdbStatus::InstallError {
+        detail: e.to_string(),
+    })?;
     let inst_out = format!(
         "{}{}",
         String::from_utf8_lossy(&install.stdout),
@@ -261,8 +298,9 @@ fn run_adb_flow(
         });
     }
 
-    let _ = Command::new(&adb_bin)
-        .args([
+    let _ = run_command_with_timeout(
+        &adb_bin,
+        &[
             "-s",
             &target,
             "shell",
@@ -270,10 +308,28 @@ fn run_adb_flow(
             "start",
             "-n",
             "com.localcast.tv/.MainActivity",
-        ])
-        .output();
+        ],
+        Duration::from_secs(10),
+    );
 
     Ok(AdbStatus::InstalledAndLaunched {
         tv_ip: tv_ip.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adb_target_validation_blocks_flags_and_accepts_ipv4() {
+        assert_eq!(parse_adb_target("192.168.1.50").unwrap(), "192.168.1.50:5555");
+        assert_eq!(
+            parse_adb_target("192.168.1.50:5556").unwrap(),
+            "192.168.1.50:5556"
+        );
+        assert!(parse_adb_target("-H 1.2.3.4").is_err());
+        assert!(parse_adb_target("--help").is_err());
+        assert!(parse_adb_target("192.168.1.50;id").is_err());
+    }
 }

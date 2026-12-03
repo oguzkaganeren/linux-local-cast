@@ -33,7 +33,9 @@ interface StreamCallbacks {
 class StreamReceiver(private val callbacks: StreamCallbacks) {
     private val running = AtomicBoolean(false)
     private val sessionActive = AtomicBoolean(false)
+    @Volatile
     private var serverSocket: ServerSocket? = null
+    @Volatile
     private var activeClientSocket: Socket? = null
     private var serverThread: Thread? = null
 
@@ -81,19 +83,50 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
                     continue
                 }
 
+                if (!sessionActive.compareAndSet(false, true)) {
+                    // Reject concurrent sender immediately as documented in PROTOCOL.md
+                    Thread({
+                        try {
+                            client.soTimeout = 2_000
+                            sendJsonReply(client, "error", "Already receiving from another device")
+                        } catch (_: Exception) {
+                        } finally {
+                            try {
+                                client.close()
+                            } catch (_: Exception) {}
+                        }
+                    }, "LocalCast-RejectBusy").apply {
+                        isDaemon = true
+                        start()
+                    }
+                    continue
+                }
+
                 client.tcpNoDelay = true
                 try {
                     client.receiveBufferSize = 512 * 1024
                 } catch (_: Exception) {}
                 activeClientSocket = client
-                sessionActive.set(true)
-                handleClient(client)
-                activeClientSocket = null
-                sessionActive.set(false)
+                Thread({
+                    handleClient(client)
+                }, "LocalCast-Client").apply {
+                    isDaemon = true
+                    start()
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Server error: ${e.message}", e)
         }
+    }
+
+    private fun sendJsonReply(socket: Socket, type: String, reason: String? = null) {
+        val obj = JSONObject().put("type", type)
+        if (reason != null) {
+            obj.put("reason", reason)
+        }
+        val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
+        writer.write(obj.toString() + "\n")
+        writer.flush()
     }
 
     private fun createAndStartDecoder(hs: StartHandshake, surface: Surface): MediaCodec {
@@ -159,11 +192,15 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
         var drainThread: Thread? = null
         var audioThread: Thread? = null
         var stopReason = "Stream ended"
+        var streamStartedNotified = false
 
         try {
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
             } catch (_: Exception) {}
+
+            // Prevent Slowloris / stalled handshake from holding the session indefinitely
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
 
             val bufferedIn = BufferedInputStream(socket.getInputStream(), 512 * 1024)
             val handshakeLine = readUtf8Line(bufferedIn)
@@ -171,17 +208,21 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
                 return
             }
 
-            val hs = StartHandshake.fromJson(handshakeLine)
+            val hs = try {
+                StartHandshake.fromJson(handshakeLine)
+            } catch (e: Exception) {
+                Log.w(TAG, "Rejected invalid handshake: ${e.message}")
+                try {
+                    sendJsonReply(socket, "error", e.message ?: "Invalid handshake")
+                } catch (_: Exception) {}
+                return
+            }
             Log.i(TAG, "Handshake from ${hs.senderName}: ${hs.width}x${hs.height}@${hs.fps} audio=${hs.audioEnabled}")
 
-            // Reply OK immediately
-            val reply = JSONObject().put("type", "ok").toString() + "\n"
-            val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
-            writer.write(reply)
-            writer.flush()
-
-            // Switch UI to SurfaceView and wait briefly for surface if needed
+            // Switch UI to SurfaceView and prepare hardware decoder BEFORE replying OK,
+            // so initialization failures return a clean JSON error to the sender.
             callbacks.onStreamStarted(hs.senderName, hs.width, hs.height)
+            streamStartedNotified = true
             var surface: Surface? = null
             for (i in 0 until 40) {
                 surface = callbacks.getSurface()
@@ -190,11 +231,26 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
             }
             if (surface == null || !surface.isValid) {
                 stopReason = "Failed to prepare video surface"
+                try {
+                    sendJsonReply(socket, "error", stopReason)
+                } catch (_: Exception) {}
                 return
             }
 
             // Initialize hardware H.264 MediaCodec with progressive compatibility fallbacks
-            codec = createAndStartDecoder(hs, surface)
+            codec = try {
+                createAndStartDecoder(hs, surface)
+            } catch (e: Exception) {
+                stopReason = "Failed to initialize video decoder: ${e.message}"
+                try {
+                    sendJsonReply(socket, "error", stopReason)
+                } catch (_: Exception) {}
+                return
+            }
+
+            // Reply OK once surface and decoder are ready, then switch to active stream timeout
+            sendJsonReply(socket, "ok")
+            socket.soTimeout = STREAM_TIMEOUT_MS
 
             // Drain decoded frames to Surface on a dedicated high-priority thread
             // with adaptive VSync frame pacing (~16ms jitter buffer) so Wi-Fi bursts
@@ -378,11 +434,14 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
             stopReason = "Connection lost"
         } finally {
             sessionActive.set(false)
+            activeClientSocket = null
             try {
                 drainThread?.interrupt()
+                drainThread?.join(500)
             } catch (_: Exception) {}
             try {
                 audioThread?.interrupt()
+                audioThread?.join(500)
             } catch (_: Exception) {}
             try {
                 codec?.stop()
@@ -396,11 +455,15 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
                 socket.close()
             } catch (_: Exception) {}
 
-            callbacks.onStreamStopped(stopReason)
+            if (streamStartedNotified) {
+                callbacks.onStreamStopped(stopReason)
+            }
         }
     }
 
     companion object {
         private const val TAG = "LocalCastStream"
+        private const val HANDSHAKE_TIMEOUT_MS = 5_000
+        private const val STREAM_TIMEOUT_MS = 15_000
     }
 }

@@ -1,14 +1,14 @@
 use crate::protocol::{
-    read_frame, DiscoveryProbe, HandshakeReply, ReceiverBeacon, StartHandshake, DISCOVERY_PORT,
-    FRAME_TYPE_AUDIO, FRAME_TYPE_STOP, FRAME_TYPE_VIDEO, MULTICAST_ADDR, PROTOCOL_VERSION,
-    STREAM_PORT,
+    read_bounded_line, read_frame, DiscoveryProbe, HandshakeReply, ReceiverBeacon, StartHandshake,
+    DISCOVERY_PORT, FRAME_TYPE_AUDIO, FRAME_TYPE_STOP, FRAME_TYPE_VIDEO, MAX_HANDSHAKE_LINE_SIZE,
+    MULTICAST_ADDR, PROTOCOL_VERSION, STREAM_PORT,
 };
 use anyhow::Result;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::thread;
 use std::time::Duration;
@@ -112,12 +112,15 @@ fn run_udp_beacon() -> Result<()> {
 
 fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
     stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
 
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let line = read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_SIZE)?;
     let hs: StartHandshake = serde_json::from_str(line.trim())?;
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(15)))?;
     println!(
         "Handshake succeeded: {} -> {}x{}@{}fps | Audio: {}",
         hs.sender_name, hs.width, hs.height, hs.fps, hs.audio_enabled

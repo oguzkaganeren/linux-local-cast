@@ -95,9 +95,6 @@ impl LocalCastView {
         let focus_handle = cx.focus_handle();
         let adb_state = Arc::new(Mutex::new(AdbInstallState::default()));
 
-        // Start an initial ADB LAN scan in the background on startup
-        scan_adb_tvs(adb_state.clone());
-
         // Periodic UI refresh timer (120ms) for smooth spinners, live telemetry, discovery, and ADB scan results
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -116,8 +113,8 @@ impl LocalCastView {
                             view.adb_scan_until = None;
                         }
                     }
-                    if view.last_probe.elapsed() >= Duration::from_secs(2) {
-                        view.discovery.send_probe();
+                    if !view.is_streaming() && view.last_probe.elapsed() >= Duration::from_secs(2) {
+                        view.discovery.send_light_probe();
                         view.last_probe = Instant::now();
                     }
                     cx.notify();
@@ -137,7 +134,7 @@ impl LocalCastView {
             active_stream: None,
             spinner_tick: 0,
             tv_scan_until: Some(Instant::now() + Duration::from_millis(1200)),
-            adb_scan_until: Some(Instant::now() + Duration::from_millis(900)),
+            adb_scan_until: None,
             resolution: ResolutionPreset::Fhd1080,
             fps: 60,
             bitrate_mbps: 12,

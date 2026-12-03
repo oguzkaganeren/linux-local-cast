@@ -51,7 +51,8 @@ impl DiscoveryManager {
         mgr
     }
 
-    pub fn send_probe(&self) {
+    /// Sends broadcast/multicast/localhost probes without doing a 254-host unicast sweep.
+    pub fn send_light_probe(&self) {
         let Some(sock) = &self.probe_socket else {
             return;
         };
@@ -80,6 +81,18 @@ impl DiscoveryManager {
         for bcast_ip in get_interface_broadcast_addrs() {
             let _ = sock.send_to(&payload, SocketAddrV4::new(bcast_ip, DISCOVERY_PORT));
         }
+    }
+
+    /// Sends light probes plus a one-shot direct unicast UDP sweep across local physical /24 subnets.
+    /// Intended for startup and explicit user "Scan TVs" clicks.
+    pub fn send_probe(&self) {
+        self.send_light_probe();
+        let Some(sock) = &self.probe_socket else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_vec(&DiscoveryProbe::new()) else {
+            return;
+        };
 
         // 5. Direct unicast UDP sweep across local /24 subnets.
         //    Many Wi-Fi routers & Android TV chipsets drop UDP broadcast/multicast packets,
@@ -179,6 +192,26 @@ fn create_probe_socket() -> std::io::Result<UdpSocket> {
     Ok(std_sock)
 }
 
+/// Returns true for virtual, container, or VPN interfaces that should not be LAN-swept.
+fn is_virtual_interface(ifname: &str) -> bool {
+    const IGNORED_PREFIXES: &[&str] = &[
+        "lo",
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "wg",
+        "tailscale",
+        "tun",
+        "tap",
+        "cni",
+        "flannel",
+        "podman",
+        "zt",
+    ];
+    IGNORED_PREFIXES.iter().any(|p| ifname.starts_with(p))
+}
+
 /// Discovers IPv4 subnet broadcast addresses (e.g., 192.168.1.255) from `ip -4 -o addr show`.
 fn get_interface_broadcast_addrs() -> Vec<Ipv4Addr> {
     let mut addrs = Vec::new();
@@ -188,6 +221,11 @@ fn get_interface_broadcast_addrs() -> Vec<Ipv4Addr> {
     let text = String::from_utf8_lossy(&output.stdout);
     for line in text.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
+        if let Some(ifname) = tokens.get(1) {
+            if is_virtual_interface(ifname) {
+                continue;
+            }
+        }
         for w in tokens.windows(2) {
             if w[0] == "brd" {
                 if let Ok(ip) = w[1].parse::<Ipv4Addr>() {
@@ -201,7 +239,7 @@ fn get_interface_broadcast_addrs() -> Vec<Ipv4Addr> {
     addrs
 }
 
-fn get_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+pub(crate) fn get_local_ipv4_addrs() -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
     let Ok(output) = Command::new("ip").args(["-4", "-o", "addr", "show"]).output() else {
         return ips;
@@ -209,6 +247,11 @@ fn get_local_ipv4_addrs() -> Vec<Ipv4Addr> {
     let text = String::from_utf8_lossy(&output.stdout);
     for line in text.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
+        if let Some(ifname) = tokens.get(1) {
+            if is_virtual_interface(ifname) {
+                continue;
+            }
+        }
         for w in tokens.windows(2) {
             if w[0] == "inet" {
                 if let Some(ip_str) = w[1].split('/').next() {

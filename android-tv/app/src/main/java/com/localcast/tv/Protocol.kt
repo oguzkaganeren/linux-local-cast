@@ -16,6 +16,7 @@ object Protocol {
     const val FRAME_TYPE_STOP: Byte = 0x04
 
     const val MAX_FRAME_SIZE = 16 * 1024 * 1024 // 16 MiB
+    const val MAX_AUDIO_FRAME_SIZE = 256 * 1024 // 256 KiB cap for PCM audio chunks
 }
 
 data class StartHandshake(
@@ -33,14 +34,37 @@ data class StartHandshake(
             if (obj.optString("type") != "start") {
                 throw IOException("Unexpected handshake type: ${obj.optString("type")}")
             }
+            val width = obj.optInt("width", 1920)
+            val height = obj.optInt("height", 1080)
+            val fps = obj.optInt("fps", 60)
+            val audioEnabled = obj.optBoolean("audio_enabled", false)
+            val audioSampleRate = obj.optInt("audio_sample_rate", 48000)
+            val audioChannels = obj.optInt("audio_channels", 2)
+            val senderName = obj.optString("sender_name", "Linux PC").trim().take(128).ifEmpty { "Linux PC" }
+
+            if (width !in 160..7680 || height !in 120..4320) {
+                throw IOException("Unsupported video dimensions: ${width}x${height}")
+            }
+            if (fps !in 1..240) {
+                throw IOException("Unsupported frame rate: $fps")
+            }
+            if (audioEnabled) {
+                if (audioSampleRate !in 8000..192000) {
+                    throw IOException("Unsupported audio sample rate: $audioSampleRate")
+                }
+                if (audioChannels !in 1..2) {
+                    throw IOException("Unsupported audio channel count: $audioChannels")
+                }
+            }
+
             return StartHandshake(
-                width = obj.optInt("width", 1920),
-                height = obj.optInt("height", 1080),
-                fps = obj.optInt("fps", 60),
-                audioEnabled = obj.optBoolean("audio_enabled", false),
-                audioSampleRate = obj.optInt("audio_sample_rate", 48000),
-                audioChannels = obj.optInt("audio_channels", 2),
-                senderName = obj.optString("sender_name", "Linux PC")
+                width = width,
+                height = height,
+                fps = fps,
+                audioEnabled = audioEnabled,
+                audioSampleRate = audioSampleRate,
+                audioChannels = audioChannels,
+                senderName = senderName
             )
         }
     }
@@ -58,8 +82,13 @@ fun readMediaFrameInto(input: DataInputStream, out: ReusableMediaFrame) {
     val frameType = input.readByte()
     val ptsUs = input.readLong()
     val length = input.readInt()
-    if (length < 0 || length > Protocol.MAX_FRAME_SIZE) {
-        throw IOException("Invalid frame length: $length")
+    val maxAllowed = if (frameType == Protocol.FRAME_TYPE_AUDIO) {
+        Protocol.MAX_AUDIO_FRAME_SIZE
+    } else {
+        Protocol.MAX_FRAME_SIZE
+    }
+    if (length < 0 || length > maxAllowed) {
+        throw IOException("Invalid frame length: $length (max $maxAllowed)")
     }
     if (length > out.payload.size) {
         // Grow buffer cleanly to avoid repeated allocations on subsequent large frames
