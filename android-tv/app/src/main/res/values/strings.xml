@@ -4,4 +4,7 @@
     <string name="waiting_subtitle">Open LocalCast on your PC and select this TV.</string>
     <string name="hint_back">Press BACK on your remote during casting to stop.</string>
     <string name="no_network">No network</string>
+    <string name="download_pc_title">Get PC App</string>
+    <string name="download_pc_hint">Scan QR code to download LocalCast for Linux</string>
+    <string name="download_pc_qr_desc">QR code for LocalCast Linux releases download page</string>
 </resources>

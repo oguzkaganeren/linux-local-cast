@@ -19,80 +19,139 @@
         android:layout_height="match_parent"
         android:background="#0F1117"
         android:gravity="center"
-        android:orientation="vertical"
-        android:padding="48dp">
+        android:orientation="horizontal"
+        android:paddingHorizontal="56dp"
+        android:paddingVertical="36dp">
 
-        <ImageView
-            android:layout_width="96dp"
-            android:layout_height="96dp"
-            android:layout_marginBottom="12dp"
-            android:contentDescription="@string/app_name"
-            android:src="@drawable/ic_launcher_foreground" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="LocalCast TV"
-            android:textColor="#2DD4BF"
-            android:textSize="44sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/statusText"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="@string/waiting_title"
-            android:textColor="#FFFFFF"
-            android:textSize="26sp" />
-
-        <TextView
-            android:id="@+id/subtitleText"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:gravity="center"
-            android:text="@string/waiting_subtitle"
-            android:textColor="#94A3B8"
-            android:textSize="18sp" />
-
+        <!-- Left column: Branding, status, and TV network info -->
         <LinearLayout
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginTop="36dp"
-            android:background="#1E2430"
-            android:gravity="center"
+            android:layout_weight="1"
+            android:gravity="center_horizontal"
             android:orientation="vertical"
-            android:paddingHorizontal="36dp"
-            android:paddingVertical="20dp">
+            android:paddingEnd="36dp">
+
+            <ImageView
+                android:layout_width="80dp"
+                android:layout_height="80dp"
+                android:layout_marginBottom="10dp"
+                android:contentDescription="@string/app_name"
+                android:src="@drawable/ic_launcher_foreground" />
 
             <TextView
-                android:id="@+id/deviceNameText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Android TV"
-                android:textColor="#E2E8F0"
-                android:textSize="20sp"
+                android:text="LocalCast TV"
+                android:textColor="#2DD4BF"
+                android:textSize="40sp"
                 android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/ipAddressText"
+                android:id="@+id/statusText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="@string/waiting_title"
+                android:textColor="#FFFFFF"
+                android:textSize="24sp" />
+
+            <TextView
+                android:id="@+id/subtitleText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center"
+                android:text="@string/waiting_subtitle"
+                android:textColor="#94A3B8"
+                android:textSize="16sp" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="28dp"
+                android:background="@drawable/bg_tv_card"
+                android:gravity="center"
+                android:orientation="vertical"
+                android:paddingHorizontal="32dp"
+                android:paddingVertical="18dp">
+
+                <TextView
+                    android:id="@+id/deviceNameText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Android TV"
+                    android:textColor="#E2E8F0"
+                    android:textSize="19sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/ipAddressText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="IP: --"
+                    android:textColor="#2DD4BF"
+                    android:textSize="21sp"
+                    android:typeface="monospace" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="24dp"
+                android:gravity="center"
+                android:text="@string/hint_back"
+                android:textColor="#64748B"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+        <!-- Right column: PC App download QR code card -->
+        <LinearLayout
+            android:layout_width="276dp"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_tv_card"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:paddingHorizontal="24dp"
+            android:paddingVertical="22dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:text="@string/download_pc_title"
+                android:textColor="#E2E8F0"
+                android:textSize="18sp"
+                android:textStyle="bold" />
+
+            <ImageView
+                android:id="@+id/downloadQrImage"
+                android:layout_width="180dp"
+                android:layout_height="180dp"
+                android:layout_marginTop="14dp"
+                android:contentDescription="@string/download_pc_qr_desc"
+                android:src="@drawable/qr_download_pc" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:gravity="center"
+                android:text="@string/download_pc_hint"
+                android:textColor="#94A3B8"
+                android:textSize="13sp" />
+
+            <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="IP: --"
+                android:gravity="center"
+                android:text="github.com/oguzkaganeren/\nlinux-local-cast/releases"
                 android:textColor="#2DD4BF"
-                android:textSize="22sp"
+                android:textSize="11sp"
                 android:typeface="monospace" />
         </LinearLayout>
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="32dp"
-            android:text="@string/hint_back"
-            android:textColor="#64748B"
-            android:textSize="14sp" />
     </LinearLayout>
 
 </FrameLayout>

@@ -4,4 +4,7 @@
     <string name="waiting_subtitle">Bilgisayarınızdan LocalCast uygulamasını açıp bu TV\'yi seçin.</string>
     <string name="hint_back">Yayın sırasında çıkmak için kumandadan GERİ tuşuna basın.</string>
     <string name="no_network">Ağ bulunamadı</string>
+    <string name="download_pc_title">Bilgisayar Uygulaması</string>
+    <string name="download_pc_hint">Linux için LocalCast\'i indirmek üzere QR kodu okutun</string>
+    <string name="download_pc_qr_desc">LocalCast Linux indirme sayfası için QR kod</string>
 </resources>

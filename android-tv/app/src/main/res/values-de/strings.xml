@@ -4,4 +4,7 @@
     <string name="waiting_subtitle">Öffnen Sie LocalCast auf Ihrem PC und wählen Sie diesen TV aus.</string>
     <string name="hint_back">Drücken Sie während der Übertragung ZURÜCK auf der Fernbedienung zum Beenden.</string>
     <string name="no_network">Kein Netzwerk</string>
+    <string name="download_pc_title">PC-App herunterladen</string>
+    <string name="download_pc_hint">QR-Code scannen, um LocalCast für Linux herunterzuladen</string>
+    <string name="download_pc_qr_desc">QR-Code für die LocalCast Linux-Downloadseite</string>
 </resources>
