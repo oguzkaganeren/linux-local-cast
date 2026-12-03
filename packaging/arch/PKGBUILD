@@ -1,6 +1,6 @@
 # Maintainer: Oguz Kagan Eren <oguzkaganeren@gmail.com>
 pkgname=localcast-bin
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 pkgdesc="LocalSend-inspired zero-internet Linux (Wayland/PipeWire) to Android TV screen mirroring"
 arch=('x86_64')
@@ -22,7 +22,7 @@ optdepends=(
   'android-tools: Install Android TV APK over network via ADB'
 )
 source=("https://github.com/oguzkaganeren/linux-local-cast/releases/download/v${pkgver}/localcast-v${pkgver}-linux-x86_64.tar.gz")
-sha256sums=('ec0aa00faee9db9bfaf18c813eb2135aacdbe8cf813d473796ed36d8df535028')
+sha256sums=('2e3b464a23574136c5de73bd59370c59c5c0f5c040e59050d849ed877a7dcd63')
 
 package() {
   install -Dm755 "$srcdir/localcast" "$pkgdir/usr/bin/localcast"
