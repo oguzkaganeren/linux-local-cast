@@ -1,14 +1,14 @@
 use crate::audio::get_default_audio_monitor;
+use crate::i18n::{StreamError, StreamState};
 use crate::portal::request_screen_cast;
 use crate::protocol::{
     write_frame, HandshakeReply, StartHandshake, FRAME_TYPE_AUDIO, FRAME_TYPE_STOP,
     FRAME_TYPE_VIDEO, PROTOCOL_VERSION,
 };
-use anyhow::{anyhow, Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::TcpStream;
 use std::os::fd::IntoRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -54,13 +54,13 @@ pub struct StreamConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct StreamStats {
-    pub state: String,
+    pub state: StreamState,
     pub active_encoder: String,
     pub bytes_sent: u64,
     pub video_frames: u64,
     pub audio_chunks: u64,
     pub current_mbps: f64,
-    pub last_error: Option<String>,
+    pub last_error: Option<StreamError>,
 }
 
 pub struct ActiveStream {
@@ -76,7 +76,7 @@ impl ActiveStream {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Ok(mut s) = self.stats.lock() {
             if !self.finished_flag.load(Ordering::SeqCst) {
-                s.state = "Durduruluyor...".to_string();
+                s.state = StreamState::Stopping;
             }
         }
     }
@@ -116,20 +116,66 @@ pub fn detect_best_encoder(choice: EncoderChoice) -> &'static str {
     }
 }
 
-fn build_encoder_pipeline_snippet(encoder: &str, bitrate_kbps: u32, fps: u32) -> String {
+fn build_encoder_pipeline_snippet(
+    encoder: &str,
+    bitrate_kbps: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> String {
+    // 3-second GOP over reliable TCP eliminates 1-second keyframe quality pumping and Wi-Fi spikes
+    let gop = (fps.max(1) * 3).min(300);
     match encoder {
-        "nvh264enc" => format!(
-            "nvh264enc name=vid_enc preset=p4 tune=ultra-low-latency rc-mode=cbr zerolatency=true bframes=0 bitrate={} gop-size={} repeat-sequence-header=true",
-            bitrate_kbps, fps
-        ),
+        "nvh264enc" => {
+            let vbv_kbps = (bitrate_kbps / 2).max(1000);
+            // Use faster p3 preset above 1080p so 1440p/4K60 encoding never competes with GPU games
+            let preset = if width * height > 1920 * 1080 {
+                "p3"
+            } else {
+                "p4"
+            };
+            format!(
+                "nvh264enc name=vid_enc preset={} tune=ultra-low-latency rc-mode=cbr zerolatency=true bframes=0 bitrate={} vbv-buffer-size={} gop-size={} repeat-sequence-header=true spatial-aq=true",
+                preset, bitrate_kbps, vbv_kbps, gop
+            )
+        }
         "vah264enc" => format!(
-            "vah264enc name=vid_enc rate-control=cbr bitrate={} key-int-max={} b-frames=0 target-usage=7",
-            bitrate_kbps, fps
+            "vah264enc name=vid_enc rate-control=cbr bitrate={} cpb-size={} key-int-max={} b-frames=0 ref-frames=1 target-usage=4 cabac=true",
+            bitrate_kbps, bitrate_kbps, gop
         ),
         _ => format!(
-            "x264enc name=vid_enc tune=zerolatency speed-preset=ultrafast bitrate={} key-int-max={} bframes=0 byte-stream=true",
-            bitrate_kbps, fps
+            "x264enc name=vid_enc tune=zerolatency speed-preset=superfast bitrate={} vbv-buf-capacity=300 key-int-max={} bframes=0 byte-stream=true",
+            bitrate_kbps, gop
         ),
+    }
+}
+
+fn build_video_preprocess_snippet(encoder: &str, width: u32, height: u32, fps: u32) -> String {
+    // On Intel/AMD VA-API, use GPU-accelerated vapostproc + VAMemory for zero-copy scaling & NV12 conversion.
+    if encoder == "vah264enc" && gst::ElementFactory::find("vapostproc").is_some() {
+        format!(
+            "videorate drop-only=true max-rate={} ! \
+             vapostproc ! \
+             video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1",
+            fps, width, height, fps
+        )
+    } else if encoder == "nvh264enc" {
+        // NVENC natively accepts BGRx/BGRA/RGBA/RGBx and converts to 4:2:0 on GPU,
+        // allowing videoconvert to run in 0% CPU passthrough mode (huge win for 4K60 games!).
+        format!(
+            "videorate drop-only=true max-rate={} ! \
+             videoconvert n-threads=4 ! videoscale n-threads=4 method=1 ! \
+             video/x-raw,format={{BGRx,BGRA,RGBA,RGBx,NV12}},width={},height={},framerate={}/1",
+            fps, width, height, fps
+        )
+    } else {
+        // Multithreaded CPU conversion/scaling (4 threads avoids starving game threads)
+        format!(
+            "videorate drop-only=true max-rate={} ! \
+             videoconvert n-threads=4 ! videoscale n-threads=4 method=1 ! \
+             video/x-raw,format=NV12,width={},height={},framerate={}/1",
+            fps, width, height, fps
+        )
     }
 }
 
@@ -139,7 +185,7 @@ pub fn start_streaming(config: StreamConfig) -> ActiveStream {
     let live_bitrate_kbps = Arc::new(AtomicU32::new(config.bitrate_kbps));
     let live_audio_enabled = Arc::new(AtomicBool::new(config.audio_enabled));
     let stats = Arc::new(Mutex::new(StreamStats {
-        state: "Ekran seçimi bekleniyor...".to_string(),
+        state: StreamState::WaitingForScreenSelection,
         ..Default::default()
     }));
 
@@ -159,13 +205,13 @@ pub fn start_streaming(config: StreamConfig) -> ActiveStream {
         );
         stop_clone.store(true, Ordering::SeqCst);
         if let Err(e) = res {
-            log::error!("Streaming error: {:#}", e);
+            log::error!("Streaming error: {}", e);
             if let Ok(mut s) = stats_clone.lock() {
-                s.state = "Hata".to_string();
-                s.last_error = Some(format!("{:#}", e));
+                s.state = StreamState::Error;
+                s.last_error = Some(e);
             }
         } else if let Ok(mut s) = stats_clone.lock() {
-            s.state = "Durduruldu".to_string();
+            s.state = StreamState::Stopped;
         }
         // Mark finished ONLY after pipeline & portal session are completely closed
         finished_clone.store(true, Ordering::SeqCst);
@@ -180,9 +226,9 @@ pub fn start_streaming(config: StreamConfig) -> ActiveStream {
     }
 }
 
-fn set_state(stats: &Arc<Mutex<StreamStats>>, msg: impl Into<String>) {
+fn set_state(stats: &Arc<Mutex<StreamStats>>, state: StreamState) {
     if let Ok(mut s) = stats.lock() {
-        s.state = msg.into();
+        s.state = state;
     }
 }
 
@@ -212,7 +258,7 @@ fn run_stream_session(
     live_bitrate_kbps: Arc<AtomicU32>,
     live_audio_enabled: Arc<AtomicBool>,
     stats: Arc<Mutex<StreamStats>>,
-) -> Result<()> {
+) -> Result<(), StreamError> {
     // 1. Request Wayland ScreenCast via XDG Desktop Portal using the shared process-wide runtime.
     let rt = shared_tokio_rt();
 
@@ -237,28 +283,38 @@ fn run_with_portal_cast(
     live_audio_enabled: Arc<AtomicBool>,
     stats: Arc<Mutex<StreamStats>>,
     portal_cast: &crate::portal::PortalScreenCast,
-) -> Result<()> {
+) -> Result<(), StreamError> {
     if stop_flag.load(Ordering::SeqCst) {
         return Ok(());
     }
 
     // 2. Connect to Android TV Receiver over TCP
     let addr = format!("{}:{}", config.target_ip, config.target_port);
-    set_state(&stats, format!("TV'ye bağlanılıyor ({})...", addr));
+    set_state(&stats, StreamState::Connecting { addr: addr.clone() });
 
-    let stream = TcpStream::connect_timeout(
-        &addr.parse().context("Geçersiz IP/Port")?,
-        Duration::from_secs(5),
-    )
-    .with_context(|| format!("{} adresine bağlanılamadı", addr))?;
-    stream.set_nodelay(true)?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let sock_addr = addr
+        .parse()
+        .map_err(|e: std::net::AddrParseError| StreamError::InvalidAddress(e.to_string()))?;
+    let stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5)).map_err(|e| {
+        StreamError::ConnectFailed {
+            addr: addr.clone(),
+            detail: e.to_string(),
+        }
+    })?;
+    stream
+        .set_nodelay(true)
+        .map_err(|e| StreamError::Internal(e.to_string()))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| StreamError::Internal(e.to_string()))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| StreamError::Internal(e.to_string()))?;
 
     let sender_name = hostname::get()
         .ok()
         .and_then(|h| h.into_string().ok())
-        .unwrap_or_else(|| "CachyOS-Linux".to_string());
+        .unwrap_or_else(|| "Linux".to_string());
 
     // Always attach audio monitor if available so user can mute/unmute live during streaming
     let audio_monitor = get_default_audio_monitor();
@@ -278,60 +334,75 @@ fn run_with_portal_cast(
         sender_name,
     };
 
-    let mut writer_stream = stream.try_clone()?;
-    let handshake_line = format!("{}\n", serde_json::to_string(&handshake)?);
-    writer_stream.write_all(handshake_line.as_bytes())?;
-    writer_stream.flush()?;
+    let mut writer_stream = stream
+        .try_clone()
+        .map_err(|e| StreamError::Internal(e.to_string()))?;
+    let handshake_json = serde_json::to_string(&handshake)
+        .map_err(|e| StreamError::Internal(e.to_string()))?;
+    let handshake_line = format!("{}\n", handshake_json);
+    writer_stream
+        .write_all(handshake_line.as_bytes())
+        .map_err(|e| StreamError::Internal(e.to_string()))?;
+    writer_stream
+        .flush()
+        .map_err(|e| StreamError::Internal(e.to_string()))?;
 
     // Read JSON reply line
     let mut reader = BufReader::new(stream);
     let mut reply_line = String::new();
     reader
         .read_line(&mut reply_line)
-        .context("TV yanıt vermedi")?;
-    let reply: HandshakeReply =
-        serde_json::from_str(reply_line.trim()).context("TV geçersiz yanıt gönderdi")?;
+        .map_err(|e| StreamError::TvNoResponse(e.to_string()))?;
+    let reply: HandshakeReply = serde_json::from_str(reply_line.trim())
+        .map_err(|e| StreamError::TvInvalidResponse(e.to_string()))?;
     if reply.msg_type != "ok" {
-        return Err(anyhow!(
-            "TV bağlantıyı reddetti: {}",
-            reply.reason.unwrap_or_else(|| "Bilinmeyen hata".to_string())
-        ));
+        return Err(StreamError::TvRejected(reply.reason));
     }
 
     // 3. Build GStreamer Pipeline
     let encoder_name = detect_best_encoder(config.encoder);
-    let enc_snippet = build_encoder_pipeline_snippet(encoder_name, config.bitrate_kbps, config.fps);
+    let preprocess_snippet =
+        build_video_preprocess_snippet(encoder_name, config.width, config.height, config.fps);
+    let enc_snippet = build_encoder_pipeline_snippet(
+        encoder_name,
+        config.bitrate_kbps,
+        config.width,
+        config.height,
+        config.fps,
+    );
 
     let pw_fd_for_gst = portal_cast
         .pipewire_fd
         .try_clone()
-        .context("PipeWire fd kopyalanamadı")?
+        .map_err(|e| StreamError::PipeWireFdCloneFailed(e.to_string()))?
         .into_raw_fd();
 
+    // Note: Raw frame dropping happens BEFORE the encoder (`leaky=downstream`).
+    // Post-encoder `video_sink` MUST use `drop=false` so encoded H.264 P-frames are never
+    // dropped (which would corrupt the stream until the next IDR keyframe).
+    // `profile=high` guarantees standard 4:2:0 output decodable by all Android TV hardware decoders.
     let video_branch = format!(
         "pipewiresrc fd={} path=\"{}\" do-timestamp=true keepalive-time=1000 ! \
+         queue max-size-buffers=3 leaky=downstream ! \
+         {} ! \
          queue max-size-buffers=2 leaky=downstream ! \
-         videorate ! videoconvert ! videoscale ! \
-         video/x-raw,format=NV12,width={},height={},framerate={}/1 ! \
          {} ! \
          h264parse config-interval=-1 ! \
-         video/x-h264,stream-format=byte-stream,alignment=au ! \
-         appsink name=video_sink sync=false drop=true max-buffers=2 emit-signals=false",
+         video/x-h264,profile=high,stream-format=byte-stream,alignment=au ! \
+         appsink name=video_sink sync=false drop=false max-buffers=8 emit-signals=false",
         pw_fd_for_gst,
         portal_cast.node_id,
-        config.width,
-        config.height,
-        config.fps,
+        preprocess_snippet,
         enc_snippet
     );
 
     let full_pipeline_desc = if let Some(ref mon) = audio_monitor {
         format!(
             "{}  pulsesrc device=\"{}\" buffer-time=20000 latency-time=10000 ! \
-             queue max-size-buffers=4 leaky=downstream ! \
+             queue max-size-buffers=8 leaky=downstream ! \
              audioconvert ! audioresample ! \
              audio/x-raw,format=S16LE,rate=48000,channels=2 ! \
-             appsink name=audio_sink sync=false drop=true max-buffers=4 emit-signals=false",
+             appsink name=audio_sink sync=false drop=true max-buffers=8 emit-signals=false",
             video_branch, mon
         )
     } else {
@@ -341,15 +412,15 @@ fn run_with_portal_cast(
     log::info!("Starting GStreamer pipeline: {}", full_pipeline_desc);
 
     let pipeline = gst::parse::launch(&full_pipeline_desc)
-        .context("GStreamer pipeline oluşturulamadı")?
+        .map_err(|e| StreamError::PipelineCreateFailed(e.to_string()))?
         .downcast::<gst::Pipeline>()
-        .map_err(|_| anyhow!("Pipeline downcast hatası"))?;
+        .map_err(|_| StreamError::Internal("Pipeline downcast failed".to_string()))?;
 
     let video_sink = pipeline
         .by_name("video_sink")
-        .ok_or_else(|| anyhow!("video_sink bulunamadı"))?
+        .ok_or_else(|| StreamError::Internal("video_sink element not found".to_string()))?
         .downcast::<gst_app::AppSink>()
-        .map_err(|_| anyhow!("video_sink AppSink değil"))?;
+        .map_err(|_| StreamError::Internal("video_sink is not an AppSink".to_string()))?;
 
     let audio_sink = pipeline
         .by_name("audio_sink")
@@ -361,15 +432,22 @@ fn run_with_portal_cast(
         let _ = pipeline.set_state(gst::State::Null);
         let _ = write_frame(&mut writer_stream, FRAME_TYPE_STOP, 0, &[]);
         let _ = writer_stream.flush();
-        return Err(anyhow!("GStreamer başlatma hatası: {}", detail));
+        return Err(StreamError::PipelineStartFailed(detail));
     }
 
     if let Ok(mut s) = stats.lock() {
         s.active_encoder = encoder_name.to_string();
-        s.state = format!("Yansıtılıyor -> {} ({})", config.target_name, encoder_name);
+        s.state = StreamState::Streaming {
+            target_name: config.target_name.clone(),
+            encoder: encoder_name.to_string(),
+        };
     }
 
-    let shared_writer = Arc::new(Mutex::new(writer_stream));
+    // Coalesce 13-byte frame header + payload into a single TCP send per frame (with TCP_NODELAY)
+    let shared_writer = Arc::new(Mutex::new(BufWriter::with_capacity(
+        256 * 1024,
+        writer_stream,
+    )));
     let bytes_counter = Arc::new(AtomicU64::new(0));
     let video_counter = Arc::new(AtomicU64::new(0));
     let audio_counter = Arc::new(AtomicU64::new(0));
@@ -394,6 +472,7 @@ fn run_with_portal_cast(
                             let write_res = {
                                 let mut w = v_writer.lock().unwrap();
                                 write_frame(&mut *w, FRAME_TYPE_VIDEO, pts_us, data)
+                                    .and_then(|_| w.flush())
                             };
                             if let Err(e) = write_res {
                                 log::warn!("Video TCP write failed: {}", e);
@@ -438,6 +517,7 @@ fn run_with_portal_cast(
                                 let write_res = {
                                     let mut w = a_writer.lock().unwrap();
                                     write_frame(&mut *w, FRAME_TYPE_AUDIO, pts_us, data)
+                                        .and_then(|_| w.flush())
                                 };
                                 if let Err(e) = write_res {
                                     log::warn!("Audio TCP write failed: {}", e);
@@ -472,6 +552,12 @@ fn run_with_portal_cast(
         if desired_bitrate != applied_bitrate {
             if let Some(ref enc) = vid_enc {
                 enc.set_property("bitrate", desired_bitrate);
+                if encoder_name == "nvh264enc" {
+                    let vbv_kbps = (desired_bitrate / 2).max(1000);
+                    enc.set_property("vbv-buffer-size", vbv_kbps);
+                } else if encoder_name == "vah264enc" {
+                    enc.set_property("cpb-size", desired_bitrate);
+                }
                 log::info!("Live bitrate updated to {} kbps", desired_bitrate);
             }
             applied_bitrate = desired_bitrate;
@@ -530,7 +616,7 @@ fn run_with_portal_cast(
     }
 
     if let Some(err_str) = pipeline_err {
-        return Err(anyhow!("GStreamer hatası: {}", err_str));
+        return Err(StreamError::GStreamerError(err_str));
     }
     Ok(())
 }

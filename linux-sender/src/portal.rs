@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use crate::i18n::StreamError;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use ashpd::desktop::PersistMode;
 use ashpd::WindowIdentifier;
@@ -24,15 +24,15 @@ impl PortalScreenCast {
 
 /// Opens the native Wayland XDG Desktop Portal ScreenCast picker (KDE Plasma / GNOME / Hyprland)
 /// and returns the PipeWire file descriptor + stream node_id.
-pub async fn request_screen_cast() -> Result<PortalScreenCast> {
+pub async fn request_screen_cast() -> Result<PortalScreenCast, StreamError> {
     let proxy = Screencast::new()
         .await
-        .context("XDG Desktop Portal ScreenCast servisine bağlanılamadı (xdg-desktop-portal kurulu mu?)")?;
+        .map_err(|e| StreamError::PortalUnavailable(e.to_string()))?;
 
     let session = proxy
         .create_session()
         .await
-        .context("ScreenCast oturumu oluşturulamadı")?;
+        .map_err(|e| StreamError::PortalSessionFailed(e.to_string()))?;
 
     proxy
         .select_sources(
@@ -44,19 +44,19 @@ pub async fn request_screen_cast() -> Result<PortalScreenCast> {
             PersistMode::DoNot,
         )
         .await
-        .context("Ekran kaynağı seçimi başlatılamadı")?;
+        .map_err(|e| StreamError::PortalSelectSourcesFailed(e.to_string()))?;
 
     let response = proxy
         .start(&session, &WindowIdentifier::default())
         .await
-        .context("Ekran paylaşımı kullanıcı tarafından iptal edildi veya başlatılamadı")?
+        .map_err(|e| StreamError::PortalCancelled(e.to_string()))?
         .response()
-        .context("Ekran paylaşımı onaylanmadı")?;
+        .map_err(|e| StreamError::PortalDenied(e.to_string()))?;
 
     let stream = response
         .streams()
         .first()
-        .ok_or_else(|| anyhow!("Hiçbir ekran akışı seçilmedi"))?;
+        .ok_or(StreamError::PortalNoStream)?;
 
     let node_id = stream.pipe_wire_node_id();
     let (width, height) = match stream.size() {
@@ -67,7 +67,7 @@ pub async fn request_screen_cast() -> Result<PortalScreenCast> {
     let pipewire_fd = proxy
         .open_pipe_wire_remote(&session)
         .await
-        .context("PipeWire remote fd açılamadı")?;
+        .map_err(|e| StreamError::PipeWireFdOpenFailed(e.to_string()))?;
 
     Ok(PortalScreenCast {
         pipewire_fd,

@@ -46,24 +46,58 @@ data class StartHandshake(
     }
 }
 
-data class MediaFrame(
-    val type: Byte,
-    val ptsUs: Long,
-    val payload: ByteArray
-)
+class ReusableMediaFrame(initialCapacity: Int = 256 * 1024) {
+    var type: Byte = 0
+    var ptsUs: Long = 0
+    var length: Int = 0
+    var payload: ByteArray = ByteArray(initialCapacity)
+}
 
 @Throws(IOException::class)
-fun readMediaFrame(input: DataInputStream): MediaFrame {
+fun readMediaFrameInto(input: DataInputStream, out: ReusableMediaFrame) {
     val frameType = input.readByte()
     val ptsUs = input.readLong()
     val length = input.readInt()
     if (length < 0 || length > Protocol.MAX_FRAME_SIZE) {
         throw IOException("Invalid frame length: $length")
     }
-    val payload = if (length > 0) {
-        ByteArray(length).also { input.readFully(it) }
-    } else {
-        ByteArray(0)
+    if (length > out.payload.size) {
+        // Grow buffer cleanly to avoid repeated allocations on subsequent large frames
+        val newCap = maxOf(length, out.payload.size * 2).coerceAtMost(Protocol.MAX_FRAME_SIZE)
+        out.payload = ByteArray(newCap)
     }
-    return MediaFrame(frameType, ptsUs, payload)
+    if (length > 0) {
+        input.readFully(out.payload, 0, length)
+    }
+    out.type = frameType
+    out.ptsUs = ptsUs
+    out.length = length
+}
+
+/**
+ * Checks whether an H.264 Annex-B Access Unit contains an IDR slice (NAL type 5)
+ * or SPS (NAL type 7), indicating a clean decoder sync/recovery point.
+ */
+fun isH264Keyframe(data: ByteArray, length: Int): Boolean {
+    var i = 0
+    val limit = length - 4
+    while (i <= limit) {
+        if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+            val nalOffset = when {
+                data[i + 2].toInt() == 1 -> i + 3
+                data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1 -> i + 4
+                else -> -1
+            }
+            if (nalOffset in 0 until length) {
+                val nalType = data[nalOffset].toInt() and 0x1F
+                if (nalType == 5 || nalType == 7) {
+                    return true
+                }
+                i = nalOffset + 1
+                continue
+            }
+        }
+        i++
+    }
+    return false
 }

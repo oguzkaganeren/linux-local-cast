@@ -17,32 +17,39 @@ use std::time::Duration;
 /// Useful for verifying discovery, handshake, H.264 decoding, and PCM playback without a TV.
 pub fn run_test_receiver(play_media: bool) -> Result<()> {
     gst::init()?;
-    println!("=== LocalCast Test Alıcı (Android TV Simülatörü) ===");
-    println!("UDP keşif portu: {} | TCP akış portu: {}", DISCOVERY_PORT, STREAM_PORT);
-    println!("Medya oynatma: {}", if play_media { "AÇIK (GStreamer)" } else { "KAPALI (Sadece sayaç)" });
+    println!("=== LocalCast Test Receiver (Android TV Simulator) ===");
+    println!("UDP discovery port: {} | TCP stream port: {}", DISCOVERY_PORT, STREAM_PORT);
+    println!(
+        "Media playback: {}",
+        if play_media {
+            "ON (GStreamer)"
+        } else {
+            "OFF (Counters only)"
+        }
+    );
 
     // Start UDP Beacon Responder thread
     thread::spawn(|| {
         if let Err(e) = run_udp_beacon() {
-            eprintln!("UDP beacon hatası: {}", e);
+            eprintln!("UDP beacon error: {}", e);
         }
     });
 
     // Listen for TCP stream connections
     let listener = TcpListener::bind(("0.0.0.0", STREAM_PORT))?;
-    println!("Bağlantı bekleniyor... (Ctrl+C ile çık)");
+    println!("Waiting for connection... (Press Ctrl+C to exit)");
 
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
                 let peer = stream.peer_addr().ok();
-                println!("Yeni bağlantı: {:?}", peer);
+                println!("New connection: {:?}", peer);
                 if let Err(e) = handle_client(stream, play_media) {
-                    eprintln!("Bağlantı sonlandı: {:#}", e);
+                    eprintln!("Connection closed: {:#}", e);
                 }
-                println!("Yeni bağlantı bekleniyor...");
+                println!("Waiting for new connection...");
             }
-            Err(e) => eprintln!("TCP accept hatası: {}", e),
+            Err(e) => eprintln!("TCP accept error: {}", e),
         }
     }
     Ok(())
@@ -62,7 +69,7 @@ fn run_udp_beacon() -> Result<()> {
 
     let udp: UdpSocket = socket.into();
     udp.set_read_timeout(Some(Duration::from_millis(250)))?;
-    println!("[Keşif] UDP 0.0.0.0:{} dinleniyor...", DISCOVERY_PORT);
+    println!("[Discovery] Listening on UDP 0.0.0.0:{}...", DISCOVERY_PORT);
 
     let beacon = ReceiverBeacon {
         msg_type: "localcast_receiver".to_string(),
@@ -92,7 +99,7 @@ fn run_udp_beacon() -> Result<()> {
                 if let Ok(text) = std::str::from_utf8(&buf[..len]) {
                     if let Ok(probe) = serde_json::from_str::<DiscoveryProbe>(text) {
                         if probe.msg_type == "localcast_discover" {
-                            println!("[Keşif] {} adresinden TV arama isteği alındı, yanıtlandı.", src);
+                            println!("[Discovery] Received discovery probe from {}, replied.", src);
                             let _ = udp.send_to(&beacon_bytes, src);
                         }
                     }
@@ -112,7 +119,7 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
     reader.read_line(&mut line)?;
     let hs: StartHandshake = serde_json::from_str(line.trim())?;
     println!(
-        "El sıkışma başarılı: {} -> {}x{}@{}fps | Ses: {}",
+        "Handshake succeeded: {} -> {}x{}@{}fps | Audio: {}",
         hs.sender_name, hs.width, hs.height, hs.fps, hs.audio_enabled
     );
 
@@ -158,7 +165,7 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
                 FRAME_TYPE_VIDEO => {
                     v_count += 1;
                     if v_count % 60 == 0 {
-                        println!("Alınan video kare: {} | ses paketi: {}", v_count, a_count);
+                        println!("Received video frames: {} | audio chunks: {}", v_count, a_count);
                     }
                     if let Some((_, ref vsrc, _)) = pipeline_opt {
                         let mut buf = gst::Buffer::from_slice(payload);
@@ -179,13 +186,13 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
                     }
                 }
                 FRAME_TYPE_STOP => {
-                    println!("Gönderici yayını sonlandırdı.");
+                    println!("Sender stopped the stream.");
                     break;
                 }
                 _ => {}
             },
             Err(e) => {
-                println!("Akış kesildi ({}). Toplam kare: {}, ses: {}", e, v_count, a_count);
+                println!("Stream disconnected ({}). Total video frames: {}, audio chunks: {}", e, v_count, a_count);
                 break;
             }
         }

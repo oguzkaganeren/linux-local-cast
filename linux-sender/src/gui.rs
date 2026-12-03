@@ -414,7 +414,7 @@ impl Render for LocalCastView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    // Language selector pills (TR | EN | DE)
+                    // Language selector pills (EN | TR | DE)
                     .child(
                         div()
                             .flex()
@@ -517,7 +517,7 @@ impl Render for LocalCastView {
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(TEXT_PRIMARY))
-                                .child(stats.state.clone()),
+                                .child(stats.state.localize(self.lang)),
                         )
                         .when(running && stats.video_frames > 0, |el| {
                             el.child(
@@ -537,12 +537,12 @@ impl Render for LocalCastView {
                                     )),
                             )
                         })
-                        .when_some(stats.last_error.clone(), |el, err| {
+                        .when_some(stats.last_error.as_ref(), |el, err| {
                             el.child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0xFCA5A5))
-                                    .child(err),
+                                    .child(err.localize(self.lang)),
                             )
                         }),
                 )
@@ -1171,7 +1171,6 @@ impl Render for LocalCastView {
                                 install_apk_over_adb(
                                     this.adb_tv_ip.trim().to_string(),
                                     this.adb_apk_path.trim().to_string(),
-                                    this.lang,
                                     this.adb_state.clone(),
                                 );
                                 cx.notify();
@@ -1184,7 +1183,7 @@ impl Render for LocalCastView {
                         t.adb_install_btn
                     }),
             )
-            .when(!adb_snap.message.is_empty(), |el| {
+            .when_some(adb_snap.status.as_ref(), |el, status| {
                 el.child(
                     div()
                         .p_2()
@@ -1196,7 +1195,7 @@ impl Render for LocalCastView {
                         } else {
                             0x5EEAD4
                         }))
-                        .child(adb_snap.message.clone()),
+                        .child(status.localize(self.lang)),
                 )
             });
 

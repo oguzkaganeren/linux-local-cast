@@ -1,4 +1,4 @@
-use crate::i18n::Language;
+use crate::i18n::AdbStatus;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::process::Command;
@@ -19,7 +19,7 @@ pub struct AdbInstallState {
     pub scanning: bool,
     pub discovered: Vec<AdbDevice>,
     pub has_scanned: bool,
-    pub message: String,
+    pub status: Option<AdbStatus>,
     pub is_error: bool,
 }
 
@@ -144,40 +144,37 @@ fn get_local_ipv4_addrs() -> Vec<Ipv4Addr> {
 pub fn install_apk_over_adb(
     tv_ip: String,
     apk_path: String,
-    lang: Language,
     state: Arc<Mutex<AdbInstallState>>,
 ) {
     {
         let mut s = state.lock().unwrap();
         s.in_progress = true;
         s.is_error = false;
-        s.message = match lang {
-            Language::Tr => format!("ADB ile {} adresine bağlanılıyor...", tv_ip),
-            Language::De => format!("Verbinde per ADB mit {}...", tv_ip),
-            Language::En => format!("Connecting to {} via ADB...", tv_ip),
-        };
+        s.status = Some(AdbStatus::Connecting {
+            tv_ip: tv_ip.clone(),
+        });
     }
 
     thread::spawn(move || {
-        let result = run_adb_flow(&tv_ip, &apk_path, lang, &state);
+        let result = run_adb_flow(&tv_ip, &apk_path, &state);
         let mut s = state.lock().unwrap();
         s.in_progress = false;
         match result {
-            Ok(msg) => {
+            Ok(status) => {
                 s.is_error = false;
-                s.message = msg;
+                s.status = Some(status);
             }
             Err(err) => {
                 s.is_error = true;
-                s.message = err;
+                s.status = Some(err);
             }
         }
     });
 }
 
-fn update_msg(state: &Arc<Mutex<AdbInstallState>>, msg: impl Into<String>) {
+fn update_status(state: &Arc<Mutex<AdbInstallState>>, status: AdbStatus) {
     if let Ok(mut s) = state.lock() {
-        s.message = msg.into();
+        s.status = Some(status);
     }
 }
 
@@ -197,22 +194,15 @@ fn find_adb_binary() -> Option<String> {
 fn run_adb_flow(
     tv_ip: &str,
     apk_path: &str,
-    lang: Language,
     state: &Arc<Mutex<AdbInstallState>>,
-) -> Result<String, String> {
+) -> Result<AdbStatus, AdbStatus> {
     if !Path::new(apk_path).exists() {
-        return Err(match lang {
-            Language::Tr => format!("APK dosyası bulunamadı: {}", apk_path),
-            Language::De => format!("APK-Datei nicht gefunden: {}", apk_path),
-            Language::En => format!("APK file not found: {}", apk_path),
+        return Err(AdbStatus::ApkNotFound {
+            apk_path: apk_path.to_string(),
         });
     }
 
-    let adb_bin = find_adb_binary().ok_or_else(|| match lang {
-        Language::Tr => "Sistemde `adb` bulunamadı. Kurmak için: sudo pacman -S android-tools".to_string(),
-        Language::De => "`adb` nicht gefunden. Installieren mit: sudo pacman -S android-tools".to_string(),
-        Language::En => "`adb` not found. Install with: sudo pacman -S android-tools".to_string(),
-    })?;
+    let adb_bin = find_adb_binary().ok_or(AdbStatus::AdbNotFound)?;
 
     let target = if tv_ip.contains(':') {
         tv_ip.to_string()
@@ -220,19 +210,19 @@ fn run_adb_flow(
         format!("{}:5555", tv_ip)
     };
 
-    update_msg(
+    update_status(
         state,
-        match lang {
-            Language::Tr => format!("TV'ye bağlanılıyor ({})... TV ekranında onay isterse kabul edin.", target),
-            Language::De => format!("Verbinde mit TV ({})... Bitte auf dem TV-Bildschirm bestätigen.", target),
-            Language::En => format!("Connecting to TV ({})... Accept the prompt on your TV screen if shown.", target),
+        AdbStatus::WaitingForTvApproval {
+            target: target.clone(),
         },
     );
 
     let conn = Command::new(&adb_bin)
         .args(["connect", &target])
         .output()
-        .map_err(|e| format!("adb connect error: {}", e))?;
+        .map_err(|e| AdbStatus::ConnectError {
+            detail: e.to_string(),
+        })?;
     let conn_out = format!(
         "{}{}",
         String::from_utf8_lossy(&conn.stdout),
@@ -241,29 +231,34 @@ fn run_adb_flow(
     if !conn.status.success()
         || (!conn_out.contains("connected to") && !conn_out.contains("already connected"))
     {
-        return Err(format!("ADB ({}): {}", target, conn_out.trim()));
+        return Err(AdbStatus::ConnectFailed {
+            target,
+            detail: conn_out.trim().to_string(),
+        });
     }
 
-    update_msg(
+    update_status(
         state,
-        match lang {
-            Language::Tr => format!("APK TV'ye yükleniyor ({})...", apk_path),
-            Language::De => format!("Installiere APK auf TV ({})...", apk_path),
-            Language::En => format!("Installing APK to TV ({})...", apk_path),
+        AdbStatus::InstallingApk {
+            apk_path: apk_path.to_string(),
         },
     );
 
     let install = Command::new(&adb_bin)
         .args(["-s", &target, "install", "-r", apk_path])
         .output()
-        .map_err(|e| format!("adb install error: {}", e))?;
+        .map_err(|e| AdbStatus::InstallError {
+            detail: e.to_string(),
+        })?;
     let inst_out = format!(
         "{}{}",
         String::from_utf8_lossy(&install.stdout),
         String::from_utf8_lossy(&install.stderr)
     );
     if !install.status.success() || !inst_out.contains("Success") {
-        return Err(format!("APK install failed: {}", inst_out.trim()));
+        return Err(AdbStatus::InstallFailed {
+            detail: inst_out.trim().to_string(),
+        });
     }
 
     let _ = Command::new(&adb_bin)
@@ -278,9 +273,7 @@ fn run_adb_flow(
         ])
         .output();
 
-    Ok(match lang {
-        Language::Tr => format!("LocalCast TV yüklendi ve {} üzerinde başlatıldı!", tv_ip),
-        Language::De => format!("LocalCast TV wurde installiert und auf {} gestartet!", tv_ip),
-        Language::En => format!("LocalCast TV installed and launched on {}!", tv_ip),
+    Ok(AdbStatus::InstalledAndLaunched {
+        tv_ip: tv_ip.to_string(),
     })
 }

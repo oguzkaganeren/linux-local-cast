@@ -1,7 +1,10 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Language {
-    Tr,
+    #[default]
     En,
+    Tr,
     De,
 }
 
@@ -22,14 +25,14 @@ impl Language {
 
     pub fn code(&self) -> &'static str {
         match self {
-            Language::Tr => "TR",
             Language::En => "EN",
+            Language::Tr => "TR",
             Language::De => "DE",
         }
     }
 
     pub fn all() -> [Language; 3] {
-        [Language::Tr, Language::En, Language::De]
+        [Language::En, Language::Tr, Language::De]
     }
 }
 
@@ -77,47 +80,6 @@ pub struct Strings {
 
 pub fn strings(lang: Language) -> Strings {
     match lang {
-        Language::Tr => Strings {
-            subtitle: "İnternetsiz Yerel Ağ Ekran Yansıtma (Wayland → Android TV)",
-            scan_tvs: "TV Ara",
-            scanning_tvs: "Aranıyor...",
-            discovered_tvs: "Ağdaki Android TV'ler",
-            no_tv_found: "Henüz LocalCast TV bulunamadı",
-            no_tv_hint: "Android TV'nizde LocalCast TV uygulamasını açın. Aynı Wi-Fi veya Ethernet ağındaki cihazlar otomatik olarak burada görünür.",
-            cast: "Yansıt",
-            stop_cast: "Yayını Durdur",
-            dismiss: "Kapat",
-            manual_connect: "Manuel IP ile Bağlan",
-            ip_placeholder: "192.168.1.50",
-            connect_and_cast: "Bağlan ve Yansıt",
-            stream_settings: "Yayın Ayarları",
-            resolution: "Çözünürlük",
-            framerate: "Kare Hızı",
-            bitrate: "Bitrate",
-            encoder: "Kodlayıcı",
-            enc_auto: "Otomatik",
-            enc_nvenc: "NVENC",
-            enc_vaapi: "VA-API",
-            enc_x264: "x264",
-            system_audio: "Sistem Sesi (48kHz PCM)",
-            audio_on: "Açık",
-            audio_off: "Kapalı",
-            adb_section_title: "Android TV Uygulamasını Ağdan Kur (ADB)",
-            adb_hint: "TV'de Geliştirici Seçenekleri → USB/Ağ Hata Ayıklama açıkken ağdaki TV'leri tarayın veya manuel IP girip APK'yı yükleyin.",
-            adb_scan_btn: "ADB TV Tara",
-            adb_scanning: "Ağ taranıyor...",
-            adb_no_devices: "Port 5555 açık Android TV bulunamadı (aşağıdan manuel IP girebilirsiniz).",
-            adb_tv_ip: "TV IP Adresi",
-            adb_apk_path: "APK Dosya Yolu",
-            adb_browse: "Gözat",
-            adb_install_btn: "TV'ye Yükle ve Başlat",
-            adb_installing: "Yükleniyor...",
-            adb_select: "Seç",
-            stats_speed: "Hız",
-            stats_frames: "Kare",
-            stats_audio: "Ses",
-            stats_encoder: "Kodlayıcı",
-        },
         Language::En => Strings {
             subtitle: "Zero-Internet Local Network Screen Mirroring (Wayland → Android TV)",
             scan_tvs: "Scan TVs",
@@ -158,6 +120,47 @@ pub fn strings(lang: Language) -> Strings {
             stats_frames: "Frames",
             stats_audio: "Audio",
             stats_encoder: "Encoder",
+        },
+        Language::Tr => Strings {
+            subtitle: "İnternetsiz Yerel Ağ Ekran Yansıtma (Wayland → Android TV)",
+            scan_tvs: "TV Ara",
+            scanning_tvs: "Aranıyor...",
+            discovered_tvs: "Ağdaki Android TV'ler",
+            no_tv_found: "Henüz LocalCast TV bulunamadı",
+            no_tv_hint: "Android TV'nizde LocalCast TV uygulamasını açın. Aynı Wi-Fi veya Ethernet ağındaki cihazlar otomatik olarak burada görünür.",
+            cast: "Yansıt",
+            stop_cast: "Yayını Durdur",
+            dismiss: "Kapat",
+            manual_connect: "Manuel IP ile Bağlan",
+            ip_placeholder: "192.168.1.50",
+            connect_and_cast: "Bağlan ve Yansıt",
+            stream_settings: "Yayın Ayarları",
+            resolution: "Çözünürlük",
+            framerate: "Kare Hızı",
+            bitrate: "Bitrate",
+            encoder: "Kodlayıcı",
+            enc_auto: "Otomatik",
+            enc_nvenc: "NVENC",
+            enc_vaapi: "VA-API",
+            enc_x264: "x264",
+            system_audio: "Sistem Sesi (48kHz PCM)",
+            audio_on: "Açık",
+            audio_off: "Kapalı",
+            adb_section_title: "Android TV Uygulamasını Ağdan Kur (ADB)",
+            adb_hint: "TV'de Geliştirici Seçenekleri → USB/Ağ Hata Ayıklama açıkken ağdaki TV'leri tarayın veya manuel IP girip APK'yı yükleyin.",
+            adb_scan_btn: "ADB TV Tara",
+            adb_scanning: "Ağ taranıyor...",
+            adb_no_devices: "Port 5555 açık Android TV bulunamadı (aşağıdan manuel IP girebilirsiniz).",
+            adb_tv_ip: "TV IP Adresi",
+            adb_apk_path: "APK Dosya Yolu",
+            adb_browse: "Gözat",
+            adb_install_btn: "TV'ye Yükle ve Başlat",
+            adb_installing: "Yükleniyor...",
+            adb_select: "Seç",
+            stats_speed: "Hız",
+            stats_frames: "Kare",
+            stats_audio: "Ses",
+            stats_encoder: "Kodlayıcı",
         },
         Language::De => Strings {
             subtitle: "Lokale Bildschirmspiegelung ohne Internet (Wayland → Android TV)",
@@ -200,5 +203,400 @@ pub fn strings(lang: Language) -> Strings {
             stats_audio: "Audio",
             stats_encoder: "Encoder",
         },
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum StreamState {
+    #[default]
+    Idle,
+    WaitingForScreenSelection,
+    Connecting {
+        addr: String,
+    },
+    Streaming {
+        target_name: String,
+        encoder: String,
+    },
+    Stopping,
+    Stopped,
+    Error,
+}
+
+impl StreamState {
+    pub fn localize(&self, lang: Language) -> String {
+        match (lang, self) {
+            (_, StreamState::Idle) => String::new(),
+
+            (Language::En, StreamState::WaitingForScreenSelection) => {
+                "Waiting for screen selection...".to_string()
+            }
+            (Language::Tr, StreamState::WaitingForScreenSelection) => {
+                "Ekran seçimi bekleniyor...".to_string()
+            }
+            (Language::De, StreamState::WaitingForScreenSelection) => {
+                "Warte auf Bildschirmauswahl...".to_string()
+            }
+
+            (Language::En, StreamState::Connecting { addr }) => {
+                format!("Connecting to TV ({})...", addr)
+            }
+            (Language::Tr, StreamState::Connecting { addr }) => {
+                format!("TV'ye bağlanılıyor ({})...", addr)
+            }
+            (Language::De, StreamState::Connecting { addr }) => {
+                format!("Verbinde mit TV ({})...", addr)
+            }
+
+            (
+                Language::En,
+                StreamState::Streaming {
+                    target_name,
+                    encoder,
+                },
+            ) => format!("Casting -> {} ({})", target_name, encoder),
+            (
+                Language::Tr,
+                StreamState::Streaming {
+                    target_name,
+                    encoder,
+                },
+            ) => format!("Yansıtılıyor -> {} ({})", target_name, encoder),
+            (
+                Language::De,
+                StreamState::Streaming {
+                    target_name,
+                    encoder,
+                },
+            ) => format!("Spiegeln -> {} ({})", target_name, encoder),
+
+            (Language::En, StreamState::Stopping) => "Stopping...".to_string(),
+            (Language::Tr, StreamState::Stopping) => "Durduruluyor...".to_string(),
+            (Language::De, StreamState::Stopping) => "Wird gestoppt...".to_string(),
+
+            (Language::En, StreamState::Stopped) => "Stopped".to_string(),
+            (Language::Tr, StreamState::Stopped) => "Durduruldu".to_string(),
+            (Language::De, StreamState::Stopped) => "Gestoppt".to_string(),
+
+            (Language::En, StreamState::Error) => "Error".to_string(),
+            (Language::Tr, StreamState::Error) => "Hata".to_string(),
+            (Language::De, StreamState::Error) => "Fehler".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamError {
+    PortalUnavailable(String),
+    PortalSessionFailed(String),
+    PortalSelectSourcesFailed(String),
+    PortalCancelled(String),
+    PortalDenied(String),
+    PortalNoStream,
+    PipeWireFdOpenFailed(String),
+    PipeWireFdCloneFailed(String),
+    InvalidAddress(String),
+    ConnectFailed { addr: String, detail: String },
+    TvNoResponse(String),
+    TvInvalidResponse(String),
+    TvRejected(Option<String>),
+    PipelineCreateFailed(String),
+    PipelineStartFailed(String),
+    GStreamerError(String),
+    Internal(String),
+}
+
+impl StreamError {
+    pub fn localize(&self, lang: Language) -> String {
+        match (lang, self) {
+            (Language::En, StreamError::PortalUnavailable(d)) => format!(
+                "Failed to connect to XDG Desktop Portal ScreenCast service (is xdg-desktop-portal installed?): {}",
+                d
+            ),
+            (Language::Tr, StreamError::PortalUnavailable(d)) => format!(
+                "XDG Desktop Portal ScreenCast servisine bağlanılamadı (xdg-desktop-portal kurulu mu?): {}",
+                d
+            ),
+            (Language::De, StreamError::PortalUnavailable(d)) => format!(
+                "Verbindung zum XDG Desktop Portal ScreenCast-Dienst fehlgeschlagen (ist xdg-desktop-portal installiert?): {}",
+                d
+            ),
+
+            (Language::En, StreamError::PortalSessionFailed(d)) => {
+                format!("Failed to create ScreenCast session: {}", d)
+            }
+            (Language::Tr, StreamError::PortalSessionFailed(d)) => {
+                format!("ScreenCast oturumu oluşturulamadı: {}", d)
+            }
+            (Language::De, StreamError::PortalSessionFailed(d)) => {
+                format!("ScreenCast-Sitzung konnte nicht erstellt werden: {}", d)
+            }
+
+            (Language::En, StreamError::PortalSelectSourcesFailed(d)) => {
+                format!("Failed to start screen source selection: {}", d)
+            }
+            (Language::Tr, StreamError::PortalSelectSourcesFailed(d)) => {
+                format!("Ekran kaynağı seçimi başlatılamadı: {}", d)
+            }
+            (Language::De, StreamError::PortalSelectSourcesFailed(d)) => {
+                format!("Auswahl der Bildschirmquelle fehlgeschlagen: {}", d)
+            }
+
+            (Language::En, StreamError::PortalCancelled(d)) => {
+                format!("Screen sharing was cancelled by user or failed to start: {}", d)
+            }
+            (Language::Tr, StreamError::PortalCancelled(d)) => {
+                format!("Ekran paylaşımı kullanıcı tarafından iptal edildi veya başlatılamadı: {}", d)
+            }
+            (Language::De, StreamError::PortalCancelled(d)) => {
+                format!("Bildschirmfreigabe wurde abgebrochen oder konnte nicht gestartet werden: {}", d)
+            }
+
+            (Language::En, StreamError::PortalDenied(d)) => {
+                format!("Screen sharing was not approved: {}", d)
+            }
+            (Language::Tr, StreamError::PortalDenied(d)) => {
+                format!("Ekran paylaşımı onaylanmadı: {}", d)
+            }
+            (Language::De, StreamError::PortalDenied(d)) => {
+                format!("Bildschirmfreigabe wurde nicht genehmigt: {}", d)
+            }
+
+            (Language::En, StreamError::PortalNoStream) => "No screen stream was selected".to_string(),
+            (Language::Tr, StreamError::PortalNoStream) => "Hiçbir ekran akışı seçilmedi".to_string(),
+            (Language::De, StreamError::PortalNoStream) => {
+                "Kein Bildschirm-Stream ausgewählt".to_string()
+            }
+
+            (Language::En, StreamError::PipeWireFdOpenFailed(d)) => {
+                format!("Failed to open PipeWire remote fd: {}", d)
+            }
+            (Language::Tr, StreamError::PipeWireFdOpenFailed(d)) => {
+                format!("PipeWire remote fd açılamadı: {}", d)
+            }
+            (Language::De, StreamError::PipeWireFdOpenFailed(d)) => {
+                format!("PipeWire-Remote-FD konnte nicht geöffnet werden: {}", d)
+            }
+
+            (Language::En, StreamError::PipeWireFdCloneFailed(d)) => {
+                format!("Failed to duplicate PipeWire fd: {}", d)
+            }
+            (Language::Tr, StreamError::PipeWireFdCloneFailed(d)) => {
+                format!("PipeWire fd kopyalanamadı: {}", d)
+            }
+            (Language::De, StreamError::PipeWireFdCloneFailed(d)) => {
+                format!("PipeWire-FD konnte nicht dupliziert werden: {}", d)
+            }
+
+            (Language::En, StreamError::InvalidAddress(d)) => {
+                format!("Invalid IP/Port: {}", d)
+            }
+            (Language::Tr, StreamError::InvalidAddress(d)) => {
+                format!("Geçersiz IP/Port: {}", d)
+            }
+            (Language::De, StreamError::InvalidAddress(d)) => {
+                format!("Ungültige IP/Port-Adresse: {}", d)
+            }
+
+            (Language::En, StreamError::ConnectFailed { addr, detail }) => {
+                format!("Failed to connect to {}: {}", addr, detail)
+            }
+            (Language::Tr, StreamError::ConnectFailed { addr, detail }) => {
+                format!("{} adresine bağlanılamadı: {}", addr, detail)
+            }
+            (Language::De, StreamError::ConnectFailed { addr, detail }) => {
+                format!("Verbindung zu {} fehlgeschlagen: {}", addr, detail)
+            }
+
+            (Language::En, StreamError::TvNoResponse(d)) => {
+                format!("TV did not respond: {}", d)
+            }
+            (Language::Tr, StreamError::TvNoResponse(d)) => {
+                format!("TV yanıt vermedi: {}", d)
+            }
+            (Language::De, StreamError::TvNoResponse(d)) => {
+                format!("TV hat nicht geantwortet: {}", d)
+            }
+
+            (Language::En, StreamError::TvInvalidResponse(d)) => {
+                format!("TV sent an invalid response: {}", d)
+            }
+            (Language::Tr, StreamError::TvInvalidResponse(d)) => {
+                format!("TV geçersiz yanıt gönderdi: {}", d)
+            }
+            (Language::De, StreamError::TvInvalidResponse(d)) => {
+                format!("TV hat eine ungültige Antwort gesendet: {}", d)
+            }
+
+            (Language::En, StreamError::TvRejected(reason)) => format!(
+                "TV rejected the connection: {}",
+                reason.as_deref().unwrap_or("Unknown error")
+            ),
+            (Language::Tr, StreamError::TvRejected(reason)) => format!(
+                "TV bağlantıyı reddetti: {}",
+                reason.as_deref().unwrap_or("Bilinmeyen hata")
+            ),
+            (Language::De, StreamError::TvRejected(reason)) => format!(
+                "TV hat die Verbindung abgelehnt: {}",
+                reason.as_deref().unwrap_or("Unbekannter Fehler")
+            ),
+
+            (Language::En, StreamError::PipelineCreateFailed(d)) => {
+                format!("Failed to create GStreamer pipeline: {}", d)
+            }
+            (Language::Tr, StreamError::PipelineCreateFailed(d)) => {
+                format!("GStreamer pipeline oluşturulamadı: {}", d)
+            }
+            (Language::De, StreamError::PipelineCreateFailed(d)) => {
+                format!("GStreamer-Pipeline konnte nicht erstellt werden: {}", d)
+            }
+
+            (Language::En, StreamError::PipelineStartFailed(d)) => {
+                format!("Failed to start GStreamer pipeline: {}", d)
+            }
+            (Language::Tr, StreamError::PipelineStartFailed(d)) => {
+                format!("GStreamer başlatma hatası: {}", d)
+            }
+            (Language::De, StreamError::PipelineStartFailed(d)) => {
+                format!("GStreamer-Startfehler: {}", d)
+            }
+
+            (Language::En, StreamError::GStreamerError(d)) => {
+                format!("GStreamer error: {}", d)
+            }
+            (Language::Tr, StreamError::GStreamerError(d)) => {
+                format!("GStreamer hatası: {}", d)
+            }
+            (Language::De, StreamError::GStreamerError(d)) => {
+                format!("GStreamer-Fehler: {}", d)
+            }
+
+            (_, StreamError::Internal(d)) => d.clone(),
+        }
+    }
+}
+
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.localize(Language::En))
+    }
+}
+
+impl std::error::Error for StreamError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdbStatus {
+    Connecting { tv_ip: String },
+    ApkNotFound { apk_path: String },
+    AdbNotFound,
+    WaitingForTvApproval { target: String },
+    ConnectError { detail: String },
+    ConnectFailed { target: String, detail: String },
+    InstallingApk { apk_path: String },
+    InstallError { detail: String },
+    InstallFailed { detail: String },
+    InstalledAndLaunched { tv_ip: String },
+}
+
+impl AdbStatus {
+    pub fn localize(&self, lang: Language) -> String {
+        match (lang, self) {
+            (Language::En, AdbStatus::Connecting { tv_ip }) => {
+                format!("Connecting to {} via ADB...", tv_ip)
+            }
+            (Language::Tr, AdbStatus::Connecting { tv_ip }) => {
+                format!("ADB ile {} adresine bağlanılıyor...", tv_ip)
+            }
+            (Language::De, AdbStatus::Connecting { tv_ip }) => {
+                format!("Verbinde per ADB mit {}...", tv_ip)
+            }
+
+            (Language::En, AdbStatus::ApkNotFound { apk_path }) => {
+                format!("APK file not found: {}", apk_path)
+            }
+            (Language::Tr, AdbStatus::ApkNotFound { apk_path }) => {
+                format!("APK dosyası bulunamadı: {}", apk_path)
+            }
+            (Language::De, AdbStatus::ApkNotFound { apk_path }) => {
+                format!("APK-Datei nicht gefunden: {}", apk_path)
+            }
+
+            (Language::En, AdbStatus::AdbNotFound) => {
+                "`adb` not found. Install with: sudo pacman -S android-tools".to_string()
+            }
+            (Language::Tr, AdbStatus::AdbNotFound) => {
+                "Sistemde `adb` bulunamadı. Kurmak için: sudo pacman -S android-tools".to_string()
+            }
+            (Language::De, AdbStatus::AdbNotFound) => {
+                "`adb` nicht gefunden. Installieren mit: sudo pacman -S android-tools".to_string()
+            }
+
+            (Language::En, AdbStatus::WaitingForTvApproval { target }) => format!(
+                "Connecting to TV ({})... Accept the prompt on your TV screen if shown.",
+                target
+            ),
+            (Language::Tr, AdbStatus::WaitingForTvApproval { target }) => format!(
+                "TV'ye bağlanılıyor ({})... TV ekranında onay isterse kabul edin.",
+                target
+            ),
+            (Language::De, AdbStatus::WaitingForTvApproval { target }) => format!(
+                "Verbinde mit TV ({})... Bitte auf dem TV-Bildschirm bestätigen.",
+                target
+            ),
+
+            (Language::En, AdbStatus::ConnectError { detail }) => {
+                format!("adb connect error: {}", detail)
+            }
+            (Language::Tr, AdbStatus::ConnectError { detail }) => {
+                format!("adb bağlantı hatası: {}", detail)
+            }
+            (Language::De, AdbStatus::ConnectError { detail }) => {
+                format!("adb-Verbindungsfehler: {}", detail)
+            }
+
+            (_, AdbStatus::ConnectFailed { target, detail }) => {
+                format!("ADB ({}): {}", target, detail)
+            }
+
+            (Language::En, AdbStatus::InstallingApk { apk_path }) => {
+                format!("Installing APK to TV ({})...", apk_path)
+            }
+            (Language::Tr, AdbStatus::InstallingApk { apk_path }) => {
+                format!("APK TV'ye yükleniyor ({})...", apk_path)
+            }
+            (Language::De, AdbStatus::InstallingApk { apk_path }) => {
+                format!("Installiere APK auf TV ({})...", apk_path)
+            }
+
+            (Language::En, AdbStatus::InstallError { detail }) => {
+                format!("adb install error: {}", detail)
+            }
+            (Language::Tr, AdbStatus::InstallError { detail }) => {
+                format!("adb kurulum hatası: {}", detail)
+            }
+            (Language::De, AdbStatus::InstallError { detail }) => {
+                format!("adb-Installationsfehler: {}", detail)
+            }
+
+            (Language::En, AdbStatus::InstallFailed { detail }) => {
+                format!("APK install failed: {}", detail)
+            }
+            (Language::Tr, AdbStatus::InstallFailed { detail }) => {
+                format!("APK kurulumu başarısız: {}", detail)
+            }
+            (Language::De, AdbStatus::InstallFailed { detail }) => {
+                format!("APK-Installation fehlgeschlagen: {}", detail)
+            }
+
+            (Language::En, AdbStatus::InstalledAndLaunched { tv_ip }) => {
+                format!("LocalCast TV installed and launched on {}!", tv_ip)
+            }
+            (Language::Tr, AdbStatus::InstalledAndLaunched { tv_ip }) => {
+                format!("LocalCast TV yüklendi ve {} üzerinde başlatıldı!", tv_ip)
+            }
+            (Language::De, AdbStatus::InstalledAndLaunched { tv_ip }) => {
+                format!("LocalCast TV wurde installiert und auf {} gestartet!", tv_ip)
+            }
+        }
     }
 }
