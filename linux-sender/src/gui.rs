@@ -1,15 +1,16 @@
 use crate::adb_install::{
     find_default_apk_path, install_apk_over_adb, scan_adb_tvs, AdbInstallState,
 };
-use crate::discovery::{DiscoveredDevice, DiscoveryManager};
+use crate::discovery::DiscoveryManager;
 use crate::i18n::{strings, Language};
 use crate::protocol::STREAM_PORT;
 use crate::settings::{self, AppSettings, ResolutionPreset};
 use crate::streamer::{start_streaming, ActiveStream, EncoderChoice, StreamConfig};
+use crate::tray::{CastTarget, TrayCommand, TrayController, TraySnapshot};
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Application, Bounds, Context, FocusHandle, FontWeight,
-    KeyDownEvent, MouseButton, PathPromptOptions, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Entity, FocusHandle,
+    FontWeight, KeyDownEvent, MouseButton, PathPromptOptions, SharedString, TitlebarOptions,
+    Window, WindowBounds, WindowOptions,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,15 +37,14 @@ enum ActiveField {
     AdbApkPath,
 }
 
-pub struct LocalCastView {
-    focus_handle: FocusHandle,
+/// Persistent application state that outlives individual GPUI windows so casting
+/// and settings continue seamlessly when minimized to the system tray.
+struct AppState {
     lang: Language,
     discovery: DiscoveryManager,
     last_probe: Instant,
     active_stream: Option<ActiveStream>,
-
-    // Loading / spinner feedback
-    spinner_tick: usize,
+    last_target: Option<CastTarget>,
     tv_scan_until: Option<Instant>,
     adb_scan_until: Option<Instant>,
 
@@ -55,50 +55,18 @@ pub struct LocalCastView {
     audio_enabled: bool,
     encoder: EncoderChoice,
 
-    // Text inputs
-    active_field: ActiveField,
+    // Text inputs & ADB state
     manual_ip: String,
     adb_tv_ip: String,
     adb_apk_path: String,
     adb_state: Arc<Mutex<AdbInstallState>>,
+
+    // System tray handle (None if D-Bus StatusNotifierItem is unavailable)
+    tray: Option<TrayController>,
 }
 
-impl LocalCastView {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let focus_handle = cx.focus_handle();
-        let adb_state = Arc::new(Mutex::new(AdbInstallState::default()));
-
-        // Periodic UI refresh timer (120ms) for smooth spinners, live telemetry, discovery, and ADB scan results
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
-            let ok = this
-                .update(cx, |view, cx| {
-                    view.spinner_tick = view.spinner_tick.wrapping_add(1);
-                    if let Some(until) = view.tv_scan_until {
-                        if Instant::now() >= until {
-                            view.tv_scan_until = None;
-                        }
-                    }
-                    if let Some(until) = view.adb_scan_until {
-                        if Instant::now() >= until {
-                            view.adb_scan_until = None;
-                        }
-                    }
-                    if !view.is_streaming() && view.last_probe.elapsed() >= Duration::from_secs(2) {
-                        view.discovery.send_light_probe();
-                        view.last_probe = Instant::now();
-                    }
-                    cx.notify();
-                })
-                .is_ok();
-            if !ok {
-                break;
-            }
-        })
-        .detach();
-
+impl AppState {
+    fn new() -> Self {
         let saved = settings::load();
         let adb_apk_path = if saved.adb_apk_path.trim().is_empty() {
             find_default_apk_path()
@@ -107,12 +75,11 @@ impl LocalCastView {
         };
 
         Self {
-            focus_handle,
             lang: saved.lang,
             discovery: DiscoveryManager::start(),
             last_probe: Instant::now(),
             active_stream: None,
-            spinner_tick: 0,
+            last_target: None,
             tv_scan_until: Some(Instant::now() + Duration::from_millis(1200)),
             adb_scan_until: None,
             resolution: saved.resolution,
@@ -120,11 +87,11 @@ impl LocalCastView {
             bitrate_mbps: saved.bitrate_mbps,
             audio_enabled: saved.audio_enabled,
             encoder: saved.encoder,
-            active_field: ActiveField::None,
             manual_ip: saved.manual_ip,
             adb_tv_ip: saved.adb_tv_ip,
             adb_apk_path,
-            adb_state,
+            adb_state: Arc::new(Mutex::new(AdbInstallState::default())),
+            tray: None,
         }
     }
 
@@ -142,11 +109,6 @@ impl LocalCastView {
         });
     }
 
-    fn spinner_frame(&self) -> &'static str {
-        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        FRAMES[self.spinner_tick % FRAMES.len()]
-    }
-
     fn is_streaming(&self) -> bool {
         self.active_stream
             .as_ref()
@@ -158,6 +120,11 @@ impl LocalCastView {
         if self.is_streaming() {
             return;
         }
+        self.last_target = Some(CastTarget {
+            ip: ip.clone(),
+            port,
+            name: name.clone(),
+        });
         let (width, height) = self.resolution.dims();
         let cfg = StreamConfig {
             target_ip: ip,
@@ -173,19 +140,173 @@ impl LocalCastView {
         self.active_stream = Some(start_streaming(cfg));
     }
 
-    fn active_input_mut(&mut self) -> Option<&mut String> {
-        match self.active_field {
+    fn stop_cast(&mut self) {
+        if let Some(ref s) = self.active_stream {
+            s.stop();
+        }
+    }
+
+    fn set_resolution(&mut self, preset: ResolutionPreset) {
+        if self.is_streaming() {
+            return;
+        }
+        self.resolution = preset;
+        self.save_settings();
+    }
+
+    fn set_fps(&mut self, fps: u32) {
+        if self.is_streaming() {
+            return;
+        }
+        self.fps = fps;
+        self.save_settings();
+    }
+
+    fn set_bitrate_mbps(&mut self, mbps: u32) {
+        self.bitrate_mbps = mbps;
+        if let Some(ref active) = self.active_stream {
+            active.set_bitrate_kbps(mbps * 1000);
+        }
+        self.save_settings();
+    }
+
+    fn set_encoder(&mut self, enc: EncoderChoice) {
+        if self.is_streaming() {
+            return;
+        }
+        self.encoder = enc;
+        self.save_settings();
+    }
+
+    fn toggle_audio(&mut self) {
+        self.audio_enabled = !self.audio_enabled;
+        if let Some(ref active) = self.active_stream {
+            active.set_audio_enabled(self.audio_enabled);
+        }
+        self.save_settings();
+    }
+
+    fn trigger_tv_scan(&mut self) {
+        self.discovery.send_probe();
+        self.last_probe = Instant::now();
+        self.tv_scan_until = Some(Instant::now() + Duration::from_millis(1400));
+    }
+
+    fn tray_snapshot(&self, window_open: bool) -> TraySnapshot {
+        let is_streaming = self.is_streaming();
+        let status_label = if is_streaming {
+            self.active_stream
+                .as_ref()
+                .map(|s| s.snapshot().state.localize(self.lang))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let mut discovered: Vec<CastTarget> = self
+            .discovery
+            .list_devices()
+            .into_iter()
+            .map(|d| CastTarget {
+                ip: d.ip,
+                port: d.stream_port,
+                name: d.name,
+            })
+            .collect();
+
+        let manual = self.manual_ip.trim();
+        if !manual.is_empty() && !discovered.iter().any(|d| d.ip == manual) {
+            discovered.push(CastTarget {
+                ip: manual.to_string(),
+                port: STREAM_PORT,
+                name: format!("TV ({})", manual),
+            });
+        }
+
+        TraySnapshot {
+            lang: self.lang,
+            window_open,
+            is_streaming,
+            status_label,
+            last_target: self.last_target.clone(),
+            discovered,
+            resolution: self.resolution,
+            fps: self.fps,
+            bitrate_mbps: self.bitrate_mbps,
+            encoder: self.encoder,
+            audio_enabled: self.audio_enabled,
+        }
+    }
+
+    fn sync_tray(&mut self, window_open: bool) {
+        if self.tray.is_none() {
+            return;
+        }
+        let snapshot = self.tray_snapshot(window_open);
+        if let Some(ref mut tray) = self.tray {
+            tray.sync(snapshot);
+        }
+    }
+
+    fn active_input_mut(&mut self, field: ActiveField) -> Option<&mut String> {
+        match field {
             ActiveField::ManualIp => Some(&mut self.manual_ip),
             ActiveField::AdbIp => Some(&mut self.adb_tv_ip),
             ActiveField::AdbApkPath => Some(&mut self.adb_apk_path),
             ActiveField::None => None,
         }
     }
+}
+
+pub struct LocalCastView {
+    state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    spinner_tick: usize,
+    active_field: ActiveField,
+}
+
+impl LocalCastView {
+    fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+
+        // Re-render whenever shared AppState is updated (e.g., from the system tray)
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+
+        // Periodic UI refresh timer (120ms) for smooth spinners and live stream telemetry
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let ok = this
+                .update(cx, |view, cx| {
+                    view.spinner_tick = view.spinner_tick.wrapping_add(1);
+                    cx.notify();
+                })
+                .is_ok();
+            if !ok {
+                break;
+            }
+        })
+        .detach();
+
+        Self {
+            state,
+            focus_handle,
+            spinner_tick: 0,
+            active_field: ActiveField::None,
+        }
+    }
+
+    fn spinner_frame(&self) -> &'static str {
+        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        FRAMES[self.spinner_tick % FRAMES.len()]
+    }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_field == ActiveField::None {
             return;
         }
+        let field = self.active_field;
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
 
@@ -193,71 +314,83 @@ impl LocalCastView {
             if let Some(item) = cx.read_from_clipboard() {
                 if let Some(text) = item.text() {
                     let clean = text.trim().replace('\n', "");
-                    if let Some(buf) = self.active_input_mut() {
-                        buf.push_str(&clean);
-                        self.save_settings();
-                        cx.notify();
-                    }
+                    self.state.update(cx, |s, cx| {
+                        if let Some(buf) = s.active_input_mut(field) {
+                            buf.push_str(&clean);
+                            s.save_settings();
+                            cx.notify();
+                        }
+                    });
                 }
             }
             return;
         }
 
         if ctrl && (key == "a" || key == "u") {
-            if let Some(buf) = self.active_input_mut() {
-                buf.clear();
-                self.save_settings();
-                cx.notify();
-            }
+            self.state.update(cx, |s, cx| {
+                if let Some(buf) = s.active_input_mut(field) {
+                    buf.clear();
+                    s.save_settings();
+                    cx.notify();
+                }
+            });
             return;
         }
 
         match key {
             "backspace" => {
-                if let Some(buf) = self.active_input_mut() {
-                    buf.pop();
-                    self.save_settings();
-                    cx.notify();
-                }
+                self.state.update(cx, |s, cx| {
+                    if let Some(buf) = s.active_input_mut(field) {
+                        buf.pop();
+                        s.save_settings();
+                        cx.notify();
+                    }
+                });
             }
             "escape" => {
                 self.active_field = ActiveField::None;
                 cx.notify();
             }
             "enter" => {
-                if self.active_field == ActiveField::ManualIp && !self.manual_ip.trim().is_empty() {
-                    let ip = self.manual_ip.trim().to_string();
-                    self.start_cast_to(ip.clone(), STREAM_PORT, format!("TV ({})", ip));
-                    cx.notify();
+                if field == ActiveField::ManualIp {
+                    self.state.update(cx, |s, cx| {
+                        let ip = s.manual_ip.trim().to_string();
+                        if !ip.is_empty() {
+                            s.start_cast_to(ip.clone(), STREAM_PORT, format!("TV ({})", ip));
+                            cx.notify();
+                        }
+                    });
                 }
             }
             _ => {
                 if !ctrl && !event.keystroke.modifiers.alt {
                     if let Some(ch) = &event.keystroke.key_char {
                         if !ch.chars().any(|c| c.is_control()) {
-                            if let Some(buf) = self.active_input_mut() {
-                                buf.push_str(ch);
-                                self.save_settings();
-                                cx.notify();
-                            }
+                            let ch = ch.clone();
+                            self.state.update(cx, |s, cx| {
+                                if let Some(buf) = s.active_input_mut(field) {
+                                    buf.push_str(&ch);
+                                    s.save_settings();
+                                    cx.notify();
+                                }
+                            });
                         }
                     } else if key.len() == 1 {
-                        if let Some(buf) = self.active_input_mut() {
-                            buf.push_str(key);
-                            self.save_settings();
-                            cx.notify();
-                        }
+                        let key_str = key.to_string();
+                        self.state.update(cx, |s, cx| {
+                            if let Some(buf) = s.active_input_mut(field) {
+                                buf.push_str(&key_str);
+                                s.save_settings();
+                                cx.notify();
+                            }
+                        });
                     }
                 }
             }
         }
     }
 
-    fn render_pill(
-        label: &'static str,
-        selected: bool,
-        disabled: bool,
-    ) -> gpui::Div {
+    fn render_pill(label: &'static str, selected: bool, disabled: bool) -> gpui::Div {
         let mut el = div()
             .px_3()
             .py_1()
@@ -340,18 +473,56 @@ impl LocalCastView {
 
 impl Render for LocalCastView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = strings(self.lang);
-        let is_streaming = self.is_streaming();
+        let (
+            lang,
+            is_streaming,
+            tv_scanning,
+            devices,
+            adb_snap,
+            adb_scanning,
+            resolution,
+            fps,
+            bitrate_mbps,
+            audio_enabled,
+            encoder,
+            manual_ip,
+            adb_tv_ip,
+            adb_apk_path,
+            active_stream_snap,
+        ) = {
+            let s = self.state.read(cx);
+            let adb_snap = s
+                .adb_state
+                .lock()
+                .map(|st| st.clone())
+                .unwrap_or_default();
+            let adb_scanning = adb_snap.scanning || s.adb_scan_until.is_some();
+            let active_stream_snap = s
+                .active_stream
+                .as_ref()
+                .map(|active| (active.snapshot(), active.is_running()));
+            (
+                s.lang,
+                s.is_streaming(),
+                s.tv_scan_until.is_some(),
+                s.discovery.list_devices(),
+                adb_snap,
+                adb_scanning,
+                s.resolution,
+                s.fps,
+                s.bitrate_mbps,
+                s.audio_enabled,
+                s.encoder,
+                s.manual_ip.clone(),
+                s.adb_tv_ip.clone(),
+                s.adb_apk_path.clone(),
+                active_stream_snap,
+            )
+        };
+
+        let t = strings(lang);
         let is_wide = window.viewport_size().width >= px(820.0);
         let spinner = self.spinner_frame();
-        let tv_scanning = self.tv_scan_until.is_some();
-        let devices: Vec<DiscoveredDevice> = self.discovery.list_devices();
-        let adb_snap = self
-            .adb_state
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default();
-        let adb_scanning = adb_snap.scanning || self.adb_scan_until.is_some();
 
         // Top Bar (responsive wrapping, never clips controls)
         let top_bar = div()
@@ -421,7 +592,7 @@ impl Render for LocalCastView {
                             .border_1()
                             .border_color(rgb(BORDER_SUBTLE))
                             .children(Language::all().into_iter().map(|l| {
-                                let active = self.lang == l;
+                                let active = lang == l;
                                 div()
                                     .px_2()
                                     .py_1()
@@ -434,9 +605,11 @@ impl Render for LocalCastView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            this.lang = l;
-                                            this.save_settings();
-                                            cx.notify();
+                                            this.state.update(cx, |s, cx| {
+                                                s.lang = l;
+                                                s.save_settings();
+                                                cx.notify();
+                                            });
                                         }),
                                     )
                                     .child(l.code())
@@ -466,11 +639,10 @@ impl Render for LocalCastView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.discovery.send_probe();
-                                    this.last_probe = Instant::now();
-                                    this.tv_scan_until =
-                                        Some(Instant::now() + Duration::from_millis(1400));
-                                    cx.notify();
+                                    this.state.update(cx, |s, cx| {
+                                        s.trigger_tv_scan();
+                                        cx.notify();
+                                    });
                                 }),
                             )
                             .child(if tv_scanning {
@@ -482,9 +654,7 @@ impl Render for LocalCastView {
             );
 
         // Active Stream Status Banner
-        let status_banner = self.active_stream.as_ref().map(|active| {
-            let stats = active.snapshot();
-            let running = active.is_running();
+        let status_banner = active_stream_snap.map(|(stats, running)| {
             let has_err = stats.last_error.is_some();
 
             let (bg_col, border_col) = if has_err {
@@ -514,7 +684,7 @@ impl Render for LocalCastView {
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(TEXT_PRIMARY))
-                                .child(stats.state.localize(self.lang)),
+                                .child(stats.state.localize(lang)),
                         )
                         .when(running && stats.video_frames > 0, |el| {
                             el.child(
@@ -539,7 +709,7 @@ impl Render for LocalCastView {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0xFCA5A5))
-                                    .child(err.localize(self.lang)),
+                                    .child(err.localize(lang)),
                             )
                         }),
                 )
@@ -556,10 +726,10 @@ impl Render for LocalCastView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                if let Some(ref s) = this.active_stream {
-                                    s.stop();
-                                }
-                                cx.notify();
+                                this.state.update(cx, |s, cx| {
+                                    s.stop_cast();
+                                    cx.notify();
+                                });
                             }),
                         )
                         .child(t.stop_cast)
@@ -577,8 +747,10 @@ impl Render for LocalCastView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.active_stream = None;
-                                cx.notify();
+                                this.state.update(cx, |s, cx| {
+                                    s.active_stream = None;
+                                    cx.notify();
+                                });
                             }),
                         )
                         .child(t.dismiss)
@@ -666,8 +838,12 @@ impl Render for LocalCastView {
                                     el.cursor_pointer().on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            this.start_cast_to(ip.clone(), port, name.clone());
-                                            cx.notify();
+                                            let ip = ip.clone();
+                                            let name = name.clone();
+                                            this.state.update(cx, |s, cx| {
+                                                s.start_cast_to(ip, port, name);
+                                                cx.notify();
+                                            });
                                         }),
                                     )
                                 })
@@ -677,7 +853,7 @@ impl Render for LocalCastView {
             }
         }
 
-        let can_manual_cast = !is_streaming && !self.manual_ip.trim().is_empty();
+        let can_manual_cast = !is_streaming && !manual_ip.trim().is_empty();
         let manual_card = div()
             .w_full()
             .min_w_0()
@@ -703,7 +879,7 @@ impl Render for LocalCastView {
                     .gap_2()
                     .child(self.render_text_input(
                         ActiveField::ManualIp,
-                        &self.manual_ip,
+                        &manual_ip,
                         t.ip_placeholder,
                         cx,
                     ))
@@ -725,15 +901,17 @@ impl Render for LocalCastView {
                                 el.cursor_pointer().on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
-                                        let ip = this.manual_ip.trim().to_string();
-                                        if !ip.is_empty() {
-                                            this.start_cast_to(
-                                                ip.clone(),
-                                                STREAM_PORT,
-                                                format!("TV ({})", ip),
-                                            );
-                                            cx.notify();
-                                        }
+                                        this.state.update(cx, |s, cx| {
+                                            let ip = s.manual_ip.trim().to_string();
+                                            if !ip.is_empty() {
+                                                s.start_cast_to(
+                                                    ip.clone(),
+                                                    STREAM_PORT,
+                                                    format!("TV ({})", ip),
+                                                );
+                                                cx.notify();
+                                            }
+                                        });
                                     }),
                                 )
                             })
@@ -807,16 +985,17 @@ impl Render for LocalCastView {
                         .map(|preset| {
                             Self::render_pill(
                                 preset.short_label(),
-                                self.resolution == preset,
+                                resolution == preset,
                                 is_streaming,
                             )
                             .when(!is_streaming, |el| {
                                 el.on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.resolution = preset;
-                                        this.save_settings();
-                                        cx.notify();
+                                        this.state.update(cx, |s, cx| {
+                                            s.set_resolution(preset);
+                                            cx.notify();
+                                        });
                                     }),
                                 )
                             })
@@ -838,17 +1017,20 @@ impl Render for LocalCastView {
                             .child(div().flex().gap_2().children([30u32, 60u32].into_iter().map(
                                 |fps_val| {
                                     let lbl = if fps_val == 30 { "30 FPS" } else { "60 FPS" };
-                                    Self::render_pill(lbl, self.fps == fps_val, is_streaming)
-                                        .when(!is_streaming, |el| {
+                                    Self::render_pill(lbl, fps == fps_val, is_streaming).when(
+                                        !is_streaming,
+                                        |el| {
                                             el.on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.fps = fps_val;
-                                                    this.save_settings();
-                                                    cx.notify();
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.set_fps(fps_val);
+                                                        cx.notify();
+                                                    });
                                                 }),
                                             )
-                                        })
+                                        },
+                                    )
                                 },
                             ))),
                     )
@@ -863,16 +1045,14 @@ impl Render for LocalCastView {
                                     .into_iter()
                                     .map(|(mbps, lbl)| {
                                         // Bitrate can be changed live even while streaming!
-                                        Self::render_pill(lbl, self.bitrate_mbps == mbps, false)
+                                        Self::render_pill(lbl, bitrate_mbps == mbps, false)
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.bitrate_mbps = mbps;
-                                                    if let Some(ref active) = this.active_stream {
-                                                        active.set_bitrate_kbps(mbps * 1000);
-                                                    }
-                                                    this.save_settings();
-                                                    cx.notify();
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.set_bitrate_mbps(mbps);
+                                                        cx.notify();
+                                                    });
                                                 }),
                                             )
                                     }),
@@ -895,15 +1075,16 @@ impl Render for LocalCastView {
                         ]
                         .into_iter()
                         .map(|(enc, lbl)| {
-                            Self::render_pill(lbl, self.encoder == enc, is_streaming).when(
+                            Self::render_pill(lbl, encoder == enc, is_streaming).when(
                                 !is_streaming,
                                 |el| {
                                     el.on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            this.encoder = enc;
-                                            this.save_settings();
-                                            cx.notify();
+                                            this.state.update(cx, |s, cx| {
+                                                s.set_encoder(enc);
+                                                cx.notify();
+                                            });
                                         }),
                                     )
                                 },
@@ -926,23 +1107,21 @@ impl Render for LocalCastView {
                     )
                     .child(
                         Self::render_pill(
-                            if self.audio_enabled {
+                            if audio_enabled {
                                 t.audio_on
                             } else {
                                 t.audio_off
                             },
-                            self.audio_enabled,
+                            audio_enabled,
                             false,
                         )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.audio_enabled = !this.audio_enabled;
-                                if let Some(ref active) = this.active_stream {
-                                    active.set_audio_enabled(this.audio_enabled);
-                                }
-                                this.save_settings();
-                                cx.notify();
+                                this.state.update(cx, |s, cx| {
+                                    s.toggle_audio();
+                                    cx.notify();
+                                });
                             }),
                         ),
                     ),
@@ -974,7 +1153,7 @@ impl Render for LocalCastView {
         } else {
             for dev in &adb_snap.discovered {
                 let ip_click = dev.ip.clone();
-                let is_selected = self.adb_tv_ip.trim() == dev.ip;
+                let is_selected = adb_tv_ip.trim() == dev.ip;
                 adb_devices_el = adb_devices_el.child(
                     div()
                         .px_3()
@@ -1009,9 +1188,12 @@ impl Render for LocalCastView {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.adb_tv_ip = ip_click.clone();
-                                        this.save_settings();
-                                        cx.notify();
+                                        let ip_click = ip_click.clone();
+                                        this.state.update(cx, |s, cx| {
+                                            s.adb_tv_ip = ip_click;
+                                            s.save_settings();
+                                            cx.notify();
+                                        });
                                     }),
                                 )
                                 .child(t.adb_select),
@@ -1021,8 +1203,8 @@ impl Render for LocalCastView {
         }
 
         let can_adb_install = !adb_snap.in_progress
-            && !self.adb_tv_ip.trim().is_empty()
-            && !self.adb_apk_path.trim().is_empty();
+            && !adb_tv_ip.trim().is_empty()
+            && !adb_apk_path.trim().is_empty();
 
         let adb_card = div()
             .p_4()
@@ -1067,10 +1249,12 @@ impl Render for LocalCastView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.adb_scan_until =
-                                        Some(Instant::now() + Duration::from_millis(900));
-                                    scan_adb_tvs(this.adb_state.clone());
-                                    cx.notify();
+                                    this.state.update(cx, |s, cx| {
+                                        s.adb_scan_until =
+                                            Some(Instant::now() + Duration::from_millis(900));
+                                        scan_adb_tvs(s.adb_state.clone());
+                                        cx.notify();
+                                    });
                                 }),
                             )
                             .child(if adb_scanning {
@@ -1090,7 +1274,7 @@ impl Render for LocalCastView {
                     .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.adb_tv_ip))
                     .child(self.render_text_input(
                         ActiveField::AdbIp,
-                        &self.adb_tv_ip,
+                        &adb_tv_ip,
                         t.ip_placeholder,
                         cx,
                     )),
@@ -1108,7 +1292,7 @@ impl Render for LocalCastView {
                             .gap_2()
                             .child(self.render_text_input(
                                 ActiveField::AdbApkPath,
-                                &self.adb_apk_path,
+                                &adb_apk_path,
                                 "../android-tv/app/build/outputs/apk/debug/app-debug.apk",
                                 cx,
                             ))
@@ -1127,20 +1311,21 @@ impl Render for LocalCastView {
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|_this, _, _, cx| {
+                                        cx.listener(|this, _, _, cx| {
+                                            let state = this.state.clone();
                                             let receiver = cx.prompt_for_paths(PathPromptOptions {
                                                 files: true,
                                                 directories: false,
                                                 multiple: false,
                                                 prompt: Some("LocalCast TV APK".into()),
                                             });
-                                            cx.spawn(async move |this, cx| {
+                                            cx.spawn(async move |_this, cx| {
                                                 if let Ok(Ok(Some(paths))) = receiver.await {
                                                     if let Some(path) = paths.into_iter().next() {
-                                                        let _ = this.update(cx, |view, cx| {
-                                                            view.adb_apk_path =
+                                                        let _ = state.update(cx, |s, cx| {
+                                                            s.adb_apk_path =
                                                                 path.to_string_lossy().to_string();
-                                                            view.save_settings();
+                                                            s.save_settings();
                                                             cx.notify();
                                                         });
                                                     }
@@ -1172,12 +1357,14 @@ impl Render for LocalCastView {
                         el.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                install_apk_over_adb(
-                                    this.adb_tv_ip.trim().to_string(),
-                                    this.adb_apk_path.trim().to_string(),
-                                    this.adb_state.clone(),
-                                );
-                                cx.notify();
+                                this.state.update(cx, |s, cx| {
+                                    install_apk_over_adb(
+                                        s.adb_tv_ip.trim().to_string(),
+                                        s.adb_apk_path.trim().to_string(),
+                                        s.adb_state.clone(),
+                                    );
+                                    cx.notify();
+                                });
                             }),
                         )
                     })
@@ -1199,7 +1386,7 @@ impl Render for LocalCastView {
                         } else {
                             0x5EEAD4
                         }))
-                        .child(status.localize(self.lang)),
+                        .child(status.localize(lang)),
                 )
             });
 
@@ -1261,38 +1448,207 @@ impl Render for LocalCastView {
     }
 }
 
+fn open_main_window(state: Entity<AppState>, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
+    let result = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(460.0), px(500.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("LocalCast".into()),
+                ..Default::default()
+            }),
+            app_id: Some("localcast".into()),
+            ..Default::default()
+        },
+        |window, cx| {
+            cx.new(|cx| {
+                let view = LocalCastView::new(state.clone(), cx);
+                view.focus_handle.focus(window);
+                view
+            })
+        },
+    );
+
+    if let Err(err) = result {
+        log::error!("Failed to open LocalCast GPUI window: {}", err);
+    } else {
+        cx.activate(true);
+        state.update(cx, |s, _| s.sync_tray(true));
+    }
+}
+
+fn close_all_windows(cx: &mut App) {
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+}
+
 pub fn run_gui() {
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
+        let state = cx.new(|_cx| AppState::new());
 
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
+        let initial_snapshot = state.read(cx).tray_snapshot(true);
+        let tray_rx = if let Some((controller, rx)) = TrayController::spawn(initial_snapshot) {
+            state.update(cx, |s, _| s.tray = Some(controller));
+            Some(rx)
+        } else {
+            None
+        };
+
+        // Keep running in the system tray when the window is closed; quit if no tray is active.
+        cx.on_window_closed({
+            let state = state.clone();
+            move |cx| {
+                if cx.windows().is_empty() {
+                    let has_tray = state.read(cx).tray.is_some();
+                    if has_tray {
+                        state.update(cx, |s, _| s.sync_tray(false));
+                    } else {
+                        cx.quit();
+                    }
+                }
             }
         })
         .detach();
 
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(460.0), px(500.0))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("LocalCast".into()),
-                    ..Default::default()
-                }),
-                app_id: Some("localcast".into()),
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    let view = LocalCastView::new(cx);
-                    view.focus_handle.focus(window);
-                    view
-                })
-            },
-        )
-        .expect("Failed to open LocalCast GPUI window");
+        open_main_window(state.clone(), cx);
 
-        cx.activate(true);
+        // App-level background loop: handles tray commands, periodic discovery probes, and tray state sync.
+        cx.spawn({
+            let state = state.clone();
+            async move |cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+
+                let mut should_quit = false;
+
+                if let Some(ref rx) = tray_rx {
+                    while let Ok(cmd) = rx.try_recv() {
+                        let res = cx.update(|cx| match cmd {
+                            TrayCommand::ToggleWindow => {
+                                if cx.windows().is_empty() {
+                                    open_main_window(state.clone(), cx);
+                                } else {
+                                    close_all_windows(cx);
+                                }
+                            }
+                            TrayCommand::ShowWindow => {
+                                if cx.windows().is_empty() {
+                                    open_main_window(state.clone(), cx);
+                                } else {
+                                    cx.activate(true);
+                                    if let Some(w) = cx.windows().into_iter().next() {
+                                        let _ = w.update(cx, |_, window, _| {
+                                            window.activate_window();
+                                        });
+                                    }
+                                }
+                            }
+                            TrayCommand::HideWindow => {
+                                close_all_windows(cx);
+                            }
+                            TrayCommand::StartCast(target) => {
+                                state.update(cx, |s, cx| {
+                                    s.start_cast_to(target.ip, target.port, target.name);
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::StopCast => {
+                                state.update(cx, |s, cx| {
+                                    s.stop_cast();
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::ScanTvs => {
+                                state.update(cx, |s, cx| {
+                                    s.trigger_tv_scan();
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::SetResolution(preset) => {
+                                state.update(cx, |s, cx| {
+                                    s.set_resolution(preset);
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::SetFps(fps) => {
+                                state.update(cx, |s, cx| {
+                                    s.set_fps(fps);
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::SetBitrateMbps(mbps) => {
+                                state.update(cx, |s, cx| {
+                                    s.set_bitrate_mbps(mbps);
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::SetEncoder(enc) => {
+                                state.update(cx, |s, cx| {
+                                    s.set_encoder(enc);
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::ToggleAudio => {
+                                state.update(cx, |s, cx| {
+                                    s.toggle_audio();
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::Quit => {
+                                state.update(cx, |s, _| {
+                                    s.stop_cast();
+                                    if let Some(ref tray) = s.tray {
+                                        tray.shutdown();
+                                    }
+                                });
+                                cx.quit();
+                                should_quit = true;
+                            }
+                        });
+                        if res.is_err() || should_quit {
+                            break;
+                        }
+                    }
+                }
+
+                if should_quit {
+                    break;
+                }
+
+                let ok = cx
+                    .update(|cx| {
+                        let window_open = !cx.windows().is_empty();
+                        state.update(cx, |s, _| {
+                            if let Some(until) = s.tv_scan_until {
+                                if Instant::now() >= until {
+                                    s.tv_scan_until = None;
+                                }
+                            }
+                            if let Some(until) = s.adb_scan_until {
+                                if Instant::now() >= until {
+                                    s.adb_scan_until = None;
+                                }
+                            }
+                            if !s.is_streaming() && s.last_probe.elapsed() >= Duration::from_secs(2)
+                            {
+                                s.discovery.send_light_probe();
+                                s.last_probe = Instant::now();
+                            }
+                            s.sync_tray(window_open);
+                        });
+                    })
+                    .is_ok();
+
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
     });
 }

@@ -78,6 +78,13 @@ pub struct Strings {
     pub stats_frames: &'static str,
     pub stats_audio: &'static str,
     pub stats_encoder: &'static str,
+    pub tray_ready: &'static str,
+    pub tray_start_cast: &'static str,
+    pub tray_cast_to: &'static str,
+    pub tray_no_tv: &'static str,
+    pub tray_show_window: &'static str,
+    pub tray_hide_window: &'static str,
+    pub tray_quit: &'static str,
 }
 
 pub fn strings(lang: Language) -> Strings {
@@ -122,6 +129,13 @@ pub fn strings(lang: Language) -> Strings {
             stats_frames: "Frames",
             stats_audio: "Audio",
             stats_encoder: "Encoder",
+            tray_ready: "Ready",
+            tray_start_cast: "Start Cast",
+            tray_cast_to: "Cast to TV",
+            tray_no_tv: "No TV discovered",
+            tray_show_window: "Show LocalCast",
+            tray_hide_window: "Hide Window",
+            tray_quit: "Quit",
         },
         Language::Tr => Strings {
             subtitle: "İnternetsiz Yerel Ağ Ekran Yansıtma (Wayland → Android TV)",
@@ -163,6 +177,13 @@ pub fn strings(lang: Language) -> Strings {
             stats_frames: "Kare",
             stats_audio: "Ses",
             stats_encoder: "Kodlayıcı",
+            tray_ready: "Hazır",
+            tray_start_cast: "Yayını Başlat",
+            tray_cast_to: "TV'ye Yansıt",
+            tray_no_tv: "TV bulunamadı",
+            tray_show_window: "LocalCast'i Göster",
+            tray_hide_window: "Pencereyi Gizle",
+            tray_quit: "Çıkış",
         },
         Language::De => Strings {
             subtitle: "Lokale Bildschirmspiegelung ohne Internet (Wayland → Android TV)",
@@ -204,6 +225,13 @@ pub fn strings(lang: Language) -> Strings {
             stats_frames: "Frames",
             stats_audio: "Audio",
             stats_encoder: "Encoder",
+            tray_ready: "Bereit",
+            tray_start_cast: "Spiegeln starten",
+            tray_cast_to: "Auf TV spiegeln",
+            tray_no_tv: "Kein TV gefunden",
+            tray_show_window: "LocalCast anzeigen",
+            tray_hide_window: "Fenster ausblenden",
+            tray_quit: "Beenden",
         },
     }
 }

@@ -8,6 +8,7 @@ mod protocol;
 mod settings;
 mod streamer;
 mod test_receiver;
+mod tray;
 
 use anyhow::Result;
 

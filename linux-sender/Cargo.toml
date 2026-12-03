@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 gpui = "0.2.2"
+ksni = { version = "0.3", features = ["blocking"] }
 gstreamer = "0.23"
 gstreamer-app = "0.23"
 ashpd = { version = "0.9", default-features = false, features = ["tokio"] }
