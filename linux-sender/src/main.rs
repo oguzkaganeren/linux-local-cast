@@ -5,6 +5,7 @@ mod gui;
 mod i18n;
 mod portal;
 mod protocol;
+mod settings;
 mod streamer;
 mod test_receiver;
 

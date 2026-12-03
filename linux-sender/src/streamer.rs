@@ -8,6 +8,7 @@ use crate::protocol::{
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use serde::{Deserialize, Serialize};
 use std::io::{BufReader, BufWriter, Write};
 use std::net::TcpStream;
 use std::os::fd::IntoRawFd;
@@ -31,7 +32,8 @@ fn shared_tokio_rt() -> &'static tokio::runtime::Runtime {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EncoderChoice {
     Auto,
     Nvenc,

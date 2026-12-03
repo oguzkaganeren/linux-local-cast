@@ -1,0 +1,275 @@
+use crate::i18n::Language;
+use crate::streamer::EncoderChoice;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResolutionPreset {
+    #[serde(rename = "720p")]
+    Hd720,
+    #[serde(rename = "1080p")]
+    Fhd1080,
+    #[serde(rename = "1440p")]
+    Qhd1440,
+    #[serde(rename = "4k")]
+    Uhd4k,
+}
+
+impl ResolutionPreset {
+    pub fn dims(&self) -> (u32, u32) {
+        match self {
+            Self::Hd720 => (1280, 720),
+            Self::Fhd1080 => (1920, 1080),
+            Self::Qhd1440 => (2560, 1440),
+            Self::Uhd4k => (3840, 2160),
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Hd720 => "720p",
+            Self::Fhd1080 => "1080p",
+            Self::Qhd1440 => "1440p",
+            Self::Uhd4k => "4K",
+        }
+    }
+}
+
+fn default_lang() -> Language {
+    Language::detect_system()
+}
+
+fn default_resolution() -> ResolutionPreset {
+    ResolutionPreset::Fhd1080
+}
+
+fn default_fps() -> u32 {
+    60
+}
+
+fn default_bitrate_mbps() -> u32 {
+    12
+}
+
+fn default_audio_enabled() -> bool {
+    true
+}
+
+fn default_encoder() -> EncoderChoice {
+    EncoderChoice::Auto
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    #[serde(default = "default_lang")]
+    pub lang: Language,
+    #[serde(default = "default_resolution")]
+    pub resolution: ResolutionPreset,
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    #[serde(default = "default_bitrate_mbps")]
+    pub bitrate_mbps: u32,
+    #[serde(default = "default_audio_enabled")]
+    pub audio_enabled: bool,
+    #[serde(default = "default_encoder")]
+    pub encoder: EncoderChoice,
+    #[serde(default)]
+    pub manual_ip: String,
+    #[serde(default)]
+    pub adb_tv_ip: String,
+    #[serde(default)]
+    pub adb_apk_path: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            lang: default_lang(),
+            resolution: default_resolution(),
+            fps: default_fps(),
+            bitrate_mbps: default_bitrate_mbps(),
+            audio_enabled: default_audio_enabled(),
+            encoder: default_encoder(),
+            manual_ip: String::new(),
+            adb_tv_ip: String::new(),
+            adb_apk_path: String::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    fn sanitized(mut self) -> Self {
+        if !matches!(self.fps, 30 | 60) {
+            self.fps = default_fps();
+        }
+        if !matches!(self.bitrate_mbps, 6 | 12 | 18 | 25) {
+            self.bitrate_mbps = default_bitrate_mbps();
+        }
+        self
+    }
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return Some(p.join("localcast").join("settings.json"));
+            }
+        }
+    }
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("localcast")
+            .join("settings.json")
+    })
+}
+
+pub fn load() -> AppSettings {
+    match config_path() {
+        Some(path) => load_from(&path),
+        None => {
+            log::warn!("Could not determine config directory; using default settings");
+            AppSettings::default()
+        }
+    }
+}
+
+pub fn load_from(path: &Path) -> AppSettings {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return AppSettings::default();
+        }
+        Err(err) => {
+            log::warn!("Failed to read settings from {}: {}", path.display(), err);
+            return AppSettings::default();
+        }
+    };
+
+    match serde_json::from_str::<AppSettings>(&raw) {
+        Ok(parsed) => parsed.sanitized(),
+        Err(err) => {
+            log::warn!(
+                "Failed to parse settings from {}: {}; falling back to defaults",
+                path.display(),
+                err
+            );
+            AppSettings::default()
+        }
+    }
+}
+
+pub fn save(settings: &AppSettings) {
+    let Some(path) = config_path() else {
+        log::warn!("Could not determine config directory; skipping settings save");
+        return;
+    };
+    if let Err(err) = save_to(&path, settings) {
+        log::warn!("Failed to save settings to {}: {}", path.display(), err);
+    }
+}
+
+pub fn save_to(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+    }
+
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_settings_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("localcast-test-{}-{}-{}", tag, std::process::id(), nanos))
+            .join("settings.json")
+    }
+
+    #[test]
+    fn roundtrip_preserves_all_saved_settings() {
+        let path = temp_settings_path("roundtrip");
+        let saved = AppSettings {
+            lang: Language::Tr,
+            resolution: ResolutionPreset::Uhd4k,
+            fps: 30,
+            bitrate_mbps: 25,
+            audio_enabled: false,
+            encoder: EncoderChoice::Nvenc,
+            manual_ip: "192.168.1.42".to_string(),
+            adb_tv_ip: "192.168.1.50".to_string(),
+            adb_apk_path: "/tmp/localcast-tv.apk".to_string(),
+        };
+
+        save_to(&path, &saved).expect("save settings");
+        let loaded = load_from(&path);
+        assert_eq!(loaded, saved);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn partial_and_invalid_values_fall_back_safely() {
+        let path = temp_settings_path("partial");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"lang":"de","resolution":"1440p","fps":144,"bitrate_mbps":999,"audio_enabled":false}"#,
+        )
+        .unwrap();
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.lang, Language::De);
+        assert_eq!(loaded.resolution, ResolutionPreset::Qhd1440);
+        assert_eq!(loaded.fps, 60);
+        assert_eq!(loaded.bitrate_mbps, 12);
+        assert!(!loaded.audio_enabled);
+        assert_eq!(loaded.encoder, EncoderChoice::Auto);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn corrupt_json_returns_defaults() {
+        let path = temp_settings_path("corrupt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{ not valid json").unwrap();
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded, AppSettings::default());
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}

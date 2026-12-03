@@ -4,6 +4,7 @@ use crate::adb_install::{
 use crate::discovery::{DiscoveredDevice, DiscoveryManager};
 use crate::i18n::{strings, Language};
 use crate::protocol::STREAM_PORT;
+use crate::settings::{self, AppSettings, ResolutionPreset};
 use crate::streamer::{start_streaming, ActiveStream, EncoderChoice, StreamConfig};
 use gpui::{
     div, prelude::*, px, rgb, size, App, Application, Bounds, Context, FocusHandle, FontWeight,
@@ -26,34 +27,6 @@ const ACCENT_RED: u32 = 0xDC2626;
 const TEXT_PRIMARY: u32 = 0xF1F5F9;
 const TEXT_MUTED: u32 = 0x94A3B8;
 const TEXT_DIM: u32 = 0x64748B;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResolutionPreset {
-    Hd720,
-    Fhd1080,
-    Qhd1440,
-    Uhd4k,
-}
-
-impl ResolutionPreset {
-    fn dims(&self) -> (u32, u32) {
-        match self {
-            Self::Hd720 => (1280, 720),
-            Self::Fhd1080 => (1920, 1080),
-            Self::Qhd1440 => (2560, 1440),
-            Self::Uhd4k => (3840, 2160),
-        }
-    }
-
-    fn short_label(&self) -> &'static str {
-        match self {
-            Self::Hd720 => "720p",
-            Self::Fhd1080 => "1080p",
-            Self::Qhd1440 => "1440p",
-            Self::Uhd4k => "4K",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveField {
@@ -126,26 +99,47 @@ impl LocalCastView {
         })
         .detach();
 
+        let saved = settings::load();
+        let adb_apk_path = if saved.adb_apk_path.trim().is_empty() {
+            find_default_apk_path()
+        } else {
+            saved.adb_apk_path
+        };
+
         Self {
             focus_handle,
-            lang: Language::detect_system(),
+            lang: saved.lang,
             discovery: DiscoveryManager::start(),
             last_probe: Instant::now(),
             active_stream: None,
             spinner_tick: 0,
             tv_scan_until: Some(Instant::now() + Duration::from_millis(1200)),
             adb_scan_until: None,
-            resolution: ResolutionPreset::Fhd1080,
-            fps: 60,
-            bitrate_mbps: 12,
-            audio_enabled: true,
-            encoder: EncoderChoice::Auto,
+            resolution: saved.resolution,
+            fps: saved.fps,
+            bitrate_mbps: saved.bitrate_mbps,
+            audio_enabled: saved.audio_enabled,
+            encoder: saved.encoder,
             active_field: ActiveField::None,
-            manual_ip: String::new(),
-            adb_tv_ip: String::new(),
-            adb_apk_path: find_default_apk_path(),
+            manual_ip: saved.manual_ip,
+            adb_tv_ip: saved.adb_tv_ip,
+            adb_apk_path,
             adb_state,
         }
+    }
+
+    fn save_settings(&self) {
+        settings::save(&AppSettings {
+            lang: self.lang,
+            resolution: self.resolution,
+            fps: self.fps,
+            bitrate_mbps: self.bitrate_mbps,
+            audio_enabled: self.audio_enabled,
+            encoder: self.encoder,
+            manual_ip: self.manual_ip.clone(),
+            adb_tv_ip: self.adb_tv_ip.clone(),
+            adb_apk_path: self.adb_apk_path.clone(),
+        });
     }
 
     fn spinner_frame(&self) -> &'static str {
@@ -201,6 +195,7 @@ impl LocalCastView {
                     let clean = text.trim().replace('\n', "");
                     if let Some(buf) = self.active_input_mut() {
                         buf.push_str(&clean);
+                        self.save_settings();
                         cx.notify();
                     }
                 }
@@ -211,6 +206,7 @@ impl LocalCastView {
         if ctrl && (key == "a" || key == "u") {
             if let Some(buf) = self.active_input_mut() {
                 buf.clear();
+                self.save_settings();
                 cx.notify();
             }
             return;
@@ -220,6 +216,7 @@ impl LocalCastView {
             "backspace" => {
                 if let Some(buf) = self.active_input_mut() {
                     buf.pop();
+                    self.save_settings();
                     cx.notify();
                 }
             }
@@ -240,12 +237,14 @@ impl LocalCastView {
                         if !ch.chars().any(|c| c.is_control()) {
                             if let Some(buf) = self.active_input_mut() {
                                 buf.push_str(ch);
+                                self.save_settings();
                                 cx.notify();
                             }
                         }
                     } else if key.len() == 1 {
                         if let Some(buf) = self.active_input_mut() {
                             buf.push_str(key);
+                            self.save_settings();
                             cx.notify();
                         }
                     }
@@ -436,6 +435,7 @@ impl Render for LocalCastView {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             this.lang = l;
+                                            this.save_settings();
                                             cx.notify();
                                         }),
                                     )
@@ -815,6 +815,7 @@ impl Render for LocalCastView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         this.resolution = preset;
+                                        this.save_settings();
                                         cx.notify();
                                     }),
                                 )
@@ -843,6 +844,7 @@ impl Render for LocalCastView {
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.fps = fps_val;
+                                                    this.save_settings();
                                                     cx.notify();
                                                 }),
                                             )
@@ -869,6 +871,7 @@ impl Render for LocalCastView {
                                                     if let Some(ref active) = this.active_stream {
                                                         active.set_bitrate_kbps(mbps * 1000);
                                                     }
+                                                    this.save_settings();
                                                     cx.notify();
                                                 }),
                                             )
@@ -899,6 +902,7 @@ impl Render for LocalCastView {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             this.encoder = enc;
+                                            this.save_settings();
                                             cx.notify();
                                         }),
                                     )
@@ -937,6 +941,7 @@ impl Render for LocalCastView {
                                 if let Some(ref active) = this.active_stream {
                                     active.set_audio_enabled(this.audio_enabled);
                                 }
+                                this.save_settings();
                                 cx.notify();
                             }),
                         ),
@@ -1005,6 +1010,7 @@ impl Render for LocalCastView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         this.adb_tv_ip = ip_click.clone();
+                                        this.save_settings();
                                         cx.notify();
                                     }),
                                 )
@@ -1134,6 +1140,7 @@ impl Render for LocalCastView {
                                                         let _ = this.update(cx, |view, cx| {
                                                             view.adb_apk_path =
                                                                 path.to_string_lossy().to_string();
+                                                            view.save_settings();
                                                             cx.notify();
                                                         });
                                                     }
