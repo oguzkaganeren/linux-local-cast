@@ -46,6 +46,8 @@ pub struct ReceiverBeacon {
     pub width: u32,
     #[serde(default = "default_height")]
     pub height: u32,
+    #[serde(default = "default_codecs")]
+    pub codecs: Vec<String>,
 }
 
 fn default_stream_port() -> u16 {
@@ -57,6 +59,12 @@ fn default_width() -> u32 {
 fn default_height() -> u32 {
     1080
 }
+fn default_codecs() -> Vec<String> {
+    vec!["h264".to_string()]
+}
+fn default_low_latency() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartHandshake {
@@ -67,6 +75,8 @@ pub struct StartHandshake {
     pub height: u32,
     pub fps: u32,
     pub video_codec: String,
+    #[serde(default = "default_low_latency")]
+    pub low_latency: bool,
     pub audio_enabled: bool,
     pub audio_sample_rate: u32,
     pub audio_channels: u32,

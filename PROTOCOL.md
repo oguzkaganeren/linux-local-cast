@@ -16,9 +16,11 @@ LocalCast uses UDP broadcast (`255.255.255.255:53318`) and IPv4 multicast (`224.
   "model": "Android TV",
   "stream_port": 53320,
   "width": 1920,
-  "height": 1080
+  "height": 1080,
+  "codecs": ["h264", "h265"]
 }
 ```
+*(Older receivers omit `codecs`; senders default to `["h264"]`.)*
 
 ### Sender Probe (PC -> LAN, on startup and manual refresh)
 ```json
@@ -40,8 +42,9 @@ TCP with `TCP_NODELAY` prevents H.264 P-frame corruption from dropped UDP packet
 
 1. **Sender -> Receiver**:
 ```json
-{"type":"start","version":1,"width":1920,"height":1080,"fps":60,"video_codec":"h264","audio_enabled":true,"audio_sample_rate":48000,"audio_channels":2,"audio_format":"pcm_s16le","sender_name":"cachyos-pc"}
+{"type":"start","version":1,"width":1920,"height":1080,"fps":60,"video_codec":"h265","low_latency":true,"audio_enabled":true,"audio_sample_rate":48000,"audio_channels":2,"audio_format":"pcm_s16le","sender_name":"cachyos-pc"}
 ```
+*(Supported `video_codec` values: `"h264"` (default) and `"h265"`. `low_latency` defaults to `true` for Game mode; `false` enables smooth VSync jitter buffering.)*
 
 2. **Receiver -> Sender**:
 ```json
@@ -63,7 +66,7 @@ Immediately after `{"type":"ok"}\n`, the sender writes a continuous sequence of 
 | 9 | 4 | `u32` BE | `payload_len` | Payload size in bytes (max 16 MiB) |
 | 13 | `payload_len` | `[u8]` | `payload` | Raw frame payload |
 
-- **Video (`0x01`)**: H.264 Annex-B byte-stream (`00 00 00 01` start codes), aligned to Access Units (1 frame per packet), with SPS/PPS repeated on every IDR keyframe (`config-interval=-1`).
+- **Video (`0x01`)**: H.264 or H.265/HEVC Annex-B byte-stream (`00 00 00 01` start codes), aligned to Access Units (1 frame per packet), with VPS/SPS/PPS repeated on every IDR keyframe (`config-interval=-1`).
 - **Audio (`0x02`)**: Raw interleaved 16-bit signed little-endian PCM (`pcm_s16le`), 48000 Hz, 2 channels (stereo). Zero encoding/decoding latency.
 - **Keepalive (`0x03`)**: Empty payload (`payload_len = 0`), sent periodically if video is idle.
 - **Stop (`0x04`)**: Empty payload (`payload_len = 0`), graceful disconnect.

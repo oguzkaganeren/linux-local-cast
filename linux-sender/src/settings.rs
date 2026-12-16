@@ -1,5 +1,5 @@
 use crate::i18n::Language;
-use crate::streamer::EncoderChoice;
+use crate::streamer::{CodecChoice, EncoderChoice, StreamMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -61,6 +61,18 @@ fn default_encoder() -> EncoderChoice {
     EncoderChoice::Auto
 }
 
+fn default_codec() -> CodecChoice {
+    CodecChoice::Auto
+}
+
+fn default_mode() -> StreamMode {
+    StreamMode::Game
+}
+
+fn default_adaptive_bitrate() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -76,6 +88,12 @@ pub struct AppSettings {
     pub audio_enabled: bool,
     #[serde(default = "default_encoder")]
     pub encoder: EncoderChoice,
+    #[serde(default = "default_codec")]
+    pub codec: CodecChoice,
+    #[serde(default = "default_mode")]
+    pub mode: StreamMode,
+    #[serde(default = "default_adaptive_bitrate")]
+    pub adaptive_bitrate: bool,
     #[serde(default)]
     pub manual_ip: String,
     #[serde(default)]
@@ -93,6 +111,9 @@ impl Default for AppSettings {
             bitrate_mbps: default_bitrate_mbps(),
             audio_enabled: default_audio_enabled(),
             encoder: default_encoder(),
+            codec: default_codec(),
+            mode: default_mode(),
+            adaptive_bitrate: default_adaptive_bitrate(),
             manual_ip: String::new(),
             adb_tv_ip: String::new(),
             adb_apk_path: String::new(),
@@ -102,10 +123,10 @@ impl Default for AppSettings {
 
 impl AppSettings {
     fn sanitized(mut self) -> Self {
-        if !matches!(self.fps, 30 | 60) {
+        if !matches!(self.fps, 30 | 60 | 120) {
             self.fps = default_fps();
         }
-        if !matches!(self.bitrate_mbps, 6 | 12 | 18 | 25) {
+        if !matches!(self.bitrate_mbps, 6 | 12 | 18 | 25 | 40) {
             self.bitrate_mbps = default_bitrate_mbps();
         }
         self
@@ -225,9 +246,12 @@ mod tests {
             lang: Language::Tr,
             resolution: ResolutionPreset::Uhd4k,
             fps: 30,
-            bitrate_mbps: 25,
+            bitrate_mbps: 40,
             audio_enabled: false,
             encoder: EncoderChoice::Nvenc,
+            codec: CodecChoice::H265,
+            mode: StreamMode::Smooth,
+            adaptive_bitrate: false,
             manual_ip: "192.168.1.42".to_string(),
             adb_tv_ip: "192.168.1.50".to_string(),
             adb_apk_path: "/tmp/localcast-tv.apk".to_string(),

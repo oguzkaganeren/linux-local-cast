@@ -17,7 +17,16 @@ pub struct DiscoveredDevice {
     pub stream_port: u16,
     pub width: u32,
     pub height: u32,
+    pub codecs: Vec<String>,
     pub last_seen: Instant,
+}
+
+impl DiscoveredDevice {
+    pub fn supports_h265(&self) -> bool {
+        self.codecs
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("h265") || c.eq_ignore_ascii_case("hevc"))
+    }
 }
 
 pub struct DiscoveryManager {
@@ -154,6 +163,7 @@ fn spawn_receiver_loop(
                                     stream_port: beacon.stream_port,
                                     width: beacon.width,
                                     height: beacon.height,
+                                    codecs: beacon.codecs,
                                     last_seen: Instant::now(),
                                 };
                                 if let Ok(mut map) = devices.lock() {
@@ -291,6 +301,7 @@ mod tests {
                 stream_port: STREAM_PORT,
                 width: 1920,
                 height: 1080,
+                codecs: vec!["h264".to_string(), "h265".to_string()],
             };
             let reply = serde_json::to_vec(&beacon).unwrap();
             if let Ok((len, src)) = rx_sock.recv_from(&mut buf) {

@@ -1,6 +1,6 @@
 use crate::i18n::{strings, Language};
 use crate::settings::ResolutionPreset;
-use crate::streamer::EncoderChoice;
+use crate::streamer::{CodecChoice, EncoderChoice, StreamMode};
 use ksni::blocking::TrayMethods;
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 use std::sync::mpsc;
@@ -10,6 +10,7 @@ pub struct CastTarget {
     pub ip: String,
     pub port: u16,
     pub name: String,
+    pub supports_h265: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,9 @@ pub struct TraySnapshot {
     pub fps: u32,
     pub bitrate_mbps: u32,
     pub encoder: EncoderChoice,
+    pub codec: CodecChoice,
+    pub mode: StreamMode,
+    pub adaptive_bitrate: bool,
     pub audio_enabled: bool,
 }
 
@@ -39,6 +43,9 @@ pub enum TrayCommand {
     SetFps(u32),
     SetBitrateMbps(u32),
     SetEncoder(EncoderChoice),
+    SetCodec(CodecChoice),
+    SetMode(StreamMode),
+    ToggleAdaptiveBitrate,
     ToggleAudio,
     Quit,
 }
@@ -197,7 +204,7 @@ impl Tray for LocalCastTray {
 
         items.push(MenuItem::Separator);
 
-        // Live-editable settings: System Audio & Bitrate
+        // Live-editable settings: System Audio, Adaptive Bitrate & Bitrate
         items.push(
             CheckmarkItem {
                 label: t.system_audio.into(),
@@ -210,7 +217,19 @@ impl Tray for LocalCastTray {
             .into(),
         );
 
-        let bitrates = [6u32, 12, 18, 25];
+        items.push(
+            CheckmarkItem {
+                label: t.adaptive_bitrate.into(),
+                checked: self.state.adaptive_bitrate,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleAdaptiveBitrate);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        let bitrates = [6u32, 12, 18, 25, 40];
         let bitrate_selected = bitrates
             .iter()
             .position(|&b| b == self.state.bitrate_mbps)
@@ -276,7 +295,7 @@ impl Tray for LocalCastTray {
             .into(),
         );
 
-        let fps_values = [30u32, 60];
+        let fps_values = [30u32, 60, 120];
         let fps_selected = fps_values
             .iter()
             .position(|&f| f == self.state.fps)
@@ -333,6 +352,83 @@ impl Tray for LocalCastTray {
                         }
                     }),
                     options: encoders
+                        .iter()
+                        .map(|(_, lbl)| RadioItem {
+                            label: (*lbl).into(),
+                            enabled: !is_streaming,
+                            ..Default::default()
+                        })
+                        .collect(),
+                }
+                .into()],
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        let modes = [
+            (StreamMode::Game, t.mode_game),
+            (StreamMode::Smooth, t.mode_smooth),
+        ];
+        let mode_selected = modes
+            .iter()
+            .position(|&(m, _)| m == self.state.mode)
+            .unwrap_or(0);
+        let mode_label = modes
+            .get(mode_selected)
+            .map(|(_, l)| *l)
+            .unwrap_or(t.mode_game);
+        items.push(
+            SubMenu {
+                label: format!("{} ({})", t.stream_mode, mode_label),
+                enabled: !is_streaming,
+                submenu: vec![RadioGroup {
+                    selected: mode_selected,
+                    select: Box::new(move |this: &mut Self, idx| {
+                        if let Some(&(mode, _)) = modes.get(idx) {
+                            this.send(TrayCommand::SetMode(mode));
+                        }
+                    }),
+                    options: modes
+                        .iter()
+                        .map(|(_, lbl)| RadioItem {
+                            label: (*lbl).into(),
+                            enabled: !is_streaming,
+                            ..Default::default()
+                        })
+                        .collect(),
+                }
+                .into()],
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        let codecs = [
+            (CodecChoice::Auto, t.codec_auto),
+            (CodecChoice::H265, "H.265"),
+            (CodecChoice::H264, "H.264"),
+        ];
+        let codec_selected = codecs
+            .iter()
+            .position(|&(c, _)| c == self.state.codec)
+            .unwrap_or(0);
+        let codec_label = codecs
+            .get(codec_selected)
+            .map(|(_, l)| *l)
+            .unwrap_or(t.codec_auto);
+        items.push(
+            SubMenu {
+                label: format!("{} ({})", t.codec, codec_label),
+                enabled: !is_streaming,
+                submenu: vec![RadioGroup {
+                    selected: codec_selected,
+                    select: Box::new(move |this: &mut Self, idx| {
+                        if let Some(&(codec, _)) = codecs.get(idx) {
+                            this.send(TrayCommand::SetCodec(codec));
+                        }
+                    }),
+                    options: codecs
                         .iter()
                         .map(|(_, lbl)| RadioItem {
                             label: (*lbl).into(),

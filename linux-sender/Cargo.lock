@@ -3321,6 +3321,7 @@ dependencies = [
  "gstreamer-app",
  "hostname",
  "ksni",
+ "libc",
  "log",
  "serde",
  "serde_json",

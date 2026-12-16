@@ -23,11 +23,17 @@ data class StartHandshake(
     val width: Int,
     val height: Int,
     val fps: Int,
+    val videoCodec: String,
+    val lowLatency: Boolean,
     val audioEnabled: Boolean,
     val audioSampleRate: Int,
     val audioChannels: Int,
     val senderName: String
 ) {
+    val isHevc: Boolean
+        get() = videoCodec.equals("h265", ignoreCase = true) ||
+            videoCodec.equals("hevc", ignoreCase = true)
+
     companion object {
         fun fromJson(line: String): StartHandshake {
             val obj = JSONObject(line)
@@ -37,6 +43,13 @@ data class StartHandshake(
             val width = obj.optInt("width", 1920)
             val height = obj.optInt("height", 1080)
             val fps = obj.optInt("fps", 60)
+            val rawCodec = obj.optString("video_codec", "h264").trim().lowercase()
+            val videoCodec = when (rawCodec) {
+                "", "h264", "avc" -> "h264"
+                "h265", "hevc" -> "h265"
+                else -> throw IOException("Unsupported video codec: $rawCodec")
+            }
+            val lowLatency = obj.optBoolean("low_latency", true)
             val audioEnabled = obj.optBoolean("audio_enabled", false)
             val audioSampleRate = obj.optInt("audio_sample_rate", 48000)
             val audioChannels = obj.optInt("audio_channels", 2)
@@ -61,6 +74,8 @@ data class StartHandshake(
                 width = width,
                 height = height,
                 fps = fps,
+                videoCodec = videoCodec,
+                lowLatency = lowLatency,
                 audioEnabled = audioEnabled,
                 audioSampleRate = audioSampleRate,
                 audioChannels = audioChannels,
@@ -130,3 +145,34 @@ fun isH264Keyframe(data: ByteArray, length: Int): Boolean {
     }
     return false
 }
+
+/**
+ * Checks whether an H.265/HEVC Annex-B Access Unit contains an IRAP sync frame
+ * (IDR_W_RADL=19, IDR_N_LP=20, CRA_NUT=21) or VPS/SPS parameter sets (32, 33).
+ */
+fun isH265Keyframe(data: ByteArray, length: Int): Boolean {
+    var i = 0
+    val limit = length - 4
+    while (i <= limit) {
+        if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+            val nalOffset = when {
+                data[i + 2].toInt() == 1 -> i + 3
+                data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1 -> i + 4
+                else -> -1
+            }
+            if (nalOffset in 0 until length) {
+                val nalType = (data[nalOffset].toInt() ushr 1) and 0x3F
+                if (nalType == 19 || nalType == 20 || nalType == 21 || nalType == 32 || nalType == 33) {
+                    return true
+                }
+                i = nalOffset + 1
+                continue
+            }
+        }
+        i++
+    }
+    return false
+}
+
+fun isVideoKeyframe(data: ByteArray, length: Int, isHevc: Boolean): Boolean =
+    if (isHevc) isH265Keyframe(data, length) else isH264Keyframe(data, length)

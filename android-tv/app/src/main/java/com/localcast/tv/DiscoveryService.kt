@@ -1,9 +1,12 @@
 package com.localcast.tv
 
 import android.content.Context
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.InetAddress
@@ -37,7 +40,35 @@ class DiscoveryService(
         return created
     }
 
+    private fun detectSupportedCodecs(): List<String> {
+        val supported = mutableListOf("h264")
+        try {
+            val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val hasHwHevc = codecs.any { info ->
+                if (info.isEncoder) return@any false
+                if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }) {
+                    return@any false
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isHardwareAccelerated
+                } else {
+                    val name = info.name.lowercase()
+                    !name.startsWith("omx.google.") && !name.startsWith("c2.android.") && !name.contains("sw")
+                }
+            }
+            if (hasHwHevc) {
+                supported.add("h265")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Codec probe warning: ${e.message}")
+        }
+        return supported
+    }
+
     private fun buildBeaconBytes(): ByteArray {
+        val codecsArray = JSONArray().apply {
+            for (c in detectSupportedCodecs()) put(c)
+        }
         val json = JSONObject().apply {
             put("type", "localcast_receiver")
             put("version", Protocol.PROTOCOL_VERSION)
@@ -47,6 +78,7 @@ class DiscoveryService(
             put("stream_port", Protocol.STREAM_PORT)
             put("width", screenWidth)
             put("height", screenHeight)
+            put("codecs", codecsArray)
         }
         return json.toString().toByteArray(Charsets.UTF_8)
     }

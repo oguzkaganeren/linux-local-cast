@@ -1,10 +1,13 @@
 package com.localcast.tv
 
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Process
 import android.util.Log
@@ -26,11 +29,27 @@ interface StreamCallbacks {
     fun getSurface(): Surface?
 }
 
+private class PooledPacket(initialCapacity: Int) {
+    var ptsUs: Long = 0L
+    var length: Int = 0
+    var data: ByteArray = ByteArray(initialCapacity)
+
+    fun ensureCapacity(required: Int) {
+        if (required > data.size) {
+            val newCap = maxOf(required, data.size * 2).coerceAtMost(Protocol.MAX_FRAME_SIZE)
+            data = ByteArray(newCap)
+        }
+    }
+}
+
 /**
- * Listens on TCP 53320, performs LocalCast handshake, decodes H.264 Annex-B frames
+ * Listens on TCP 53320, performs LocalCast handshake, decodes H.264/H.265 Annex-B frames
  * directly to the Android TV Surface via hardware MediaCodec, and plays 48kHz PCM via AudioTrack.
  */
-class StreamReceiver(private val callbacks: StreamCallbacks) {
+class StreamReceiver(
+    private val context: Context,
+    private val callbacks: StreamCallbacks
+) {
     private val running = AtomicBoolean(false)
     private val sessionActive = AtomicBoolean(false)
     @Volatile
@@ -64,6 +83,26 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
         } catch (_: Exception) {}
         serverThread?.interrupt()
         serverThread = null
+    }
+
+    private fun acquireLowLatencyWifiLock(): WifiManager.WifiLock? {
+        return try {
+            val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: return null
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiMgr.createWifiLock(mode, "LocalCastStream").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "WifiLock unavailable: ${e.message}")
+            null
+        }
     }
 
     private fun listenLoop() {
@@ -104,7 +143,10 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
 
                 client.tcpNoDelay = true
                 try {
-                    client.receiveBufferSize = 512 * 1024
+                    client.receiveBufferSize = 1024 * 1024
+                } catch (_: Exception) {}
+                try {
+                    client.trafficClass = 0xB8 // DSCP EF for Wi-Fi WMM low-latency priority
                 } catch (_: Exception) {}
                 activeClientSocket = client
                 Thread({
@@ -129,20 +171,60 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
         writer.flush()
     }
 
+    private fun findPreferredHardwareDecoderName(mimeType: String): String? {
+        return try {
+            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val hw = infos.firstOrNull { info ->
+                if (info.isEncoder) return@firstOrNull false
+                if (!info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }) {
+                    return@firstOrNull false
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isHardwareAccelerated
+                } else {
+                    val lower = info.name.lowercase()
+                    !lower.startsWith("omx.google.") && !lower.startsWith("c2.android.") && !lower.contains("sw")
+                }
+            }
+            hw?.name
+        } catch (e: Exception) {
+            Log.w(TAG, "Decoder enumeration failed: ${e.message}")
+            null
+        }
+    }
+
     private fun createAndStartDecoder(hs: StartHandshake, surface: Surface): MediaCodec {
+        val mimeType = if (hs.isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val preferredHwName = findPreferredHardwareDecoderName(mimeType)
+
         val configs = listOf<Pair<String, () -> MediaFormat>>(
-            "low-latency+operating-rate" to {
-                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, hs.width, hs.height).apply {
+            "ultra-low-latency-hw" to {
+                MediaFormat.createVideoFormat(mimeType, hs.width, hs.height).apply {
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, maxOf(hs.fps, 60))
+                    // Hint VPU clock governor to run at max decode rate (minimizes per-frame decode time)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
+                    // Safe vendor low-latency extensions (ignored or rejected cleanly by fallback)
+                    setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                    setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                    setInteger("vendor.low-latency.enable", 1)
+                }
+            },
+            "low-latency+operating-rate" to {
+                MediaFormat.createVideoFormat(mimeType, hs.width, hs.height).apply {
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, maxOf(hs.fps * 2, 120))
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
                 }
             },
             "low-latency-standard" to {
-                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, hs.width, hs.height).apply {
+                MediaFormat.createVideoFormat(mimeType, hs.width, hs.height).apply {
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -150,28 +232,41 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
                 }
             },
             "basic-compatible" to {
-                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, hs.width, hs.height)
+                MediaFormat.createVideoFormat(mimeType, hs.width, hs.height)
             }
         )
 
         var lastError: Exception? = null
-        for ((label, formatBuilder) in configs) {
-            var candidate: MediaCodec? = null
-            try {
-                candidate = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                candidate.configure(formatBuilder(), surface, null, 0)
-                candidate.start()
-                Log.i(TAG, "MediaCodec started with profile=$label (${hs.width}x${hs.height}@${hs.fps})")
-                return candidate
-            } catch (e: Exception) {
-                lastError = e
-                Log.w(TAG, "MediaCodec profile=$label failed: ${e.message}")
+        val decoderCreators = buildList<Pair<String, () -> MediaCodec>> {
+            if (preferredHwName != null) {
+                add(preferredHwName to { MediaCodec.createByCodecName(preferredHwName) })
+            }
+            add("default($mimeType)" to { MediaCodec.createDecoderByType(mimeType) })
+        }
+
+        for ((codecLabel, creator) in decoderCreators) {
+            for ((profileLabel, formatBuilder) in configs) {
+                var candidate: MediaCodec? = null
                 try {
-                    candidate?.release()
-                } catch (_: Exception) {}
+                    candidate = creator()
+                    candidate.configure(formatBuilder(), surface, null, 0)
+                    candidate.start()
+                    Log.i(
+                        TAG,
+                        "MediaCodec started: codec=$codecLabel profile=$profileLabel " +
+                            "(${hs.videoCodec} ${hs.width}x${hs.height}@${hs.fps} lowLatency=${hs.lowLatency})"
+                    )
+                    return candidate
+                } catch (e: Exception) {
+                    lastError = e
+                    Log.w(TAG, "MediaCodec codec=$codecLabel profile=$profileLabel failed: ${e.message}")
+                    try {
+                        candidate?.release()
+                    } catch (_: Exception) {}
+                }
             }
         }
-        throw lastError ?: IllegalStateException("Failed to initialize H.264 MediaCodec")
+        throw lastError ?: IllegalStateException("Failed to initialize ${hs.videoCodec} MediaCodec")
     }
 
     private fun readUtf8Line(input: BufferedInputStream): String {
@@ -189,8 +284,10 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
     private fun handleClient(socket: Socket) {
         var codec: MediaCodec? = null
         var audioTrack: AudioTrack? = null
+        var feedThread: Thread? = null
         var drainThread: Thread? = null
         var audioThread: Thread? = null
+        var wifiLock: WifiManager.WifiLock? = null
         var stopReason = "Stream ended"
         var streamStartedNotified = false
 
@@ -217,10 +314,14 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
                 } catch (_: Exception) {}
                 return
             }
-            Log.i(TAG, "Handshake from ${hs.senderName}: ${hs.width}x${hs.height}@${hs.fps} audio=${hs.audioEnabled}")
+            Log.i(
+                TAG,
+                "Handshake from ${hs.senderName}: ${hs.width}x${hs.height}@${hs.fps} " +
+                    "codec=${hs.videoCodec} lowLatency=${hs.lowLatency} audio=${hs.audioEnabled}"
+            )
 
             // Switch UI to SurfaceView and prepare hardware decoder BEFORE replying OK,
-            // so initialization failures return a clean JSON error to the sender.
+            // so initialization failures (e.g. unsupported H.265) return a clean JSON error to the sender.
             callbacks.onStreamStarted(hs.senderName, hs.width, hs.height)
             streamStartedNotified = true
             var surface: Surface? = null
@@ -237,42 +338,146 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
                 return
             }
 
-            // Initialize hardware H.264 MediaCodec with progressive compatibility fallbacks
+            // Lock TV display cadence to stream FPS on Android 11+ (prevents 59.94/50Hz judder)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    surface.setFrameRate(
+                        hs.fps.toFloat(),
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                    )
+                } catch (e: Exception) {
+                    Log.d(TAG, "setFrameRate hint ignored: ${e.message}")
+                }
+            }
+
+            // Initialize hardware H.264/H.265 MediaCodec with progressive compatibility fallbacks
             codec = try {
                 createAndStartDecoder(hs, surface)
             } catch (e: Exception) {
-                stopReason = "Failed to initialize video decoder: ${e.message}"
+                stopReason = "Failed to initialize ${hs.videoCodec} decoder: ${e.message}"
                 try {
                     sendJsonReply(socket, "error", stopReason)
                 } catch (_: Exception) {}
                 return
             }
 
+            // Keep Android TV Wi-Fi radio out of 802.11 Power Save Mode during active streaming
+            wifiLock = acquireLowLatencyWifiLock()
+
             // Reply OK once surface and decoder are ready, then switch to active stream timeout
             sendJsonReply(socket, "ok")
             socket.soTimeout = STREAM_TIMEOUT_MS
 
-            // Drain decoded frames to Surface on a dedicated high-priority thread
-            // with adaptive VSync frame pacing (~16ms jitter buffer) so Wi-Fi bursts
-            // display at smooth, uniform intervals instead of double-frame / skipped-frame judder.
             val activeCodec = codec
+
+            // Zero-GC packet pool + bounded queue decoupling TCP reading from MediaCodec input.
+            // This ensures TCP drains immediately and audio packets behind video never stall.
+            val videoQueue = ArrayBlockingQueue<PooledPacket>(6)
+            val videoPool = ArrayBlockingQueue<PooledPacket>(8)
+            repeat(8) { videoPool.offer(PooledPacket(256 * 1024)) }
+
+            feedThread = Thread({
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                } catch (_: Exception) {}
+                var awaitingKeyframe = true
+
+                while (sessionActive.get() && running.get()) {
+                    val pkt = try {
+                        videoQueue.poll(25, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        break
+                    } ?: continue
+
+                    try {
+                        if (pkt.length <= 0) continue
+                        if (awaitingKeyframe) {
+                            if (!isVideoKeyframe(pkt.data, pkt.length, hs.isHevc)) {
+                                continue
+                            }
+                            awaitingKeyframe = false
+                        }
+
+                        // Wait for an available decoder input buffer instead of dropping P-frames
+                        // (dropping any encoded P-frame corrupts the picture until the next IDR).
+                        var inIdx = -1
+                        while (sessionActive.get() && running.get() && inIdx < 0) {
+                            inIdx = activeCodec.dequeueInputBuffer(10_000)
+                        }
+                        if (inIdx >= 0) {
+                            val inputBuf = activeCodec.getInputBuffer(inIdx)
+                            if (inputBuf != null && inputBuf.capacity() >= pkt.length) {
+                                inputBuf.clear()
+                                inputBuf.put(pkt.data, 0, pkt.length)
+                                activeCodec.queueInputBuffer(inIdx, 0, pkt.length, pkt.ptsUs, 0)
+                            } else {
+                                activeCodec.queueInputBuffer(inIdx, 0, 0, 0, 0)
+                                awaitingKeyframe = true
+                                Log.w(
+                                    TAG,
+                                    "Video frame (${pkt.length} B) exceeded codec input capacity; awaiting keyframe"
+                                )
+                            }
+                        }
+                    } catch (_: IllegalStateException) {
+                        sessionActive.set(false)
+                        break
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Decoder feed warning: ${e.message}")
+                        sessionActive.set(false)
+                        break
+                    } finally {
+                        videoPool.offer(pkt)
+                    }
+                }
+            }, "LocalCast-VideoFeed").apply {
+                isDaemon = true
+                start()
+            }
+
+            // Drain decoded frames to Surface on a dedicated high-priority thread.
+            // Crucially: drains all immediately ready frames and drops older queued decoded
+            // frames on burst catch-up so SurfaceFlinger never starves MediaCodec's buffer pool
+            // and visual latency stays locked to real-time during games.
             drainThread = Thread({
                 try {
                     Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
                 } catch (_: Exception) {}
                 val bufInfo = MediaCodec.BufferInfo()
-                val targetJitterNs = 16_000_000L // ~1 frame at 60Hz absorbs Wi-Fi micro-jitter
-                val maxAheadNs = 80_000_000L
+                val nextInfo = MediaCodec.BufferInfo()
+                val targetJitterNs = 12_000_000L // Tight 12ms jitter absorption in Smooth mode
+                val maxAheadNs = 65_000_000L
                 val maxBehindNs = -10_000_000L
                 var baseOffsetNs = Long.MIN_VALUE
                 var lastPtsNs = Long.MIN_VALUE
 
                 while (sessionActive.get()) {
                     try {
-                        val outIdx = activeCodec.dequeueOutputBuffer(bufInfo, 10_000)
-                        if (outIdx >= 0) {
+                        var outIdx = activeCodec.dequeueOutputBuffer(bufInfo, 10_000)
+                        if (outIdx < 0) continue
+
+                        var latestPtsUs = bufInfo.presentationTimeUs
+
+                        // If multiple decoded frames are already ready simultaneously (e.g., after a
+                        // brief Wi-Fi burst), drop stale older frames and render only the freshest one.
+                        while (sessionActive.get()) {
+                            val newerIdx = activeCodec.dequeueOutputBuffer(nextInfo, 0)
+                            if (newerIdx >= 0) {
+                                activeCodec.releaseOutputBuffer(outIdx, false)
+                                outIdx = newerIdx
+                                latestPtsUs = nextInfo.presentationTimeUs
+                            } else {
+                                break
+                            }
+                        }
+
+                        if (hs.lowLatency) {
+                            // Game mode: present immediately on next VSync with zero extra delay
+                            activeCodec.releaseOutputBuffer(outIdx, true)
+                        } else {
+                            // Smooth mode: gentle VSync timestamp pacing to absorb Wi-Fi jitter
                             val nowNs = System.nanoTime()
-                            val ptsNs = bufInfo.presentationTimeUs * 1000L
+                            val ptsNs = latestPtsUs * 1000L
 
                             if (ptsNs <= 0L) {
                                 activeCodec.releaseOutputBuffer(outIdx, true)
@@ -288,11 +493,9 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
                             val leadNs = renderTimeNs - nowNs
 
                             if (leadNs < maxBehindNs || leadNs > maxAheadNs) {
-                                // Resync cleanly after a network stall or idle pause without freezing
                                 baseOffsetNs = (nowNs + targetJitterNs) - ptsNs
                                 renderTimeNs = nowNs + targetJitterNs
                             } else {
-                                // Gently track PC <-> TV clock drift (1% EMA) to keep latency locked
                                 val desiredOffsetNs = (nowNs + targetJitterNs) - ptsNs
                                 baseOffsetNs += (desiredOffsetNs - baseOffsetNs) / 100L
                                 renderTimeNs = ptsNs + baseOffsetNs
@@ -312,9 +515,10 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
                 start()
             }
 
-            // Initialize low-latency PCM AudioTrack on its own thread so audio writes
-            // can NEVER block TCP reading or video decoding.
-            val audioQueue: ArrayBlockingQueue<ByteArray>? = if (hs.audioEnabled) {
+            // Initialize low-latency PCM AudioTrack on its own thread with a zero-GC buffer pool.
+            val audioQueue: ArrayBlockingQueue<PooledPacket>?
+            val audioPool: ArrayBlockingQueue<PooledPacket>?
+            if (hs.audioEnabled) {
                 val channelMask = if (hs.audioChannels == 1) {
                     AudioFormat.CHANNEL_OUT_MONO
                 } else {
@@ -325,13 +529,24 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
                     channelMask,
                     AudioFormat.ENCODING_PCM_16BIT
                 )
+                val targetAudioBuf = if (hs.lowLatency) {
+                    maxOf(minBuf, 4096)
+                } else {
+                    maxOf(minBuf * 2, 12288)
+                }
+                val audioAttrs = if (hs.lowLatency) {
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                } else {
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                }
                 val builder = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                            .build()
-                    )
+                    .setAudioAttributes(audioAttrs)
                     .setAudioFormat(
                         AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -339,7 +554,7 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
                             .setChannelMask(channelMask)
                             .build()
                     )
-                    .setBufferSizeInBytes(maxOf(minBuf * 2, 16384))
+                    .setBufferSizeInBytes(targetAudioBuf)
                     .setTransferMode(AudioTrack.MODE_STREAM)
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -348,84 +563,114 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
 
                 val track = builder.build().apply { play() }
                 audioTrack = track
-                val queue = ArrayBlockingQueue<ByteArray>(16)
+                val queue = ArrayBlockingQueue<PooledPacket>(6)
+                val pool = ArrayBlockingQueue<PooledPacket>(8)
+                repeat(8) { pool.offer(PooledPacket(8 * 1024)) }
+                audioQueue = queue
+                audioPool = pool
+
                 audioThread = Thread({
                     try {
                         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                     } catch (_: Exception) {}
                     while (sessionActive.get() && running.get()) {
-                        try {
-                            val pcm = queue.poll(50, TimeUnit.MILLISECONDS) ?: continue
-                            track.write(pcm, 0, pcm.size)
+                        val pkt = try {
+                            queue.poll(50, TimeUnit.MILLISECONDS)
                         } catch (_: InterruptedException) {
                             break
+                        } ?: continue
+                        try {
+                            track.write(pkt.data, 0, pkt.length)
                         } catch (e: Exception) {
                             Log.w(TAG, "Audio playback warning: ${e.message}")
                             break
+                        } finally {
+                            pool.offer(pkt)
                         }
                     }
                 }, "LocalCast-AudioPlay").apply {
                     isDaemon = true
                     start()
                 }
-                queue
             } else {
-                null
+                audioQueue = null
+                audioPool = null
             }
 
-            // Read binary frames loop with reusable buffer (avoids per-frame GC pauses)
+            // Read binary frames directly into zero-GC pooled packets
             val dataIn = DataInputStream(bufferedIn)
-            val frame = ReusableMediaFrame(256 * 1024)
-            var awaitingKeyframe = true
+            var scratchSkipBuf = ByteArray(16 * 1024)
 
             while (sessionActive.get() && running.get()) {
-                readMediaFrameInto(dataIn, frame)
-                when (frame.type) {
-                    Protocol.FRAME_TYPE_VIDEO -> {
-                        if (frame.length == 0) continue
-                        if (awaitingKeyframe) {
-                            if (!isH264Keyframe(frame.payload, frame.length)) {
-                                continue
-                            }
-                            awaitingKeyframe = false
-                        }
+                val frameType = dataIn.readByte()
+                val ptsUs = dataIn.readLong()
+                val length = dataIn.readInt()
+                val maxAllowed = if (frameType == Protocol.FRAME_TYPE_AUDIO) {
+                    Protocol.MAX_AUDIO_FRAME_SIZE
+                } else {
+                    Protocol.MAX_FRAME_SIZE
+                }
+                if (length < 0 || length > maxAllowed) {
+                    throw java.io.IOException("Invalid frame length: $length (max $maxAllowed)")
+                }
 
-                        // Wait for an available decoder input buffer instead of dropping P-frames
-                        // (dropping any H.264 P-frame corrupts the picture until the next IDR).
-                        var inIdx = -1
-                        while (sessionActive.get() && running.get() && inIdx < 0) {
-                            inIdx = codec.dequeueInputBuffer(10_000)
+                when (frameType) {
+                    Protocol.FRAME_TYPE_VIDEO -> {
+                        if (length == 0) continue
+                        val pkt = videoPool.poll() ?: PooledPacket(maxOf(length, 256 * 1024))
+                        pkt.ensureCapacity(length)
+                        dataIn.readFully(pkt.data, 0, length)
+                        pkt.ptsUs = ptsUs
+                        pkt.length = length
+                        var queued = false
+                        while (sessionActive.get() && running.get() && !queued) {
+                            queued = videoQueue.offer(pkt, 50, TimeUnit.MILLISECONDS)
                         }
-                        if (inIdx >= 0) {
-                            val inputBuf = codec.getInputBuffer(inIdx)
-                            if (inputBuf != null && inputBuf.capacity() >= frame.length) {
-                                inputBuf.clear()
-                                inputBuf.put(frame.payload, 0, frame.length)
-                                codec.queueInputBuffer(inIdx, 0, frame.length, frame.ptsUs, 0)
-                            } else {
-                                // Return buffer unused and resync cleanly on the next IDR keyframe
-                                codec.queueInputBuffer(inIdx, 0, 0, 0, 0)
-                                awaitingKeyframe = true
-                                Log.w(TAG, "Video frame (${frame.length} B) exceeded codec input capacity; awaiting keyframe")
-                            }
+                        if (!queued) {
+                            videoPool.offer(pkt)
                         }
                     }
                     Protocol.FRAME_TYPE_AUDIO -> {
-                        if (audioQueue != null && frame.length > 0) {
-                            val pcmCopy = frame.payload.copyOf(frame.length)
-                            if (!audioQueue.offer(pcmCopy)) {
-                                // Drop oldest stale audio chunk rather than blocking video
-                                audioQueue.poll()
-                                audioQueue.offer(pcmCopy)
+                        if (audioQueue != null && audioPool != null && length > 0) {
+                            val pkt = audioPool.poll() ?: PooledPacket(maxOf(length, 8 * 1024))
+                            pkt.ensureCapacity(length)
+                            dataIn.readFully(pkt.data, 0, length)
+                            pkt.ptsUs = ptsUs
+                            pkt.length = length
+                            if (!audioQueue.offer(pkt)) {
+                                // Drop oldest stale audio chunk rather than blocking video or building audio lag
+                                val stale = audioQueue.poll()
+                                if (stale != null) audioPool.offer(stale)
+                                if (!audioQueue.offer(pkt)) {
+                                    audioPool.offer(pkt)
+                                }
                             }
+                        } else if (length > 0) {
+                            if (length > scratchSkipBuf.size) {
+                                scratchSkipBuf = ByteArray(length)
+                            }
+                            dataIn.readFully(scratchSkipBuf, 0, length)
                         }
                     }
                     Protocol.FRAME_TYPE_STOP -> {
+                        if (length > 0) {
+                            if (length > scratchSkipBuf.size) scratchSkipBuf = ByteArray(length)
+                            dataIn.readFully(scratchSkipBuf, 0, length)
+                        }
                         stopReason = "Sender stopped the stream"
                         break
                     }
                     Protocol.FRAME_TYPE_PING -> {
-                        // Keepalive, ignore
+                        if (length > 0) {
+                            if (length > scratchSkipBuf.size) scratchSkipBuf = ByteArray(length)
+                            dataIn.readFully(scratchSkipBuf, 0, length)
+                        }
+                    }
+                    else -> {
+                        if (length > 0) {
+                            if (length > scratchSkipBuf.size) scratchSkipBuf = ByteArray(length)
+                            dataIn.readFully(scratchSkipBuf, 0, length)
+                        }
                     }
                 }
             }
@@ -435,6 +680,13 @@ class StreamReceiver(private val callbacks: StreamCallbacks) {
         } finally {
             sessionActive.set(false)
             activeClientSocket = null
+            try {
+                wifiLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {}
+            try {
+                feedThread?.interrupt()
+                feedThread?.join(500)
+            } catch (_: Exception) {}
             try {
                 drainThread?.interrupt()
                 drainThread?.join(500)

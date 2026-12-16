@@ -3,12 +3,14 @@ package com.localcast.tv
 import android.os.Build
 import android.os.Bundle
 import android.util.DisplayMetrics
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -51,7 +53,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         val (width, height) = getPhysicalScreenSize()
 
         discoveryService = DiscoveryService(this, tvName, width, height).also { it.start() }
-        streamReceiver = StreamReceiver(this).also { it.start() }
+        streamReceiver = StreamReceiver(this, this).also { it.start() }
     }
 
     override fun onDestroy() {
@@ -88,9 +90,32 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
     override fun onStreamStarted(senderName: String, width: Int, height: Int) {
         isStreaming = true
         runOnUiThread {
+            applyVideoAspectRatio(width, height)
             videoSurface.visibility = View.VISIBLE
             idleOverlay.visibility = View.GONE
         }
+    }
+
+    private fun applyVideoAspectRatio(videoWidth: Int, videoHeight: Int) {
+        if (videoWidth <= 0 || videoHeight <= 0) return
+        val parent = videoSurface.parent as? View ?: return
+        val containerW = parent.width
+        val containerH = parent.height
+        if (containerW <= 0 || containerH <= 0) return
+
+        val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
+        val containerAspect = containerW.toFloat() / containerH.toFloat()
+
+        val (targetW, targetH) = if (kotlin.math.abs(videoAspect - containerAspect) < 0.02f) {
+            Pair(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        } else if (videoAspect > containerAspect) {
+            Pair(containerW, (containerW / videoAspect).toInt().coerceAtLeast(1))
+        } else {
+            Pair((containerH * videoAspect).toInt().coerceAtLeast(1), containerH)
+        }
+
+        val lp = FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
+        videoSurface.layoutParams = lp
     }
 
     override fun onStreamStopped(reason: String) {

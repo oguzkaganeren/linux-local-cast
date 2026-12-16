@@ -80,6 +80,7 @@ fn run_udp_beacon() -> Result<()> {
         stream_port: STREAM_PORT,
         width: 1920,
         height: 1080,
+        codecs: vec!["h264".to_string(), "h265".to_string()],
     };
     let beacon_bytes = serde_json::to_vec(&beacon)?;
     let bcast = SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT);
@@ -122,8 +123,8 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(15)))?;
     println!(
-        "Handshake succeeded: {} -> {}x{}@{}fps | Audio: {}",
-        hs.sender_name, hs.width, hs.height, hs.fps, hs.audio_enabled
+        "Handshake succeeded: {} -> {}x{}@{}fps | Codec: {} | LowLatency: {} | Audio: {}",
+        hs.sender_name, hs.width, hs.height, hs.fps, hs.video_codec, hs.low_latency, hs.audio_enabled
     );
 
     let reply = HandshakeReply {
@@ -136,16 +137,26 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
     // Optional local GStreamer player
     let mut pipeline_opt: Option<(gst::Pipeline, gst_app::AppSrc, Option<gst_app::AppSrc>)> = None;
     if play_media {
-        let desc = if hs.audio_enabled {
-            "appsrc name=vsrc is-live=true format=time caps=video/x-h264,stream-format=byte-stream,alignment=au ! \
-             h264parse ! avdec_h264 ! videoconvert ! autovideosink sync=false \
-             appsrc name=asrc is-live=true format=time caps=audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved ! \
-             audioconvert ! autoaudiosink sync=false"
+        let is_hevc = hs.video_codec.eq_ignore_ascii_case("h265")
+            || hs.video_codec.eq_ignore_ascii_case("hevc");
+        let video_pipe = if is_hevc {
+            "appsrc name=vsrc is-live=true format=time caps=video/x-h265,stream-format=byte-stream,alignment=au ! \
+             h265parse ! avdec_h265 ! videoconvert ! autovideosink sync=false"
         } else {
             "appsrc name=vsrc is-live=true format=time caps=video/x-h264,stream-format=byte-stream,alignment=au ! \
              h264parse ! avdec_h264 ! videoconvert ! autovideosink sync=false"
         };
-        let pipeline = gst::parse::launch(desc)?
+        let desc = if hs.audio_enabled {
+            format!(
+                "{} \
+                 appsrc name=asrc is-live=true format=time caps=audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved ! \
+                 audioconvert ! autoaudiosink sync=false",
+                video_pipe
+            )
+        } else {
+            video_pipe.to_string()
+        };
+        let pipeline = gst::parse::launch(&desc)?
             .downcast::<gst::Pipeline>()
             .unwrap();
         let vsrc = pipeline
