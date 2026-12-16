@@ -1,6 +1,6 @@
 # Maintainer: Oguz Kagan Eren <oguzkaganeren@gmail.com>
 pkgname=localcast-bin
-pkgver=1.0.3
+pkgver=2.0.0
 pkgrel=1
 pkgdesc="LocalSend-inspired zero-internet Linux (Wayland/PipeWire) to Android TV screen mirroring"
 arch=('x86_64')
@@ -23,7 +23,7 @@ optdepends=(
   'gst-plugin-va: Hardware VA-API encoding on AMD/Intel GPUs'
 )
 source=("https://github.com/oguzkaganeren/linux-local-cast/releases/download/v${pkgver}/localcast-v${pkgver}-linux-x86_64.tar.gz")
-sha256sums=('60e6911fbd99ac977af26abcd183e871300c2cdf9e08762f884dfeaa4cf80683')
+sha256sums=('c9d6784dd036bf17e4844dcd2e90d9ec7444fc52694bcb04c2d7d8394965bf2d')
 
 package() {
   install -Dm755 "$srcdir/localcast" "$pkgdir/usr/bin/localcast"
