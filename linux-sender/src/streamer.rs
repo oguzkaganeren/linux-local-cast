@@ -1,10 +1,11 @@
 use crate::audio::AudioCaptureGuard;
+use crate::diag_log::DiagLogger;
 use crate::gamepad::VirtualGamepad;
 use crate::i18n::{StreamError, StreamState};
 use crate::portal::request_screen_cast;
 use crate::protocol::{
     read_bounded_line, read_frame, write_frame, GamepadStatePacket, HandshakeReply,
-    ReceiverTelemetry, StartHandshake, FRAME_TYPE_AUDIO, FRAME_TYPE_GAMEPAD,
+    ReceiverTelemetry, StartHandshake, FRAME_TYPE_AUDIO, FRAME_TYPE_DIAG, FRAME_TYPE_GAMEPAD,
     FRAME_TYPE_KEYFRAME_REQ, FRAME_TYPE_PING, FRAME_TYPE_PONG, FRAME_TYPE_STATS, FRAME_TYPE_STOP,
     FRAME_TYPE_VIDEO, MAX_HANDSHAKE_LINE_SIZE, PROTOCOL_VERSION,
 };
@@ -105,6 +106,7 @@ pub struct StreamConfig {
     pub gamepad_enabled: bool,
     pub sender_id: String,
     pub pin: Option<String>,
+    pub diag_log: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -119,6 +121,7 @@ pub struct StreamStats {
     pub color_10bit: bool,
     pub gpu_zero_copy: bool,
     pub gamepad_active: bool,
+    pub diag_log_path: Option<String>,
     pub new_restore_token: Option<String>,
     pub bytes_sent: u64,
     pub video_frames: u64,
@@ -274,8 +277,8 @@ pub fn resolve_stream_dimensions(
 
 fn compute_vbv_kbps(encoder: &str, bitrate_kbps: u32, mode: StreamMode) -> u32 {
     match (encoder, mode) {
-        ("nvh264enc" | "nvh265enc", StreamMode::Game) => (bitrate_kbps / 6).max(600),
-        ("nvh264enc" | "nvh265enc", StreamMode::Smooth) => (bitrate_kbps / 3).max(1000),
+        ("nvh264enc" | "nvh265enc", StreamMode::Game) => (bitrate_kbps / 5).max(1000),
+        ("nvh264enc" | "nvh265enc", StreamMode::Smooth) => (bitrate_kbps / 2).max(1500),
         ("vah264enc" | "vah265enc", StreamMode::Game) => (bitrate_kbps / 4).max(1000),
         ("vah264enc" | "vah265enc", StreamMode::Smooth) => (bitrate_kbps / 2).max(1500),
         _ => bitrate_kbps,
@@ -290,7 +293,8 @@ fn build_encoder_pipeline_snippet(
     fps: u32,
     mode: StreamMode,
 ) -> String {
-    let gop = (fps.max(1) * 3).min(300);
+    // 5-second GOP eliminates periodic keyframe hitches; TV can request instant IDR via KEYFRAME_REQ!
+    let gop = (fps.max(1) * 5).min(300);
     let vbv_kbps = compute_vbv_kbps(encoder, bitrate_kbps, mode);
     let high_res = width * height > 1920 * 1080;
 
@@ -301,7 +305,7 @@ fn build_encoder_pipeline_snippet(
                 StreamMode::Smooth => (if high_res { "p3" } else { "p4" }, "true", "false"),
             };
             format!(
-                "{} name=vid_enc preset={} tune=ultra-low-latency rc-mode=cbr zerolatency=true bframes=0 bitrate={} vbv-buffer-size={} gop-size={} strict-gop={} repeat-sequence-header=true spatial-aq={}",
+                "{} name=vid_enc preset={} tune=ultra-low-latency multi-pass=disabled rc-mode=cbr zerolatency=true bframes=0 bitrate={} vbv-buffer-size={} gop-size={} strict-gop={} repeat-sequence-header=true spatial-aq={}",
                 encoder, preset, bitrate_kbps, vbv_kbps, gop, strict_gop, spatial_aq
             )
         }
@@ -347,7 +351,17 @@ fn build_video_preprocess_snippet(
     fps: u32,
     use_gpu_preprocess: bool,
     use_10bit: bool,
+    source_dims: Option<(u32, u32)>,
 ) -> String {
+    let needs_scale = source_dims != Some((width, height));
+    // Decouple PipeWire capture thread from GPU/CPU upload & conversion right after `videorate`
+    // (which drops excess 75Hz/144Hz frames by timestamp with zero copy).
+    let rate_and_queue = format!(
+        "videorate drop-only=true max-rate={} skip-to-first=true ! \
+         queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream",
+        fps
+    );
+
     if use_gpu_preprocess {
         if matches!(encoder, "vah264enc" | "vah265enc") && has_gst_element("vapostproc") {
             let va_fmt = if use_10bit && encoder == "vah265enc" {
@@ -356,47 +370,74 @@ fn build_video_preprocess_snippet(
                 "NV12"
             };
             return format!(
-                "videorate drop-only=true max-rate={} ! \
+                "{} ! \
                  vapostproc ! \
                  video/x-raw(memory:VAMemory),format={},width={},height={},framerate={}/1",
-                fps, va_fmt, width, height, fps
+                rate_and_queue, va_fmt, width, height, fps
             );
         }
         if matches!(encoder, "nvh264enc" | "nvh265enc") && has_gl_preprocess() {
+            // Pin GLMemory input caps to native PipeWire monitor size before `glcolorscale`,
+            // preventing `glcolorscale` from negotiating 1440p/4K caps upstream into `pipewiresrc`
+            // (which triggers ENOSPC on Wayland DMA-BUF streams).
+            let src_gl_caps = match source_dims {
+                Some((sw, sh)) if needs_scale => {
+                    format!(" ! video/x-raw(memory:GLMemory),width={},height={}", sw, sh)
+                }
+                _ => String::new(),
+            };
+
             if use_10bit && encoder == "nvh265enc" {
+                if needs_scale {
+                    return format!(
+                        "{} ! \
+                         glupload{} ! glcolorconvert ! glcolorscale ! \
+                         video/x-raw(memory:GLMemory),format=RGBA,width={},height={},framerate={}/1 ! \
+                         glcolorconvert ! \
+                         video/x-raw(memory:GLMemory),format=RGB10A2_LE",
+                        rate_and_queue, src_gl_caps, width, height, fps
+                    );
+                }
                 return format!(
-                    "videorate drop-only=true max-rate={} ! \
-                     glupload ! glcolorconvert ! glcolorscale ! \
-                     video/x-raw(memory:GLMemory),format=RGBA,width={},height={},framerate={}/1 ! \
-                     glcolorconvert ! \
-                     video/x-raw(memory:GLMemory),format=RGB10A2_LE",
-                    fps, width, height, fps
+                    "{} ! \
+                     glupload ! glcolorconvert ! \
+                     video/x-raw(memory:GLMemory),format=RGB10A2_LE,width={},height={},framerate={}/1",
+                    rate_and_queue, width, height, fps
+                );
+            }
+            if !needs_scale {
+                // Convert directly on GPU to NVENC's native 4:2:0 NV12 format.
+                // Feeding raw GLMemory BGRx into nvh265enc triggers a 55ms CUDA stall every 444ms;
+                // GLMemory NV12 eliminates the stall completely and halves VRAM bandwidth.
+                return format!(
+                    "{} ! \
+                     glupload ! glcolorconvert ! \
+                     video/x-raw(memory:GLMemory),format=NV12,width={},height={},framerate={}/1",
+                    rate_and_queue, width, height, fps
                 );
             }
             return format!(
-                "videorate drop-only=true max-rate={} ! \
-                 glupload ! glcolorconvert ! glcolorscale ! \
-                 video/x-raw(memory:GLMemory),format=RGBA,width={},height={},framerate={}/1",
-                fps, width, height, fps
+                "{} ! \
+                 glupload{} ! glcolorconvert ! glcolorscale ! \
+                 video/x-raw(memory:GLMemory),format=RGBA,width={},height={},framerate={}/1 ! \
+                 glcolorconvert ! \
+                 video/x-raw(memory:GLMemory),format=NV12",
+                rate_and_queue, src_gl_caps, width, height, fps
             );
         }
     }
 
-    if matches!(encoder, "nvh264enc" | "nvh265enc") {
-        format!(
-            "videorate drop-only=true max-rate={} ! \
-             videoconvert n-threads=4 ! videoscale n-threads=4 method=1 ! \
-             video/x-raw,format={{BGRx,BGRA,RGBA,RGBx,NV12}},width={},height={},framerate={}/1",
-            fps, width, height, fps
-        )
+    let scale_stage = if needs_scale {
+        " ! videoscale n-threads=4 method=1"
     } else {
-        format!(
-            "videorate drop-only=true max-rate={} ! \
-             videoconvert n-threads=4 ! videoscale n-threads=4 method=1 ! \
-             video/x-raw,format=NV12,width={},height={},framerate={}/1",
-            fps, width, height, fps
-        )
-    }
+        ""
+    };
+    format!(
+        "{} ! \
+         videoconvert n-threads=4{} ! \
+         video/x-raw,format=NV12,width={},height={},framerate={}/1",
+        rate_and_queue, scale_stage, width, height, fps
+    )
 }
 
 fn build_parser_snippet(wire_codec: &str, use_10bit: bool) -> &'static str {
@@ -411,6 +452,7 @@ fn build_parser_snippet(wire_codec: &str, use_10bit: bool) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pipeline_description(
     node_id: u32,
     encoder_name: &str,
@@ -418,6 +460,7 @@ fn build_pipeline_description(
     wire_audio_format: &str,
     width: u32,
     height: u32,
+    source_dims: Option<(u32, u32)>,
     config: &StreamConfig,
     use_gpu_preprocess: bool,
     use_10bit: bool,
@@ -435,6 +478,7 @@ fn build_pipeline_description(
         config.fps,
         use_gpu_preprocess,
         actual_10bit,
+        source_dims,
     );
     let enc_snippet = build_encoder_pipeline_snippet(
         encoder_name,
@@ -446,20 +490,22 @@ fn build_pipeline_description(
     );
     let parser_snippet = build_parser_snippet(wire_codec, actual_10bit);
 
+    // Leave pipewiresrc buffer pool negotiation at PipeWire defaults (forcing `min-buffers=4`
+    // triggers ENOSPC on KWin/Wayland DMA-BUF streams and forces CPU fallback!).
     let (q1_bufs, q2_bufs) = match config.mode {
-        StreamMode::Game => (2, 1),
+        StreamMode::Game => (2, 2),
         StreamMode::Smooth => (3, 2),
     };
 
     let video_branch = format!(
         "pipewiresrc name=pw_src path=\"{}\" do-timestamp=true keepalive-time=1000 ! \
-         queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream ! \
          {} ! \
          queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream ! \
          {} ! \
          {} ! \
+         queue max-size-buffers={} max-size-bytes=0 max-size-time=0 ! \
          appsink name=video_sink sync=false drop=false max-buffers=4 emit-signals=false",
-        node_id, q1_bufs, preprocess_snippet, q2_bufs, enc_snippet, parser_snippet
+        node_id, preprocess_snippet, q1_bufs, enc_snippet, parser_snippet, q2_bufs
     );
 
     if with_audio {
@@ -506,7 +552,9 @@ fn tune_tcp_socket_for_gaming(stream: &TcpStream) {
             std::mem::size_of_val(&tos) as libc::socklen_t,
         );
 
-        let sndbuf: libc::c_int = 256 * 1024;
+        // 1 MiB kernel send buffer fits large 1440p/4K IDR keyframes in a single send without extra-RTT
+        // stalls, while still preventing Linux's multi-megabyte bufferbloat.
+        let sndbuf: libc::c_int = 1024 * 1024;
         let _ = libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
@@ -516,7 +564,7 @@ fn tune_tcp_socket_for_gaming(stream: &TcpStream) {
         );
 
         const TCP_NOTSENT_LOWAT: libc::c_int = 25;
-        let lowat: libc::c_int = 64 * 1024;
+        let lowat: libc::c_int = 256 * 1024;
         let _ = libc::setsockopt(
             fd,
             libc::IPPROTO_TCP,
@@ -691,6 +739,7 @@ fn connect_and_handshake(
         low_latency: config.mode == StreamMode::Game,
         transport: transport_str.to_string(),
         feedback: true,
+        diag_log: config.diag_log,
         audio_enabled: actual_audio_enabled,
         audio_sample_rate: 48000,
         audio_channels: 2,
@@ -759,6 +808,10 @@ fn launch_and_probe_pipeline(
         && wire_codec == "h265"
         && matches!(encoder_name, "nvh265enc" | "vah265enc");
 
+    let source_dims = match (portal_cast.width, portal_cast.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+        _ => None,
+    };
     let desc = build_pipeline_description(
         portal_cast.node_id,
         encoder_name,
@@ -766,6 +819,7 @@ fn launch_and_probe_pipeline(
         wire_audio_format,
         width,
         height,
+        source_dims,
         config,
         use_gpu_preprocess,
         actual_10bit,
@@ -908,10 +962,47 @@ fn run_stream_session(
 ) -> Result<(), StreamError> {
     let rt = shared_tokio_rt();
 
+    let diag = DiagLogger::create_if_enabled(config.diag_log);
+    if let Some(ref d) = diag {
+        if let Ok(mut s) = stats.lock() {
+            s.diag_log_path = Some(d.path_str());
+        }
+        d.log_line(
+            "SESSION_INIT",
+            &format!(
+                "target={}:{} ({}) mode={:?} transport={:?} codec={:?} enc={:?} audio={:?} fps={} bitrate={}kbps abr={} 10bit={}",
+                config.target_ip,
+                config.target_port,
+                config.target_name,
+                config.mode,
+                config.transport,
+                config.codec,
+                config.encoder,
+                config.audio_codec,
+                config.fps,
+                config.bitrate_kbps,
+                config.adaptive_bitrate,
+                config.color_10bit
+            ),
+        );
+    }
+
     let portal_cast = rt.block_on(request_screen_cast(
         config.portal_restore_token.as_deref(),
         config.remember_screen,
     ))?;
+    if let Some(ref d) = diag {
+        d.log_line(
+            "PORTAL",
+            &format!(
+                "node_id={} native_size={:?}x{:?} restored_token={}",
+                portal_cast.node_id,
+                portal_cast.width,
+                portal_cast.height,
+                portal_cast.restore_token.is_some()
+            ),
+        );
+    }
 
     // Publish Wayland restore_token so the GUI can persist it for 1-click future casts
     if config.remember_screen {
@@ -942,6 +1033,7 @@ fn run_stream_session(
             &stats,
             &portal_cast,
             &audio_guard.monitor_source,
+            &diag,
             attempt > 0,
         ) {
             ConnectionExit::CleanStop => break Ok(()),
@@ -991,6 +1083,7 @@ fn run_single_connection(
     stats: &Arc<Mutex<StreamStats>>,
     portal_cast: &crate::portal::PortalScreenCast,
     audio_monitor: &Option<String>,
+    diag: &Option<Arc<DiagLogger>>,
     is_reconnect: bool,
 ) -> ConnectionExit {
     if session_stop.load(Ordering::SeqCst) {
@@ -1131,6 +1224,12 @@ fn run_single_connection(
                 break;
             }
             Err(e) => {
+                if let Some(ref d) = diag {
+                    d.log_line(
+                        "PC_PIPELINE_FALLBACK",
+                        &format!("gpu={} 10bit={} err={}", use_gpu, use_10bit, e),
+                    );
+                }
                 log::warn!(
                     "Pipeline attempt (gpu={}, 10bit={}) failed: {}",
                     use_gpu,
@@ -1189,12 +1288,43 @@ fn run_single_connection(
         };
     }
 
+    if let Some(ref d) = diag {
+        let source_dims = match (portal_cast.width, portal_cast.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+            _ => None,
+        };
+        let desc = build_pipeline_description(
+            portal_cast.node_id,
+            encoder_name,
+            wire_codec,
+            wire_audio_format,
+            width,
+            height,
+            source_dims,
+            config,
+            gpu_zero_copy,
+            color_10bit,
+            audio_monitor.is_some(),
+        );
+        d.log_line(
+            "PC_STARTED",
+            &format!(
+                "dims={}x{}@{} enc={} codec={} 10bit={} gpu_zero_copy={} transport={} audio={} udp_port={:?}",
+                width, height, config.fps, encoder_name, wire_codec, color_10bit, gpu_zero_copy,
+                active_transport, wire_audio_format, udp_port
+            ),
+        );
+        d.log_line("PC_PIPELINE", &desc);
+        d.flush();
+    }
+
     // Reverse Feedback & Gamepad Reader Thread (TV -> PC)
     let start_instant = Instant::now();
     let feedback = Arc::new(FeedbackState::default());
     let fb_conn_stop = conn_stop.clone();
     let fb_sess_stop = session_stop.clone();
     let fb_state = feedback.clone();
+    let fb_diag = diag.clone();
     let gamepad_enabled = config.gamepad_enabled;
     let fb_handle = thread::spawn(move || {
         let _ = reader
@@ -1208,7 +1338,17 @@ fn run_single_connection(
             match read_frame(&mut reader) {
                 Ok((ftype, pts_us, payload)) => match ftype {
                     FRAME_TYPE_KEYFRAME_REQ => {
+                        if let Some(ref d) = fb_diag {
+                            d.log_line("PC_EVENT", "TV_KEYFRAME_REQ_RECEIVED");
+                        }
                         fb_state.keyframe_requested.store(true, Ordering::SeqCst);
+                    }
+                    FRAME_TYPE_DIAG => {
+                        if let Some(ref d) = fb_diag {
+                            if let Ok(line) = std::str::from_utf8(&payload) {
+                                d.log_line("TV", line);
+                            }
+                        }
                     }
                     FRAME_TYPE_STATS => {
                         if let Some(tel) = ReceiverTelemetry::decode(&payload) {
@@ -1304,18 +1444,24 @@ fn run_single_connection(
 
     let w_stop = conn_stop.clone();
     let w_fb = feedback.clone();
+    let w_diag = diag.clone();
     let w_bytes = bytes_counter.clone();
     let w_video = video_counter.clone();
     let w_audio = audio_counter.clone();
     let w_pending_video = pending_video.clone();
     let w_max_write_ms = max_write_ms_window.clone();
     let w_outq = last_outq_bytes.clone();
+    let w_outq_max_window = Arc::new(AtomicU32::new(0));
+    let w_outq_max = w_outq_max_window.clone();
+    let w_pending_max_window = Arc::new(AtomicU32::new(0));
+    let w_pending_max = w_pending_max_window.clone();
     let w_handle = thread::spawn(move || {
         let mut writer = BufWriter::with_capacity(256 * 1024, writer_stream);
         while let Ok(pkt) = rx.recv() {
             match pkt {
                 OutboundPacket::Video { pts_us, data } => {
-                    w_pending_video.fetch_sub(1, Ordering::Relaxed);
+                    let q_before = w_pending_video.fetch_sub(1, Ordering::Relaxed);
+                    w_pending_max.fetch_max(q_before, Ordering::Relaxed);
                     let t0 = Instant::now();
                     if let Some(ref mut udp) = udp_sender {
                         match udp.send_frame(pts_us, &data) {
@@ -1323,6 +1469,20 @@ fn run_single_connection(
                                 let write_ms =
                                     t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                                 w_max_write_ms.fetch_max(write_ms, Ordering::Relaxed);
+                                if write_ms >= 15 {
+                                    if let Some(ref d) = w_diag {
+                                        d.log_line(
+                                            "PC_EVENT",
+                                            &format!(
+                                                "SLOW_UDP_WRITE write_ms={} size_kb={} sent_kb={} pending_v={}",
+                                                write_ms,
+                                                data.len() / 1024,
+                                                sent / 1024,
+                                                q_before
+                                            ),
+                                        );
+                                    }
+                                }
                                 w_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                 w_video.fetch_add(1, Ordering::Relaxed);
                             }
@@ -1337,8 +1497,25 @@ fn run_single_connection(
                         let res = write_frame(&mut writer, FRAME_TYPE_VIDEO, pts_us, &data)
                             .and_then(|_| writer.flush());
                         let write_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                        let outq_now = query_tcp_outq_bytes(raw_tcp_fd);
                         w_max_write_ms.fetch_max(write_ms, Ordering::Relaxed);
-                        w_outq.store(query_tcp_outq_bytes(raw_tcp_fd), Ordering::Relaxed);
+                        w_outq.store(outq_now, Ordering::Relaxed);
+                        w_outq_max.fetch_max(outq_now, Ordering::Relaxed);
+
+                        if write_ms >= 15 {
+                            if let Some(ref d) = w_diag {
+                                d.log_line(
+                                    "PC_EVENT",
+                                    &format!(
+                                        "SLOW_TCP_WRITE write_ms={} size_kb={} outq_kb={} pending_v={}",
+                                        write_ms,
+                                        data.len() / 1024,
+                                        outq_now / 1024,
+                                        q_before
+                                    ),
+                                );
+                            }
+                        }
 
                         if let Err(e) = res {
                             log::warn!("Video TCP write failed: {}", e);
@@ -1381,12 +1558,24 @@ fn run_single_connection(
         }
     });
 
-    // Video pulling thread
+    // Video pulling thread (tracks inter-frame capture/encode intervals for diagnostics)
     let v_tx = tx.clone();
     let v_conn_stop = conn_stop.clone();
     let v_sess_stop = session_stop.clone();
     let v_pending = pending_video.clone();
+    let v_diag = diag.clone();
+    let v_target_fps = config.fps.max(1);
+    let v_gap_max_us = Arc::new(AtomicU32::new(0));
+    let v_gap_max_w = v_gap_max_us.clone();
+    let v_gaps_over_thresh = Arc::new(AtomicU32::new(0));
+    let v_gaps_over_w = v_gaps_over_thresh.clone();
+    let v_size_max_bytes = Arc::new(AtomicU32::new(0));
+    let v_size_max_w = v_size_max_bytes.clone();
     let v_handle = thread::spawn(move || {
+        let mut prev_wall: Option<Instant> = None;
+        let mut prev_pts_us: Option<u64> = None;
+        let gap_alert_us: u64 = (1_000_000 / v_target_fps as u64) * 165 / 100; // >27.5ms at 60fps
+
         while !v_conn_stop.load(Ordering::SeqCst) && !v_sess_stop.load(Ordering::SeqCst) {
             let sample_opt = if let Some(s) = first_sample.take() {
                 Some(s)
@@ -1397,11 +1586,42 @@ fn run_single_connection(
                 Some(sample) => {
                     if let Some(buffer) = sample.buffer() {
                         if let Ok(map) = buffer.map_readable() {
+                            let now_wall = Instant::now();
                             let pts_us = buffer
                                 .pts()
                                 .map(|t| t.useconds())
                                 .unwrap_or_else(|| start_instant.elapsed().as_micros() as u64);
                             let data = map.as_slice().to_vec();
+                            let size_bytes = data.len() as u32;
+                            v_size_max_w.fetch_max(size_bytes, Ordering::Relaxed);
+
+                            if let Some(pw) = prev_wall {
+                                let wall_gap_us = now_wall.duration_since(pw).as_micros() as u64;
+                                v_gap_max_w.fetch_max(
+                                    wall_gap_us.min(u32::MAX as u64) as u32,
+                                    Ordering::Relaxed,
+                                );
+                                if wall_gap_us > gap_alert_us {
+                                    v_gaps_over_w.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(ref d) = v_diag {
+                                        let pts_gap_us = prev_pts_us
+                                            .map(|pp| pts_us.saturating_sub(pp))
+                                            .unwrap_or(0);
+                                        d.log_line(
+                                            "PC_EVENT",
+                                            &format!(
+                                                "LONG_FRAME_GAP wall_ms={:.1} pts_ms={:.1} size_kb={}",
+                                                wall_gap_us as f64 / 1000.0,
+                                                pts_gap_us as f64 / 1000.0,
+                                                size_bytes / 1024
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            prev_wall = Some(now_wall);
+                            prev_pts_us = Some(pts_us);
+
                             v_pending.fetch_add(1, Ordering::Relaxed);
                             if v_tx.send(OutboundPacket::Video { pts_us, data }).is_err() {
                                 v_pending.fetch_sub(1, Ordering::Relaxed);
@@ -1466,11 +1686,13 @@ fn run_single_connection(
     let mut applied_bitrate_kbps = user_target_kbps;
     let bus = pipeline.bus().expect("Pipeline bus");
     let mut last_tick = Instant::now();
+    let mut last_diag_tick = Instant::now();
     let mut last_ping = Instant::now() - Duration::from_secs(1);
     let mut last_force_kf = Instant::now() - Duration::from_secs(5);
     let mut last_abr_decrease = Instant::now() - Duration::from_secs(5);
     let mut last_congestion_seen = Instant::now();
     let mut last_abr_increase = Instant::now();
+    let mut consecutive_congested_ticks = 0u32;
     let mut last_bytes = 0u64;
     let mut last_frames = 0u64;
     let mut prev_tv_dropped = 0u32;
@@ -1493,6 +1715,9 @@ fn run_single_connection(
             last_force_kf = Instant::now();
             if let Some(ref enc) = vid_enc {
                 send_force_key_unit(enc);
+                if let Some(ref d) = diag {
+                    d.log_line("PC_EVENT", "FORCE_KEY_UNIT_SENT");
+                }
             }
         }
 
@@ -1515,19 +1740,30 @@ fn run_single_connection(
         prev_tv_dropped = tv_dropped;
 
         if abr_on {
-            let congested = outq > 160 * 1024
-                || write_ms >= 35
-                || queued_v >= 3
+            // Scale congestion threshold with active bitrate and require 3 consecutive congested ticks
+            // (~150-300ms) so normal IDR keyframes never falsely trigger bitrate pumping.
+            let bitrate_bytes_per_sec = (applied_bitrate_kbps as u32).saturating_mul(125);
+            let outq_limit = (bitrate_bytes_per_sec / 3).max(384 * 1024);
+            let raw_congested = outq > outq_limit
+                || write_ms >= 55
+                || queued_v >= 4
                 || tv_queue >= 5
-                || tv_drop_burst >= 3;
-            if congested {
+                || tv_drop_burst >= 4;
+            if raw_congested {
+                consecutive_congested_ticks = consecutive_congested_ticks.saturating_add(1);
+            } else {
+                consecutive_congested_ticks = 0;
+            }
+            if consecutive_congested_ticks >= 3 {
                 last_congestion_seen = Instant::now();
-                if last_abr_decrease.elapsed() >= Duration::from_millis(800) {
-                    let floor_kbps = 3000u32.min(user_target_kbps);
-                    let next_kbps = (applied_bitrate_kbps * 3 / 4).max(floor_kbps);
+                if last_abr_decrease.elapsed() >= Duration::from_millis(1200) {
+                    let floor_kbps = 4000u32.min(user_target_kbps);
+                    let next_kbps = (applied_bitrate_kbps * 4 / 5).max(floor_kbps);
                     if next_kbps < applied_bitrate_kbps {
+                        let old_kbps = applied_bitrate_kbps;
                         applied_bitrate_kbps = next_kbps;
                         last_abr_decrease = Instant::now();
+                        consecutive_congested_ticks = 0;
                         if let Some(ref enc) = vid_enc {
                             apply_encoder_bitrate(
                                 enc,
@@ -1536,14 +1772,29 @@ fn run_single_connection(
                                 config.mode,
                             );
                         }
+                        if let Some(ref d) = diag {
+                            d.log_line(
+                                "PC_EVENT",
+                                &format!(
+                                    "ABR_DOWN {}->{}kbps outq_kb={} write_ms={} q={} tv_q={} tv_drop_burst={}",
+                                    old_kbps,
+                                    applied_bitrate_kbps,
+                                    outq / 1024,
+                                    write_ms,
+                                    queued_v,
+                                    tv_queue,
+                                    tv_drop_burst
+                                ),
+                            );
+                        }
                     }
                 }
             } else if applied_bitrate_kbps < user_target_kbps
-                && outq < 48 * 1024
-                && write_ms < 12
+                && outq < outq_limit / 4
+                && write_ms < 15
                 && queued_v <= 1
                 && tv_queue <= 2
-                && last_congestion_seen.elapsed() >= Duration::from_secs(3)
+                && last_congestion_seen.elapsed() >= Duration::from_secs(4)
                 && last_abr_increase.elapsed() >= Duration::from_secs(2)
             {
                 let step = (user_target_kbps / 10).max(1000);
@@ -1631,6 +1882,36 @@ fn run_single_connection(
                 s.effective_bitrate_kbps = applied_bitrate_kbps;
                 s.abr_throttled = abr_on && applied_bitrate_kbps < user_target_kbps;
             }
+
+            if let Some(ref d) = diag {
+                if last_diag_tick.elapsed() >= Duration::from_secs(1) {
+                    last_diag_tick = Instant::now();
+                    let gap_max_ms = v_gap_max_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+                    let gaps_over = v_gaps_over_thresh.swap(0, Ordering::Relaxed);
+                    let size_max_kb = v_size_max_bytes.swap(0, Ordering::Relaxed) / 1024;
+                    let outq_max_kb = w_outq_max_window.swap(0, Ordering::Relaxed) / 1024;
+                    let pend_max = w_pending_max_window.swap(0, Ordering::Relaxed);
+                    d.log_line(
+                        "PC_TICK",
+                        &format!(
+                            "tx_fps={:.1} mbps={:.1} target_kbps={} gap_max_ms={:.1} long_gaps={} frame_max_kb={} outq_max_kb={} pend_max={} rtt_ms={:.1} tv_fps={:.1} tv_dec_ms={:.1} tv_drops={}",
+                            fps_measured,
+                            mbps,
+                            applied_bitrate_kbps,
+                            gap_max_ms,
+                            gaps_over,
+                            size_max_kb,
+                            outq_max_kb,
+                            pend_max,
+                            rtt_ms.unwrap_or(-1.0),
+                            tv_fps.unwrap_or(-1.0),
+                            tv_dec_ms.unwrap_or(-1.0),
+                            tv_dropped
+                        ),
+                    );
+                    d.flush();
+                }
+            }
         }
     }
 
@@ -1670,8 +1951,8 @@ mod tests {
         let game_vbv = compute_vbv_kbps("nvh265enc", 18_000, StreamMode::Game);
         let smooth_vbv = compute_vbv_kbps("nvh265enc", 18_000, StreamMode::Smooth);
         assert!(game_vbv < smooth_vbv);
-        assert_eq!(game_vbv, 3000);
-        assert_eq!(smooth_vbv, 6000);
+        assert_eq!(game_vbv, 3600);
+        assert_eq!(smooth_vbv, 9000);
     }
 
     #[test]
@@ -1723,6 +2004,7 @@ mod tests {
             gamepad_enabled: true,
             sender_id: "test-pc".into(),
             pin: None,
+            diag_log: false,
         };
         let desc = build_pipeline_description(
             42,
@@ -1731,6 +2013,7 @@ mod tests {
             "opus",
             3840,
             2160,
+            Some((1920, 1080)),
             &cfg,
             false,
             false,

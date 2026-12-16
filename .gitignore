@@ -21,6 +21,10 @@
 /packaging/arch/src/
 *.pkg.tar.zst
 
+# Diagnostic logs (optional)
+/logs/
+/linux-sender/logs/
+
 # OS / Editor
 .DS_Store
 *.swp

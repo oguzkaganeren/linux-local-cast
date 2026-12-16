@@ -38,6 +38,7 @@ pub struct TraySnapshot {
     pub mute_pc_while_casting: bool,
     pub auto_reconnect: bool,
     pub gamepad_enabled: bool,
+    pub diag_log: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +62,7 @@ pub enum TrayCommand {
     ToggleMutePcSpeakers,
     ToggleAutoReconnect,
     ToggleGamepad,
+    ToggleDiagLog,
     ToggleAdaptiveBitrate,
     ToggleAudio,
     Quit,
@@ -596,6 +598,19 @@ impl Tray for LocalCastTray {
                 enabled: !is_streaming,
                 activate: Box::new(|this: &mut Self| {
                     this.send(TrayCommand::ToggleGamepad);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            CheckmarkItem {
+                label: t.diag_log.into(),
+                checked: self.state.diag_log,
+                enabled: !is_streaming,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleDiagLog);
                 }),
                 ..Default::default()
             }

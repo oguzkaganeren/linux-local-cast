@@ -1,9 +1,9 @@
 package com.localcast.tv
 
 /**
- * Reassembles MTU-safe UDP video datagrams with instant XOR-block FEC recovery.
- * Recovers any single lost packet per FEC block with zero round-trip delay and
- * signals unrecoverable frame gaps so the receiver can request an immediate IDR keyframe.
+ * Reassembles MTU-safe UDP video datagrams with burst-resistant interleaved strided XOR FEC.
+ * Parity group `g` covers data fragments `g, g + stride, g + 2*stride, ...`, allowing instant
+ * recovery of up to `stride` (4..32) CONSECUTIVE Wi-Fi dropped packets with zero RTT delay.
  */
 class UdpFecReassembler {
 
@@ -19,13 +19,12 @@ class UdpFecReassembler {
         val frameId: Int,
         val ptsUs: Long,
         val fragCount: Int,
-        val fecK: Int
+        val stride: Int
     ) {
-        val numBlocks = (fragCount + fecK - 1) / fecK
         val data: Array<ByteArray?> = arrayOfNulls(fragCount)
         val dataLen: IntArray = IntArray(fragCount)
-        val parity: Array<ByteArray?> = arrayOfNulls(numBlocks)
-        val parityLen: IntArray = IntArray(numBlocks)
+        val parity: Array<ByteArray?> = arrayOfNulls(stride)
+        val parityLen: IntArray = IntArray(stride)
         var receivedData = 0
     }
 
@@ -42,7 +41,7 @@ class UdpFecReassembler {
         if (magic != Protocol.UDP_MAGIC) return null
 
         val flags = buf[2]
-        val fecK = (buf[3].toInt() and 0xFF).coerceAtLeast(1)
+        val stride = (buf[3].toInt() and 0xFF).coerceAtLeast(1)
         val frameId = ((buf[4].toInt() and 0xFF) shl 24) or
             ((buf[5].toInt() and 0xFF) shl 16) or
             ((buf[6].toInt() and 0xFF) shl 8) or
@@ -60,27 +59,25 @@ class UdpFecReassembler {
 
         if (fragCount <= 0 || fragCount > 16384) return null
 
-        // Ignore stale packets belonging to frames already delivered or superseded
         if (lastDeliveredId != 0 && (frameId - lastDeliveredId) <= 0) {
             return null
         }
 
         var slot = active[frameId]
         if (slot == null) {
-            // Keep at most 4 frames in flight; evict oldest incomplete frame if newer frames arrive
-            while (active.size >= 4) {
+            while (active.size >= 6) {
                 val oldestKey = active.keys.firstOrNull() ?: break
                 active.remove(oldestKey)
                 unrecoverableDroppedFrames++
             }
-            slot = FrameSlot(frameId, ptsUs, fragCount, fecK)
+            slot = FrameSlot(frameId, ptsUs, fragCount, stride)
             active[frameId] = slot
-        } else if (slot.fragCount != fragCount) {
+        } else if (slot.fragCount != fragCount || slot.stride != stride) {
             return null
         }
 
         val bodyLen = length - Protocol.UDP_HEADER_LEN
-        val blockIdx: Int
+        val groupIdx: Int
         if (flags == Protocol.UDP_FLAG_DATA) {
             if (fragIdx !in 0 until fragCount) return null
             if (slot.data[fragIdx] == null) {
@@ -90,50 +87,56 @@ class UdpFecReassembler {
                 slot.dataLen[fragIdx] = bodyLen
                 slot.receivedData++
             }
-            blockIdx = fragIdx / slot.fecK
+            groupIdx = fragIdx % slot.stride
         } else if (flags == Protocol.UDP_FLAG_PARITY) {
-            if (fragIdx !in 0 until slot.numBlocks || bodyLen < 2) return null
+            if (fragIdx !in 0 until slot.stride || bodyLen < 2) return null
             if (slot.parity[fragIdx] == null) {
                 val copy = ByteArray(bodyLen)
                 System.arraycopy(buf, Protocol.UDP_HEADER_LEN, copy, 0, bodyLen)
                 slot.parity[fragIdx] = copy
                 slot.parityLen[fragIdx] = bodyLen
             }
-            blockIdx = fragIdx
+            groupIdx = fragIdx
         } else {
             return null
         }
 
-        // Attempt instant XOR FEC recovery on this block
-        val parity = slot.parity[blockIdx]
+        // Attempt instant strided XOR recovery on group `groupIdx`
+        val parity = slot.parity[groupIdx]
         if (parity != null) {
-            val pLen = slot.parityLen[blockIdx]
-            val start = blockIdx * slot.fecK
-            val end = minOf(start + slot.fecK, slot.fragCount)
+            val pLen = slot.parityLen[groupIdx]
             var missingIdx = -1
             var missingCount = 0
-            for (i in start until end) {
+            var i = groupIdx
+            while (i < slot.fragCount) {
                 if (slot.data[i] == null) {
                     missingIdx = i
                     missingCount++
                 }
+                i += slot.stride
             }
             if (missingCount == 1 && missingIdx >= 0 && pLen >= 2) {
                 var recLen = ((parity[0].toInt() and 0xFF) shl 8) or (parity[1].toInt() and 0xFF)
-                for (i in start until end) {
-                    if (i != missingIdx) {
-                        recLen = recLen xor slot.dataLen[i]
+                var j = groupIdx
+                while (j < slot.fragCount) {
+                    if (j != missingIdx) {
+                        recLen = recLen xor slot.dataLen[j]
                     }
+                    j += slot.stride
                 }
                 if (recLen in 0..(pLen - 2)) {
                     val rec = ByteArray(recLen)
                     System.arraycopy(parity, 2, rec, 0, recLen)
-                    for (i in start until end) {
-                        val other = slot.data[i] ?: continue
-                        val limit = minOf(recLen, slot.dataLen[i])
-                        for (j in 0 until limit) {
-                            rec[j] = (rec[j].toInt() xor other[j].toInt()).toByte()
+                    var k = groupIdx
+                    while (k < slot.fragCount) {
+                        val other = slot.data[k]
+                        if (other != null) {
+                            val limit = minOf(recLen, slot.dataLen[k])
+                            for (b in 0 until limit) {
+                                rec[b] = (rec[b].toInt() xor other[b].toInt()).toByte()
+                            }
                         }
+                        k += slot.stride
                     }
                     slot.data[missingIdx] = rec
                     slot.dataLen[missingIdx] = recLen

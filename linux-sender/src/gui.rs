@@ -72,6 +72,7 @@ struct AppState {
     audio_app_filter: String,
     available_audio_apps: Vec<String>,
     gamepad_enabled: bool,
+    diag_log: bool,
     client_id: String,
     pin_code: String,
 
@@ -125,6 +126,7 @@ impl AppState {
             audio_app_filter: saved.audio_app_filter,
             available_audio_apps: list_audio_apps(),
             gamepad_enabled: saved.gamepad_enabled,
+            diag_log: saved.diag_log,
             client_id,
             pin_code: String::new(),
             manual_ip: saved.manual_ip,
@@ -159,6 +161,7 @@ impl AppState {
             mute_pc_while_casting: self.mute_pc_while_casting,
             audio_app_filter: self.audio_app_filter.clone(),
             gamepad_enabled: self.gamepad_enabled,
+            diag_log: self.diag_log,
             client_id: self.client_id.clone(),
             manual_ip: self.manual_ip.clone(),
             adb_tv_ip: self.adb_tv_ip.clone(),
@@ -227,6 +230,7 @@ impl AppState {
             } else {
                 Some(self.pin_code.trim().to_string())
             },
+            diag_log: self.diag_log,
         };
         self.active_stream = Some(start_streaming(cfg));
     }
@@ -364,6 +368,14 @@ impl AppState {
         self.save_settings();
     }
 
+    fn toggle_diag_log(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.diag_log = !self.diag_log;
+        self.save_settings();
+    }
+
     fn toggle_adaptive_bitrate(&mut self) {
         self.adaptive_bitrate = !self.adaptive_bitrate;
         if let Some(ref active) = self.active_stream {
@@ -445,6 +457,7 @@ impl AppState {
             mute_pc_while_casting: self.mute_pc_while_casting,
             auto_reconnect: self.auto_reconnect,
             gamepad_enabled: self.gamepad_enabled,
+            diag_log: self.diag_log,
         }
     }
 
@@ -716,6 +729,7 @@ impl Render for LocalCastView {
             audio_app_filter,
             available_audio_apps,
             gamepad_enabled,
+            diag_log,
             pin_code,
             manual_ip,
             adb_tv_ip,
@@ -758,6 +772,7 @@ impl Render for LocalCastView {
                 s.audio_app_filter.clone(),
                 s.available_audio_apps.clone(),
                 s.gamepad_enabled,
+                s.diag_log,
                 s.pin_code.clone(),
                 s.manual_ip.clone(),
                 s.adb_tv_ip.clone(),
@@ -1014,6 +1029,14 @@ impl Render for LocalCastView {
                                         .child(line),
                                 )
                             })
+                        })
+                        .when_some(stats.diag_log_path.as_ref(), |el, path| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format!("Log: {}", path)),
+                            )
                         })
                         .when_some(stats.last_error.as_ref(), |el, err| {
                             el.child(
@@ -1947,6 +1970,38 @@ impl Render for LocalCastView {
                             )
                         }),
                     ),
+            )
+            // Optional Diagnostic Log toggle (writes PC + TV drop/timing metrics to logs/)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(t.diag_log),
+                    )
+                    .child(
+                        Self::render_pill(
+                            if diag_log { t.abr_on } else { t.abr_off },
+                            diag_log,
+                            is_streaming,
+                        )
+                        .when(!is_streaming, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_diag_log();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        }),
+                    ),
             );
 
         // ADB TV Installer Card with automatic LAN discovery + manual IP fallback
@@ -2473,6 +2528,12 @@ pub fn run_gui() {
                             TrayCommand::ToggleGamepad => {
                                 state.update(cx, |s, cx| {
                                     s.toggle_gamepad();
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::ToggleDiagLog => {
+                                state.update(cx, |s, cx| {
+                                    s.toggle_diag_log();
                                     cx.notify();
                                 });
                             }

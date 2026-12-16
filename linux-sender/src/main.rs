@@ -1,5 +1,6 @@
 mod adb_install;
 mod audio;
+mod diag_log;
 mod discovery;
 mod gamepad;
 mod gui;

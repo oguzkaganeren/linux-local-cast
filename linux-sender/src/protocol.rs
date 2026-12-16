@@ -15,6 +15,7 @@ pub const FRAME_TYPE_KEYFRAME_REQ: u8 = 0x05;
 pub const FRAME_TYPE_STATS: u8 = 0x06;
 pub const FRAME_TYPE_PONG: u8 = 0x07;
 pub const FRAME_TYPE_GAMEPAD: u8 = 0x08;
+pub const FRAME_TYPE_DIAG: u8 = 0x09;
 
 pub const STATS_PAYLOAD_LEN: usize = 12;
 pub const GAMEPAD_PAYLOAD_LEN: usize = 16;
@@ -99,6 +100,8 @@ pub struct StartHandshake {
     pub transport: String,
     #[serde(default)]
     pub feedback: bool,
+    #[serde(default)]
+    pub diag_log: bool,
     pub audio_enabled: bool,
     pub audio_sample_rate: u32,
     pub audio_channels: u32,

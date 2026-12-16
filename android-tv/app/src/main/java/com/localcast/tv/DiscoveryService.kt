@@ -30,6 +30,8 @@ class DiscoveryService(
 ) {
     private val running = AtomicBoolean(false)
     private var workerThread: Thread? = null
+    @Volatile
+    private var activeSocket: MulticastSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val deviceId: String = getOrCreateDeviceId()
 
@@ -136,7 +138,11 @@ class DiscoveryService(
     }
 
     fun stop() {
-        running.set(false)
+        if (!running.getAndSet(false)) return
+        try {
+            activeSocket?.close()
+        } catch (_: Exception) {}
+        activeSocket = null
         workerThread?.interrupt()
         workerThread = null
         try {
@@ -154,6 +160,7 @@ class DiscoveryService(
                 soTimeout = 250
                 bind(InetSocketAddress(Protocol.DISCOVERY_PORT))
             }
+            activeSocket = socket
             val multicastGroup = InetAddress.getByName(Protocol.MULTICAST_ADDR)
             try {
                 socket.joinGroup(multicastGroup)
@@ -198,6 +205,7 @@ class DiscoveryService(
         } catch (e: Exception) {
             Log.e(TAG, "Discovery loop error: ${e.message}", e)
         } finally {
+            activeSocket = null
             try {
                 socket?.close()
             } catch (_: Exception) {}

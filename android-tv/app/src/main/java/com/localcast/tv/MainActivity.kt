@@ -358,6 +358,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         isStreaming = true
         gamepadSeen = false
         gpButtons = 0; gpLx = 0; gpLy = 0; gpRx = 0; gpRy = 0; gpLt = 0; gpRt = 0
+        // Pause UDP broadcast/multicast discovery & release MulticastLock while streaming so
+        // MediaTek/Android TV Wi-Fi drivers don't experience periodic beacon/multicast pauses.
+        discoveryService?.stop()
         runOnUiThread {
             applyVideoAspectRatio(width, height)
             videoSurface.visibility = View.VISIBLE
@@ -401,6 +404,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
     override fun onStreamStopped(reason: String) {
         isStreaming = false
         gamepadSeen = false
+        discoveryService?.start()
         runOnUiThread {
             hudOverlay.visibility = View.GONE
             idleOverlay.visibility = View.VISIBLE
@@ -412,6 +416,20 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
     }
 
     override fun getSurface(): Surface? = currentSurface
+
+    override fun getDisplayRefreshRate(): Float {
+        try {
+            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            }
+            val hz = activeDisplay?.refreshRate ?: 60f
+            if (hz in 23.9f..240f) return hz
+        } catch (_: Exception) {}
+        return 60f
+    }
 
     private fun getPhysicalScreenSize(): Pair<Int, Int> {
         try {

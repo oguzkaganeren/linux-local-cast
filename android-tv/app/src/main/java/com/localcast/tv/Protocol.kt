@@ -20,6 +20,7 @@ object Protocol {
     const val FRAME_TYPE_STATS: Byte = 0x06
     const val FRAME_TYPE_PONG: Byte = 0x07
     const val FRAME_TYPE_GAMEPAD: Byte = 0x08
+    const val FRAME_TYPE_DIAG: Byte = 0x09
 
     // Gamepad button bitmask shared with Linux virtual Xbox 360 controller
     const val GP_BTN_A = 1 shl 0
@@ -55,6 +56,7 @@ data class StartHandshake(
     val lowLatency: Boolean,
     val transport: String,
     val feedback: Boolean,
+    val diagLog: Boolean,
     val audioEnabled: Boolean,
     val audioSampleRate: Int,
     val audioChannels: Int,
@@ -92,6 +94,7 @@ data class StartHandshake(
             val rawTransport = obj.optString("transport", "tcp").trim().lowercase()
             val transport = if (rawTransport == "udp") "udp" else "tcp"
             val feedback = obj.optBoolean("feedback", false)
+            val diagLog = obj.optBoolean("diag_log", false)
             val audioEnabled = obj.optBoolean("audio_enabled", false)
             val audioSampleRate = obj.optInt("audio_sample_rate", 48000)
             val audioChannels = obj.optInt("audio_channels", 2)
@@ -128,6 +131,7 @@ data class StartHandshake(
                 lowLatency = lowLatency,
                 transport = transport,
                 feedback = feedback,
+                diagLog = diagLog,
                 audioEnabled = audioEnabled,
                 audioSampleRate = audioSampleRate,
                 audioChannels = audioChannels,

@@ -79,7 +79,7 @@ fn default_adaptive_bitrate() -> bool {
 }
 
 fn default_transport() -> TransportChoice {
-    TransportChoice::Udp
+    TransportChoice::Tcp
 }
 
 fn default_audio_codec() -> AudioCodecChoice {
@@ -104,6 +104,10 @@ fn default_mute_pc_while_casting() -> bool {
 
 fn default_gamepad_enabled() -> bool {
     true
+}
+
+fn default_diag_log() -> bool {
+    false
 }
 
 pub fn generate_client_id() -> String {
@@ -153,6 +157,8 @@ pub struct AppSettings {
     pub audio_app_filter: String,
     #[serde(default = "default_gamepad_enabled")]
     pub gamepad_enabled: bool,
+    #[serde(default = "default_diag_log")]
+    pub diag_log: bool,
     #[serde(default)]
     pub client_id: String,
     #[serde(default)]
@@ -184,6 +190,7 @@ impl Default for AppSettings {
             mute_pc_while_casting: default_mute_pc_while_casting(),
             audio_app_filter: String::new(),
             gamepad_enabled: default_gamepad_enabled(),
+            diag_log: default_diag_log(),
             client_id: String::new(),
             manual_ip: String::new(),
             adb_tv_ip: String::new(),
@@ -332,6 +339,7 @@ mod tests {
             mute_pc_while_casting: true,
             audio_app_filter: "Counter-Strike 2".to_string(),
             gamepad_enabled: false,
+            diag_log: true,
             client_id: "lc-test-id".to_string(),
             manual_ip: "192.168.1.42".to_string(),
             adb_tv_ip: "192.168.1.50".to_string(),
