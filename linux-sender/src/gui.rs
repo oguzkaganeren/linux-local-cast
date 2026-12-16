@@ -2,10 +2,14 @@ use crate::adb_install::{
     find_default_apk_path, install_apk_over_adb, scan_adb_tvs, AdbInstallState,
 };
 use crate::audio::list_audio_apps;
+use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
+use crate::benchmark::{start_lan_benchmark, BenchmarkState};
 use crate::discovery::DiscoveryManager;
+use crate::gamepad::check_uinput_access;
 use crate::i18n::{strings, Language, StreamError};
 use crate::protocol::STREAM_PORT;
 use crate::settings::{self, AppSettings, ResolutionPreset};
+use crate::single_instance::{termination_requested, InstanceCommand, SingleInstanceGuard};
 use crate::streamer::{
     start_streaming, ActiveStream, AudioCodecChoice, CodecChoice, EncoderChoice, StreamConfig,
     StreamMode, TransportChoice,
@@ -42,6 +46,25 @@ enum ActiveField {
     AdbApkPath,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainTab {
+    Cast,
+    AdbInstall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Video,
+    Audio,
+    System,
+}
+
+pub struct GuiLaunchOptions {
+    pub start_minimized: bool,
+    pub initial_cast_target: Option<String>,
+    pub instance_guard: Option<SingleInstanceGuard>,
+}
+
 /// Persistent application state that outlives individual GPUI windows so casting
 /// and settings continue seamlessly when minimized to the system tray.
 struct AppState {
@@ -50,8 +73,12 @@ struct AppState {
     last_probe: Instant,
     active_stream: Option<ActiveStream>,
     last_target: Option<CastTarget>,
+    pending_cli_cast: Option<(String, Instant)>,
     tv_scan_until: Option<Instant>,
     adb_scan_until: Option<Instant>,
+    bench_state: Arc<Mutex<BenchmarkState>>,
+    uinput_available: bool,
+    autostart_enabled: bool,
 
     // Stream settings
     resolution: ResolutionPreset,
@@ -64,6 +91,9 @@ struct AppState {
     transport: TransportChoice,
     audio_codec: AudioCodecChoice,
     color_10bit: bool,
+    hdr10: bool,
+    encrypt: bool,
+    virtual_display: bool,
     adaptive_bitrate: bool,
     remember_screen: bool,
     portal_restore_token: Option<String>,
@@ -72,6 +102,7 @@ struct AppState {
     audio_app_filter: String,
     available_audio_apps: Vec<String>,
     gamepad_enabled: bool,
+    remote_input_enabled: bool,
     diag_log: bool,
     client_id: String,
     pin_code: String,
@@ -87,7 +118,7 @@ struct AppState {
 }
 
 impl AppState {
-    fn new() -> Self {
+    fn new(initial_cast_target: Option<String>) -> Self {
         let saved = settings::load();
         let adb_apk_path = if saved.adb_apk_path.trim().is_empty() {
             find_default_apk_path()
@@ -106,8 +137,12 @@ impl AppState {
             last_probe: Instant::now(),
             active_stream: None,
             last_target: None,
+            pending_cli_cast: initial_cast_target.map(|t| (t, Instant::now())),
             tv_scan_until: Some(Instant::now() + Duration::from_millis(1200)),
             adb_scan_until: None,
+            bench_state: Arc::new(Mutex::new(BenchmarkState::default())),
+            uinput_available: check_uinput_access().is_ok(),
+            autostart_enabled: is_autostart_enabled(),
             resolution: saved.resolution,
             fps: saved.fps,
             bitrate_mbps: saved.bitrate_mbps,
@@ -118,6 +153,9 @@ impl AppState {
             transport: saved.transport,
             audio_codec: saved.audio_codec,
             color_10bit: saved.color_10bit,
+            hdr10: saved.hdr10,
+            encrypt: saved.encrypt,
+            virtual_display: saved.virtual_display,
             adaptive_bitrate: saved.adaptive_bitrate,
             remember_screen: saved.remember_screen,
             portal_restore_token: saved.portal_restore_token,
@@ -126,6 +164,7 @@ impl AppState {
             audio_app_filter: saved.audio_app_filter,
             available_audio_apps: list_audio_apps(),
             gamepad_enabled: saved.gamepad_enabled,
+            remote_input_enabled: saved.remote_input_enabled,
             diag_log: saved.diag_log,
             client_id,
             pin_code: String::new(),
@@ -154,6 +193,9 @@ impl AppState {
             transport: self.transport,
             audio_codec: self.audio_codec,
             color_10bit: self.color_10bit,
+            hdr10: self.hdr10,
+            encrypt: self.encrypt,
+            virtual_display: self.virtual_display,
             adaptive_bitrate: self.adaptive_bitrate,
             remember_screen: self.remember_screen,
             portal_restore_token: self.portal_restore_token.clone(),
@@ -161,6 +203,7 @@ impl AppState {
             mute_pc_while_casting: self.mute_pc_while_casting,
             audio_app_filter: self.audio_app_filter.clone(),
             gamepad_enabled: self.gamepad_enabled,
+            remote_input_enabled: self.remote_input_enabled,
             diag_log: self.diag_log,
             client_id: self.client_id.clone(),
             manual_ip: self.manual_ip.clone(),
@@ -176,11 +219,14 @@ impl AppState {
             .unwrap_or(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_cast_to(
         &mut self,
         ip: String,
         port: u16,
         name: String,
+        supports_av1: bool,
+        supports_hdr10: bool,
         supports_h265: bool,
         supports_h265_10bit: bool,
         supports_opus: bool,
@@ -192,6 +238,8 @@ impl AppState {
             ip: ip.clone(),
             port,
             name: name.clone(),
+            supports_av1,
+            supports_hdr10,
             supports_h265,
             supports_h265_10bit,
             supports_opus,
@@ -200,6 +248,8 @@ impl AppState {
             target_ip: ip,
             target_port: port,
             target_name: name,
+            target_supports_av1: supports_av1,
+            target_supports_hdr10: supports_hdr10,
             target_supports_h265: supports_h265,
             target_supports_h265_10bit: supports_h265_10bit,
             target_supports_opus: supports_opus,
@@ -213,6 +263,9 @@ impl AppState {
             transport: self.transport,
             audio_codec: self.audio_codec,
             color_10bit: self.color_10bit,
+            hdr10: self.hdr10,
+            encrypt: self.encrypt,
+            virtual_display: self.virtual_display,
             adaptive_bitrate: self.adaptive_bitrate,
             remember_screen: self.remember_screen,
             portal_restore_token: self.portal_restore_token.clone(),
@@ -224,6 +277,7 @@ impl AppState {
                 Some(self.audio_app_filter.clone())
             },
             gamepad_enabled: self.gamepad_enabled,
+            remote_input_enabled: self.remote_input_enabled,
             sender_id: self.client_id.clone(),
             pin: if self.pin_code.trim().is_empty() {
                 None
@@ -233,6 +287,91 @@ impl AppState {
             diag_log: self.diag_log,
         };
         self.active_stream = Some(start_streaming(cfg));
+    }
+
+    fn try_cast_by_query(&mut self, query: &str) -> bool {
+        let q = query.trim();
+        if q.is_empty() {
+            return false;
+        }
+        let devices = self.discovery.list_devices();
+        if let Some(dev) = devices
+            .iter()
+            .find(|d| d.ip == q || d.name.eq_ignore_ascii_case(q) || d.name.to_lowercase().contains(&q.to_lowercase()))
+        {
+            self.start_cast_to(
+                dev.ip.clone(),
+                dev.stream_port,
+                dev.name.clone(),
+                dev.supports_av1(),
+                dev.supports_hdr10(),
+                dev.supports_h265(),
+                dev.supports_h265_10bit(),
+                dev.supports_opus(),
+            );
+            return true;
+        }
+        if q.parse::<std::net::Ipv4Addr>().is_ok() {
+            self.start_cast_to(
+                q.to_string(),
+                STREAM_PORT,
+                format!("TV ({})", q),
+                false,
+                false,
+                false,
+                false,
+                false,
+            );
+            return true;
+        }
+        false
+    }
+
+    fn apply_preset_game(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.mode = StreamMode::Game;
+        self.resolution = ResolutionPreset::Fhd1080;
+        self.fps = 60;
+        self.bitrate_mbps = 18;
+        self.transport = TransportChoice::Udp;
+        self.codec = CodecChoice::Auto;
+        self.color_10bit = false;
+        self.hdr10 = false;
+        self.adaptive_bitrate = true;
+        self.save_settings();
+    }
+
+    fn apply_preset_cinema(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.mode = StreamMode::Smooth;
+        self.resolution = ResolutionPreset::Uhd4k;
+        self.fps = 60;
+        self.bitrate_mbps = 25;
+        self.transport = TransportChoice::Tcp;
+        self.codec = CodecChoice::Auto;
+        self.color_10bit = true;
+        self.adaptive_bitrate = true;
+        self.save_settings();
+    }
+
+    fn apply_preset_low_bw(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.mode = StreamMode::Smooth;
+        self.resolution = ResolutionPreset::Hd720;
+        self.fps = 60;
+        self.bitrate_mbps = 6;
+        self.transport = TransportChoice::Tcp;
+        self.codec = CodecChoice::Auto;
+        self.color_10bit = false;
+        self.hdr10 = false;
+        self.adaptive_bitrate = true;
+        self.save_settings();
     }
 
     fn stop_cast(&mut self) {
@@ -310,7 +449,52 @@ impl AppState {
             return;
         }
         self.color_10bit = !self.color_10bit;
+        if !self.color_10bit {
+            self.hdr10 = false;
+        }
         self.save_settings();
+    }
+
+    fn toggle_hdr10(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.hdr10 = !self.hdr10;
+        if self.hdr10 {
+            self.color_10bit = true;
+        }
+        self.save_settings();
+    }
+
+    fn toggle_encrypt(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.encrypt = !self.encrypt;
+        self.save_settings();
+    }
+
+    fn toggle_virtual_display(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.virtual_display = !self.virtual_display;
+        self.save_settings();
+    }
+
+    fn toggle_remote_input(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.remote_input_enabled = !self.remote_input_enabled;
+        self.save_settings();
+    }
+
+    fn toggle_autostart(&mut self) {
+        let next = !self.autostart_enabled;
+        if set_autostart_enabled(next).is_ok() {
+            self.autostart_enabled = next;
+        }
     }
 
     fn toggle_remember_screen(&mut self) {
@@ -414,6 +598,8 @@ impl AppState {
             .list_devices()
             .into_iter()
             .map(|d| CastTarget {
+                supports_av1: d.supports_av1(),
+                supports_hdr10: d.supports_hdr10(),
                 supports_h265: d.supports_h265(),
                 supports_h265_10bit: d.supports_h265_10bit(),
                 supports_opus: d.supports_opus(),
@@ -429,6 +615,8 @@ impl AppState {
                 ip: manual.to_string(),
                 port: STREAM_PORT,
                 name: format!("TV ({})", manual),
+                supports_av1: false,
+                supports_hdr10: false,
                 supports_h265: false,
                 supports_h265_10bit: false,
                 supports_opus: false,
@@ -451,12 +639,16 @@ impl AppState {
             transport: self.transport,
             audio_codec: self.audio_codec,
             color_10bit: self.color_10bit,
+            hdr10: self.hdr10,
+            encrypt: self.encrypt,
+            virtual_display: self.virtual_display,
             adaptive_bitrate: self.adaptive_bitrate,
             audio_enabled: self.audio_enabled,
             remember_screen: self.remember_screen,
             mute_pc_while_casting: self.mute_pc_while_casting,
             auto_reconnect: self.auto_reconnect,
             gamepad_enabled: self.gamepad_enabled,
+            remote_input_enabled: self.remote_input_enabled,
             diag_log: self.diag_log,
         }
     }
@@ -487,6 +679,8 @@ pub struct LocalCastView {
     focus_handle: FocusHandle,
     spinner_tick: usize,
     active_field: ActiveField,
+    main_tab: MainTab,
+    settings_tab: SettingsTab,
 }
 
 impl LocalCastView {
@@ -518,6 +712,8 @@ impl LocalCastView {
             focus_handle,
             spinner_tick: 0,
             active_field: ActiveField::None,
+            main_tab: MainTab::Cast,
+            settings_tab: SettingsTab::Video,
         }
     }
 
@@ -587,6 +783,8 @@ impl LocalCastView {
                                 false,
                                 false,
                                 false,
+                                false,
+                                false,
                             );
                             cx.notify();
                         }
@@ -653,6 +851,86 @@ impl LocalCastView {
         el.child(label)
     }
 
+    fn render_tab_pill(label: &'static str, active: bool) -> gpui::Div {
+        let mut el = div()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer();
+        if active {
+            el = el.bg(rgb(ACCENT_TEAL)).text_color(rgb(0x041210));
+        } else {
+            el = el.bg(rgb(BG_APP)).text_color(rgb(TEXT_MUTED));
+        }
+        el.child(label)
+    }
+
+    fn render_toggle_tile(
+        label: &'static str,
+        checked: bool,
+        on_lbl: &'static str,
+        off_lbl: &'static str,
+        disabled: bool,
+    ) -> gpui::Div {
+        let mut tile = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(BG_ELEVATED))
+            .border_1()
+            .border_color(rgb(if checked { ACCENT_TEAL } else { BORDER_SUBTLE }))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_hidden()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if disabled { TEXT_DIM } else { TEXT_PRIMARY }))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .bg(rgb(if checked { ACCENT_TEAL } else { BG_INPUT }))
+                    .text_color(rgb(if checked {
+                        0x041210
+                    } else if disabled {
+                        TEXT_DIM
+                    } else {
+                        TEXT_MUTED
+                    }))
+                    .child(if checked { on_lbl } else { off_lbl }),
+            );
+        if !disabled {
+            tile = tile.cursor_pointer();
+        }
+        tile
+    }
+
+    fn render_two_col_row(left: gpui::Div, right: gpui::Div, two_cols: bool) -> gpui::Div {
+        let row = div().w_full().min_w_0().flex().gap_2();
+        if two_cols {
+            row.flex_row().child(left).child(right)
+        } else {
+            row.flex_col().child(left).child(right)
+        }
+    }
+
     fn render_text_input(
         &self,
         field: ActiveField,
@@ -711,6 +989,9 @@ impl Render for LocalCastView {
             devices,
             adb_snap,
             adb_scanning,
+            bench_snap,
+            uinput_available,
+            autostart_enabled,
             resolution,
             fps,
             bitrate_mbps,
@@ -721,6 +1002,9 @@ impl Render for LocalCastView {
             transport,
             audio_codec,
             color_10bit,
+            hdr10,
+            encrypt,
+            virtual_display,
             adaptive_bitrate,
             remember_screen,
             has_saved_screen,
@@ -729,6 +1013,7 @@ impl Render for LocalCastView {
             audio_app_filter,
             available_audio_apps,
             gamepad_enabled,
+            remote_input_enabled,
             diag_log,
             pin_code,
             manual_ip,
@@ -739,6 +1024,11 @@ impl Render for LocalCastView {
             let s = self.state.read(cx);
             let adb_snap = s
                 .adb_state
+                .lock()
+                .map(|st| st.clone())
+                .unwrap_or_default();
+            let bench_snap = s
+                .bench_state
                 .lock()
                 .map(|st| st.clone())
                 .unwrap_or_default();
@@ -754,6 +1044,9 @@ impl Render for LocalCastView {
                 s.discovery.list_devices(),
                 adb_snap,
                 adb_scanning,
+                bench_snap,
+                s.uinput_available,
+                s.autostart_enabled,
                 s.resolution,
                 s.fps,
                 s.bitrate_mbps,
@@ -764,6 +1057,9 @@ impl Render for LocalCastView {
                 s.transport,
                 s.audio_codec,
                 s.color_10bit,
+                s.hdr10,
+                s.encrypt,
+                s.virtual_display,
                 s.adaptive_bitrate,
                 s.remember_screen,
                 s.portal_restore_token.is_some(),
@@ -772,6 +1068,7 @@ impl Render for LocalCastView {
                 s.audio_app_filter.clone(),
                 s.available_audio_apps.clone(),
                 s.gamepad_enabled,
+                s.remote_input_enabled,
                 s.diag_log,
                 s.pin_code.clone(),
                 s.manual_ip.clone(),
@@ -782,10 +1079,14 @@ impl Render for LocalCastView {
         };
 
         let t = strings(lang);
-        let is_wide = window.viewport_size().width >= px(820.0);
+        let vw = window.viewport_size().width;
+        let is_wide = vw >= px(820.0);
+        let two_col_toggles = vw >= px(980.0);
         let spinner = self.spinner_frame();
 
-        // Top Bar (responsive wrapping, never clips controls)
+        // Top Bar (compact single-row header with Main View tabs)
+        let active_main_tab = self.main_tab;
+        let active_settings_tab = self.settings_tab;
         let top_bar = div()
             .w_full()
             .flex()
@@ -794,46 +1095,74 @@ impl Render for LocalCastView {
             .justify_between()
             .gap_3()
             .px_5()
-            .py_4()
+            .py_3()
             .bg(rgb(BG_CARD))
             .border_b_1()
             .border_color(rgb(BORDER_SUBTLE))
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(220.0))
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .size(px(10.0))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(rgb(if is_streaming {
-                                        0x22C55E
-                                    } else {
-                                        ACCENT_TEAL_LIGHT
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("LocalCast"),
-                            ),
+                            .size(px(10.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(if is_streaming {
+                                0x22C55E
+                            } else {
+                                ACCENT_TEAL_LIGHT
+                            })),
                     )
                     .child(
                         div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child("LocalCast"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(BG_APP))
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(t.subtitle),
+                            .text_color(rgb(TEXT_DIM))
+                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+            // Main navigation tabs (Cast vs TV App ADB Setup)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .p_1()
+                    .rounded_md()
+                    .bg(rgb(BG_APP))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .child(
+                        Self::render_tab_pill(t.tab_cast, active_main_tab == MainTab::Cast)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.main_tab = MainTab::Cast;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        Self::render_tab_pill(t.tab_adb, active_main_tab == MainTab::AdbInstall)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.main_tab = MainTab::AdbInstall;
+                                    cx.notify();
+                                }),
+                            ),
                     ),
             )
             .child(
@@ -994,8 +1323,16 @@ impl Render for LocalCastView {
                             if stats.tv_render_fps.is_some() {
                                 fb_parts.push(format!("Drop: {}", stats.tv_dropped_frames));
                             }
-                            if stats.gamepad_active {
+                            if stats.active_gamepads > 1 {
+                                fb_parts.push(format!("{}x Gamepad", stats.active_gamepads));
+                            } else if stats.gamepad_active {
                                 fb_parts.push("Gamepad".to_string());
+                            }
+                            if stats.remote_input_active {
+                                fb_parts.push("Mouse/KB".to_string());
+                            }
+                            if stats.encrypted {
+                                fb_parts.push("ENC".to_string());
                             }
                             let feedback_line = if fb_parts.is_empty() {
                                 None
@@ -1036,6 +1373,14 @@ impl Render for LocalCastView {
                                     .text_xs()
                                     .text_color(rgb(TEXT_MUTED))
                                     .child(format!("Log: {}", path)),
+                            )
+                        })
+                        .when_some(stats.uinput_warning.as_ref(), |el, warn| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xFACC15))
+                                    .child(warn.clone()),
                             )
                         })
                         .when_some(stats.last_error.as_ref(), |el, err| {
@@ -1091,10 +1436,12 @@ impl Render for LocalCastView {
                 })
         });
 
-        // LEFT COLUMN: Discovered TVs + Optional PIN Card + Manual IP
+        // LEFT COLUMN: Discovered TVs + Optional PIN Card + LAN Benchmark Card + Manual IP
         let any_tv_needs_pin = devices.iter().any(|d| d.pin_required)
+            || encrypt
             || !pin_code.trim().is_empty()
             || last_error_is_pin;
+        let local_ver = env!("CARGO_PKG_VERSION");
         let mut tv_list_container = div().flex().flex_col().gap_2();
         if devices.is_empty() {
             tv_list_container = tv_list_container.child(
@@ -1124,13 +1471,24 @@ impl Render for LocalCastView {
         } else {
             for dev in devices {
                 let ip = dev.ip.clone();
+                let ip_bench = dev.ip.clone();
+                let ip_upd = dev.ip.clone();
                 let port = dev.stream_port;
                 let name = dev.name.clone();
+                let name_bench = dev.name.clone();
+                let supports_av1 = dev.supports_av1();
+                let supports_hdr10 = dev.supports_hdr10();
                 let supports_h265 = dev.supports_h265();
                 let supports_h265_10bit = dev.supports_h265_10bit();
                 let supports_opus = dev.supports_opus();
+                let needs_update = dev.needs_update(local_ver);
                 let mut caps = Vec::new();
-                if supports_h265_10bit {
+                if supports_av1 {
+                    caps.push("AV1");
+                }
+                if supports_hdr10 {
+                    caps.push("HDR10");
+                } else if supports_h265_10bit {
                     caps.push("H.265 10b");
                 } else if supports_h265 {
                     caps.push("H.265");
@@ -1146,6 +1504,11 @@ impl Render for LocalCastView {
                 } else {
                     format!("  •  {}", caps.join(" / "))
                 };
+                let ver_badge = if dev.app_version.is_empty() {
+                    String::new()
+                } else {
+                    format!("  •  v{}", dev.app_version)
+                };
                 tv_list_container = tv_list_container.child(
                     div()
                         .p_4()
@@ -1154,8 +1517,10 @@ impl Render for LocalCastView {
                         .border_1()
                         .border_color(rgb(BORDER_SUBTLE))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .flex()
@@ -1173,54 +1538,241 @@ impl Render for LocalCastView {
                                         .text_xs()
                                         .text_color(rgb(TEXT_MUTED))
                                         .child(format!(
-                                            "{}  •  {}:{}  •  {}x{}{}",
+                                            "{}  •  {}:{}  •  {}x{}{}{}",
                                             dev.model,
                                             dev.ip,
                                             dev.stream_port,
                                             dev.width,
                                             dev.height,
-                                            codec_badge
+                                            codec_badge,
+                                            ver_badge
                                         )),
                                 ),
                         )
                         .child(
                             div()
-                                .px_4()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(if is_streaming {
-                                    BG_ELEVATED
-                                } else {
-                                    ACCENT_TEAL
-                                }))
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(if is_streaming { TEXT_DIM } else { 0x041210 }))
-                                .when(!is_streaming, |el| {
-                                    el.cursor_pointer().on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            let ip = ip.clone();
-                                            let name = name.clone();
-                                            this.state.update(cx, |s, cx| {
-                                                s.start_cast_to(
-                                                    ip,
-                                                    port,
-                                                    name,
-                                                    supports_h265,
-                                                    supports_h265_10bit,
-                                                    supports_opus,
-                                                );
-                                                cx.notify();
-                                            });
-                                        }),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(needs_update, |el| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(rgb(0x422006))
+                                            .border_1()
+                                            .border_color(rgb(0xCA8A04))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xFACC15))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let ip_upd = ip_upd.clone();
+                                                    this.main_tab = MainTab::AdbInstall;
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.adb_tv_ip = ip_upd.clone();
+                                                        s.save_settings();
+                                                        if !s.adb_apk_path.trim().is_empty() {
+                                                            install_apk_over_adb(
+                                                                ip_upd,
+                                                                s.adb_apk_path.trim().to_string(),
+                                                                s.adb_state.clone(),
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                            .child(t.update_tv),
                                     )
                                 })
-                                .child(t.cast),
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(rgb(BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_SUBTLE))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if is_streaming || bench_snap.running {
+                                            TEXT_DIM
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }))
+                                        .when(!is_streaming && !bench_snap.running, |el| {
+                                            el.cursor_pointer().on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let ip_b = ip_bench.clone();
+                                                    let name_b = name_bench.clone();
+                                                    this.state.update(cx, |s, cx| {
+                                                        let pin_opt = if s.pin_code.trim().is_empty() {
+                                                            None
+                                                        } else {
+                                                            Some(s.pin_code.trim().to_string())
+                                                        };
+                                                        start_lan_benchmark(
+                                                            ip_b,
+                                                            port,
+                                                            name_b,
+                                                            s.client_id.clone(),
+                                                            pin_opt,
+                                                            s.bench_state.clone(),
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                        })
+                                        .child(if bench_snap.running {
+                                            t.lan_testing
+                                        } else {
+                                            t.lan_test
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .px_4()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(rgb(if is_streaming {
+                                            BG_ELEVATED
+                                        } else {
+                                            ACCENT_TEAL
+                                        }))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(if is_streaming {
+                                            TEXT_DIM
+                                        } else {
+                                            0x041210
+                                        }))
+                                        .when(!is_streaming, |el| {
+                                            el.cursor_pointer().on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let ip = ip.clone();
+                                                    let name = name.clone();
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.start_cast_to(
+                                                            ip,
+                                                            port,
+                                                            name,
+                                                            supports_av1,
+                                                            supports_hdr10,
+                                                            supports_h265,
+                                                            supports_h265_10bit,
+                                                            supports_opus,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                        })
+                                        .child(t.cast),
+                                ),
                         ),
                 );
             }
         }
+
+        let bench_card = if bench_snap.running || bench_snap.result.is_some() || bench_snap.error.is_some() {
+            let mut card = div()
+                .w_full()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(BG_CARD))
+                .border_1()
+                .border_color(rgb(if bench_snap.error.is_some() {
+                    0x991B1B
+                } else {
+                    ACCENT_TEAL
+                }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2();
+
+            if bench_snap.running {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(ACCENT_TEAL_LIGHT))
+                        .child(format!("{} {}", spinner, t.lan_testing)),
+                );
+            } else if let Some(ref res) = bench_snap.result {
+                let rec_br = res.recommended_bitrate_mbps;
+                let rec_tr = res.recommended_transport;
+                let tr_lbl = match rec_tr {
+                    TransportChoice::Udp => "UDP+FEC",
+                    TransportChoice::Tcp => "TCP",
+                };
+                card = card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(format!(
+                                        "{} ({}) — {:.0} Mbps  •  RTT {:.1} ms  •  Jitter {:.1} ms",
+                                        res.target_name,
+                                        res.target_ip,
+                                        res.throughput_mbps,
+                                        res.rtt_ms,
+                                        res.jitter_ms
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(ACCENT_TEAL_LIGHT))
+                                    .child(format!("→ {} Mbps / {}", rec_br, tr_lbl)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(ACCENT_TEAL))
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x041210))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.set_bitrate_mbps(rec_br);
+                                        s.set_transport(rec_tr);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(t.apply_recommendation),
+                    );
+            } else if let Some(ref err) = bench_snap.error {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xFCA5A5))
+                        .child(format!("LAN Test: {}", err)),
+                );
+            }
+            Some(card)
+        } else {
+            None
+        };
 
         let can_manual_cast = !is_streaming && !manual_ip.trim().is_empty();
         let manual_card = div()
@@ -1280,6 +1832,8 @@ impl Render for LocalCastView {
                                                     false,
                                                     false,
                                                     false,
+                                                    false,
+                                                    false,
                                                 );
                                                 cx.notify();
                                             }
@@ -1322,13 +1876,164 @@ impl Render for LocalCastView {
             None
         };
 
+        let presets_card = div()
+            .w_full()
+            .min_w_0()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(BG_CARD))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .child(t.presets_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.0))
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .when(!is_streaming, |el| {
+                                el.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            s.apply_preset_game();
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(if is_streaming {
+                                        TEXT_DIM
+                                    } else {
+                                        ACCENT_TEAL_LIGHT
+                                    }))
+                                    .child(t.preset_game),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child("1080p60 • 18M • UDP"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.0))
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .when(!is_streaming, |el| {
+                                el.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            s.apply_preset_cinema();
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(if is_streaming {
+                                        TEXT_DIM
+                                    } else {
+                                        ACCENT_TEAL_LIGHT
+                                    }))
+                                    .child(t.preset_cinema),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child("4K60 • 10b • 25M"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.0))
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .when(!is_streaming, |el| {
+                                el.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            s.apply_preset_low_bw();
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(if is_streaming {
+                                        TEXT_DIM
+                                    } else {
+                                        ACCENT_TEAL_LIGHT
+                                    }))
+                                    .child(t.preset_low_bw),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child("720p60 • 6M • ABR"),
+                            ),
+                    ),
+            );
+
         let left_col = div()
             .w_full()
             .min_w_0()
-            .when(is_wide, |el| el.flex_1())
+            .when(is_wide, |el| el.w(px(400.0)).flex_shrink_0())
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .child(
                 div()
                     .flex()
@@ -1351,11 +2056,792 @@ impl Render for LocalCastView {
                     }),
             )
             .child(tv_list_container)
+            .when_some(bench_card, |el, card| el.child(card))
             .when_some(pin_card, |el, card| el.child(card))
-            .child(manual_card);
+            .child(manual_card)
+            .child(presets_card);
 
-        // RIGHT COLUMN: Stream Settings + ADB Network TV Installer
+        // RIGHT COLUMN: Tabbed Zero-Scroll Stream Settings Card (Video | Audio | Input & System)
+        let settings_tab_content: gpui::Div = match active_settings_tab {
+            SettingsTab::Video => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                // Row 1: Mode + Transport (2-column grid)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(210.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.stream_mode))
+                                .child(div().flex().flex_wrap().gap_1().children(
+                                    [
+                                        (StreamMode::Game, t.mode_game),
+                                        (StreamMode::Smooth, t.mode_smooth),
+                                    ]
+                                    .into_iter()
+                                    .map(|(m, lbl)| {
+                                        Self::render_pill(lbl, mode == m, is_streaming).when(
+                                            !is_streaming,
+                                            |el| {
+                                                el.on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_mode(m);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            },
+                                        )
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(180.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.transport))
+                                .child(div().flex().flex_wrap().gap_1().children(
+                                    [
+                                        (TransportChoice::Udp, t.transport_udp),
+                                        (TransportChoice::Tcp, t.transport_tcp),
+                                    ]
+                                    .into_iter()
+                                    .map(|(tr, lbl)| {
+                                        Self::render_pill(lbl, transport == tr, is_streaming).when(
+                                            !is_streaming,
+                                            |el| {
+                                                el.on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_transport(tr);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            },
+                                        )
+                                    }),
+                                )),
+                        ),
+                )
+                // Row 2: Resolution + FPS
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(230.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.resolution))
+                                .child(div().flex().flex_wrap().gap_1().children(
+                                    [
+                                        ResolutionPreset::Native,
+                                        ResolutionPreset::Hd720,
+                                        ResolutionPreset::Fhd1080,
+                                        ResolutionPreset::Qhd1440,
+                                        ResolutionPreset::Uhd4k,
+                                    ]
+                                    .into_iter()
+                                    .map(|preset| {
+                                        Self::render_pill(
+                                            preset.short_label(),
+                                            resolution == preset,
+                                            is_streaming,
+                                        )
+                                        .when(!is_streaming, |el| {
+                                            el.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.set_resolution(preset);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                        })
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.framerate))
+                                .child(div().flex().gap_1().children([30u32, 60u32, 120u32].into_iter().map(
+                                    |fps_val| {
+                                        let lbl = match fps_val {
+                                            30 => "30",
+                                            120 => "120",
+                                            _ => "60",
+                                        };
+                                        Self::render_pill(lbl, fps == fps_val, is_streaming).when(
+                                            !is_streaming,
+                                            |el| {
+                                                el.on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_fps(fps_val);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            },
+                                        )
+                                    },
+                                ))),
+                        ),
+                )
+                // Row 3: Bitrate (live editable) + Video Codec
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(210.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.bitrate))
+                                .child(div().flex().flex_wrap().gap_1().children(
+                                    [(6u32, "6M"), (12, "12M"), (18, "18M"), (25, "25M"), (40, "40M")]
+                                        .into_iter()
+                                        .map(|(mbps, lbl)| {
+                                            Self::render_pill(lbl, bitrate_mbps == mbps, false)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_bitrate_mbps(mbps);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                        }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(200.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.codec))
+                                .child(div().flex().flex_wrap().gap_1().children(
+                                    [
+                                        (CodecChoice::Auto, t.codec_auto),
+                                        (CodecChoice::Av1, "AV1"),
+                                        (CodecChoice::H265, "H.265"),
+                                        (CodecChoice::H264, "H.264"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(c, lbl)| {
+                                        Self::render_pill(lbl, codec == c, is_streaming).when(
+                                            !is_streaming,
+                                            |el| {
+                                                el.on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_codec(c);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            },
+                                        )
+                                    }),
+                                )),
+                        ),
+                )
+                // Row 4: Encoder
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.encoder))
+                        .child(div().flex().flex_wrap().gap_1().children(
+                            [
+                                (EncoderChoice::Auto, t.enc_auto),
+                                (EncoderChoice::Nvenc, t.enc_nvenc),
+                                (EncoderChoice::Vaapi, t.enc_vaapi),
+                                (EncoderChoice::X264, t.enc_x264),
+                            ]
+                            .into_iter()
+                            .map(|(enc, lbl)| {
+                                Self::render_pill(lbl, encoder == enc, is_streaming).when(
+                                    !is_streaming,
+                                    |el| {
+                                        el.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.state.update(cx, |s, cx| {
+                                                    s.set_encoder(enc);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                    },
+                                )
+                            }),
+                        )),
+                )
+                // Row 5: Strict 2x2 Video Feature Toggle Grid (symmetric 50/50 rows, never wraps into 4)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .pt_1()
+                        .child(Self::render_two_col_row(
+                            Self::render_toggle_tile(
+                                t.adaptive_bitrate,
+                                adaptive_bitrate,
+                                t.abr_on,
+                                t.abr_off,
+                                false,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_adaptive_bitrate();
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                            Self::render_toggle_tile(
+                                t.color_10bit,
+                                color_10bit,
+                                t.abr_on,
+                                t.abr_off,
+                                is_streaming,
+                            )
+                            .when(!is_streaming, |el| {
+                                el.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            s.toggle_color_10bit();
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            }),
+                            two_col_toggles,
+                        ))
+                        .child(Self::render_two_col_row(
+                            Self::render_toggle_tile(
+                                t.hdr10,
+                                hdr10,
+                                t.abr_on,
+                                t.abr_off,
+                                is_streaming,
+                            )
+                            .when(!is_streaming, |el| {
+                                el.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            s.toggle_hdr10();
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            }),
+                            Self::render_toggle_tile(
+                                t.virtual_display,
+                                virtual_display,
+                                t.abr_on,
+                                t.abr_off,
+                                is_streaming,
+                            )
+                            .when(!is_streaming, |el| {
+                                el.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            s.toggle_virtual_display();
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            }),
+                            two_col_toggles,
+                        )),
+                ),
+
+            SettingsTab::Audio => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                // Row 1: Strict 2-col Audio toggle row
+                .child(Self::render_two_col_row(
+                    Self::render_toggle_tile(
+                        t.system_audio,
+                        audio_enabled,
+                        t.audio_on,
+                        t.audio_off,
+                        false,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.toggle_audio();
+                                cx.notify();
+                            });
+                        }),
+                    ),
+                    Self::render_toggle_tile(
+                        t.mute_pc_audio,
+                        mute_pc_while_casting,
+                        t.abr_on,
+                        t.abr_off,
+                        is_streaming,
+                    )
+                    .when(!is_streaming, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.toggle_mute_pc_speakers();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    }),
+                    two_col_toggles,
+                ))
+                // Row 2: Audio Codec
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.audio_codec))
+                        .child(div().flex().flex_wrap().gap_1().children(
+                            [
+                                (AudioCodecChoice::Auto, t.codec_auto),
+                                (AudioCodecChoice::Opus, "Opus"),
+                                (AudioCodecChoice::Pcm, "PCM"),
+                            ]
+                            .into_iter()
+                            .map(|(ac, lbl)| {
+                                Self::render_pill(lbl, audio_codec == ac, is_streaming).when(
+                                    !is_streaming,
+                                    |el| {
+                                        el.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.state.update(cx, |s, cx| {
+                                                    s.set_audio_codec(ac);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                    },
+                                )
+                            }),
+                        )),
+                )
+                // Row 3: Audio Source (All System vs specific app)
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(BG_ELEVATED))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child(t.audio_source),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(ACCENT_TEAL_LIGHT))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.update(cx, |s, cx| {
+                                                    s.refresh_audio_apps();
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                        .child(t.audio_refresh),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    Self::render_pill(
+                                        t.audio_all_system,
+                                        audio_app_filter.is_empty(),
+                                        is_streaming,
+                                    )
+                                    .when(!is_streaming, |el| {
+                                        el.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.update(cx, |s, cx| {
+                                                    s.set_audio_app_filter(String::new());
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                    }),
+                                )
+                                .children(available_audio_apps.into_iter().take(10).map(
+                                    |app_name| {
+                                        let selected =
+                                            audio_app_filter.eq_ignore_ascii_case(&app_name);
+                                        let app_click = app_name.clone();
+                                        let mut pill = div()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .text_xs()
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .border_1();
+                                        pill = if selected {
+                                            pill.bg(rgb(ACCENT_TEAL))
+                                                .border_color(rgb(ACCENT_TEAL_LIGHT))
+                                                .text_color(rgb(0x041210))
+                                        } else {
+                                            pill.bg(rgb(BG_CARD))
+                                                .border_color(rgb(BORDER_SUBTLE))
+                                                .text_color(rgb(if is_streaming {
+                                                    TEXT_DIM
+                                                } else {
+                                                    TEXT_MUTED
+                                                }))
+                                        };
+                                        if !is_streaming {
+                                            pill = pill.cursor_pointer().on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let app_click = app_click.clone();
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.set_audio_app_filter(app_click);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            );
+                                        }
+                                        pill.child(app_name)
+                                    },
+                                )),
+                        ),
+                ),
+
+            SettingsTab::System => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                // Row 1: Gamepads + Remote Mouse & Keyboard
+                .child(Self::render_two_col_row(
+                    Self::render_toggle_tile(
+                        t.gamepad_forward,
+                        gamepad_enabled,
+                        t.abr_on,
+                        t.abr_off,
+                        is_streaming,
+                    )
+                    .when(!is_streaming, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.toggle_gamepad();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    }),
+                    Self::render_toggle_tile(
+                        t.remote_input,
+                        remote_input_enabled,
+                        t.abr_on,
+                        t.abr_off,
+                        is_streaming,
+                    )
+                    .when(!is_streaming, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.toggle_remote_input();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    }),
+                    two_col_toggles,
+                ))
+                // Row 2: Encrypt Stream + Auto-Reconnect
+                .child(Self::render_two_col_row(
+                    Self::render_toggle_tile(
+                        t.encrypt_stream,
+                        encrypt,
+                        t.abr_on,
+                        t.abr_off,
+                        is_streaming,
+                    )
+                    .when(!is_streaming, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.toggle_encrypt();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    }),
+                    Self::render_toggle_tile(
+                        t.auto_reconnect,
+                        auto_reconnect,
+                        t.abr_on,
+                        t.abr_off,
+                        is_streaming,
+                    )
+                    .when(!is_streaming, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.toggle_auto_reconnect();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    }),
+                    two_col_toggles,
+                ))
+                // Row 3: Autostart + Diagnostic Log
+                .child(Self::render_two_col_row(
+                    Self::render_toggle_tile(
+                        t.autostart,
+                        autostart_enabled,
+                        t.abr_on,
+                        t.abr_off,
+                        false,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.toggle_autostart();
+                                cx.notify();
+                            });
+                        }),
+                    ),
+                    Self::render_toggle_tile(
+                        t.diag_log,
+                        diag_log,
+                        t.abr_on,
+                        t.abr_off,
+                        is_streaming,
+                    )
+                    .when(!is_streaming, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.toggle_diag_log();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    }),
+                    two_col_toggles,
+                ))
+                // Remember Screen row (with optional Reset button)
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(BG_ELEVATED))
+                        .border_1()
+                        .border_color(rgb(if remember_screen {
+                            ACCENT_TEAL
+                        } else {
+                            BORDER_SUBTLE
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if is_streaming {
+                                    TEXT_DIM
+                                } else {
+                                    TEXT_PRIMARY
+                                }))
+                                .child(t.remember_screen),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when(has_saved_screen && !is_streaming, |el| {
+                                    el.child(
+                                        Self::render_pill(t.reset_screen, false, false)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.reset_saved_screen();
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    Self::render_pill(
+                                        if remember_screen { t.abr_on } else { t.abr_off },
+                                        remember_screen,
+                                        is_streaming,
+                                    )
+                                    .when(!is_streaming, |el| {
+                                        el.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.update(cx, |s, cx| {
+                                                    s.toggle_remember_screen();
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                    }),
+                                ),
+                        ),
+                )
+                .when((gamepad_enabled || remote_input_enabled) && !uinput_available, |el| {
+                    el.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(0x422006))
+                            .border_1()
+                            .border_color(rgb(0xCA8A04))
+                            .text_xs()
+                            .text_color(rgb(0xFDE047))
+                            .child(t.uinput_missing_hint),
+                    )
+                }),
+        };
+
+        // Always-visible compact active config summary footer
+        let codec_summary = match codec {
+            CodecChoice::Auto => "Auto",
+            CodecChoice::Av1 => "AV1",
+            CodecChoice::H265 => "H.265",
+            CodecChoice::H264 => "H.264",
+        };
+        let tr_summary = match transport {
+            TransportChoice::Udp => "UDP+FEC",
+            TransportChoice::Tcp => "TCP",
+        };
+        let audio_summary = if !audio_enabled {
+            t.audio_off
+        } else if !audio_app_filter.is_empty() {
+            audio_app_filter.as_str()
+        } else {
+            match audio_codec {
+                AudioCodecChoice::Auto => "Opus/Auto",
+                AudioCodecChoice::Opus => "Opus",
+                AudioCodecChoice::Pcm => "PCM",
+            }
+        };
+        let mut extra_tags: Vec<&str> = Vec::new();
+        if hdr10 {
+            extra_tags.push("HDR10");
+        } else if color_10bit {
+            extra_tags.push("10-bit");
+        }
+        if encrypt {
+            extra_tags.push("ENC");
+        }
+        if virtual_display {
+            extra_tags.push("Virtual");
+        }
+        if gamepad_enabled {
+            extra_tags.push("Gamepad");
+        }
+        let extra_str = if extra_tags.is_empty() {
+            String::new()
+        } else {
+            format!("  •  {}", extra_tags.join(" • "))
+        };
+        let summary_line = format!(
+            "{} @ {} FPS  •  {} Mbps  •  {}  •  {}  •  {}: {}{}",
+            resolution.short_label(),
+            fps,
+            bitrate_mbps,
+            codec_summary,
+            tr_summary,
+            t.tab_audio,
+            audio_summary,
+            extra_str
+        );
+
         let settings_card = div()
+            .w_full()
+            .min_w_0()
             .p_4()
             .rounded_lg()
             .bg(rgb(BG_CARD))
@@ -1364,644 +2850,81 @@ impl Render for LocalCastView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .child(t.stream_settings),
-            )
-            // Stream Mode (Game vs Smooth)
+            // Settings Header + Category Tabs (Video | Audio | Input & System)
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.stream_mode))
-                    .child(div().flex().flex_wrap().gap_2().children(
-                        [
-                            (StreamMode::Game, t.mode_game),
-                            (StreamMode::Smooth, t.mode_smooth),
-                        ]
-                        .into_iter()
-                        .map(|(m, lbl)| {
-                            Self::render_pill(lbl, mode == m, is_streaming).when(
-                                !is_streaming,
-                                |el| {
-                                    el.on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| {
-                                                s.set_mode(m);
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                                },
-                            )
-                        }),
-                    )),
-            )
-            // Resolution (includes Native 1:1 monitor resolution)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.resolution))
-                    .child(div().flex().flex_wrap().gap_1().children(
-                        [
-                            ResolutionPreset::Native,
-                            ResolutionPreset::Hd720,
-                            ResolutionPreset::Fhd1080,
-                            ResolutionPreset::Qhd1440,
-                            ResolutionPreset::Uhd4k,
-                        ]
-                        .into_iter()
-                        .map(|preset| {
-                            Self::render_pill(
-                                preset.short_label(),
-                                resolution == preset,
-                                is_streaming,
-                            )
-                            .when(!is_streaming, |el| {
-                                el.on_mouse_down(
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(t.stream_settings),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .p_1()
+                            .rounded_md()
+                            .bg(rgb(BG_APP))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .child(
+                                Self::render_tab_pill(
+                                    t.tab_video,
+                                    active_settings_tab == SettingsTab::Video,
+                                )
+                                .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.state.update(cx, |s, cx| {
-                                            s.set_resolution(preset);
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                            })
-                        }),
-                    )),
-            )
-            // FPS + Bitrate row
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.framerate))
-                            .child(div().flex().gap_1().children([30u32, 60u32, 120u32].into_iter().map(
-                                |fps_val| {
-                                    let lbl = match fps_val {
-                                        30 => "30",
-                                        120 => "120",
-                                        _ => "60",
-                                    };
-                                    Self::render_pill(lbl, fps == fps_val, is_streaming).when(
-                                        !is_streaming,
-                                        |el| {
-                                            el.on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.state.update(cx, |s, cx| {
-                                                        s.set_fps(fps_val);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            )
-                                        },
-                                    )
-                                },
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.bitrate))
-                            .child(div().flex().flex_wrap().gap_1().children(
-                                [(6u32, "6M"), (12, "12M"), (18, "18M"), (25, "25M"), (40, "40M")]
-                                    .into_iter()
-                                    .map(|(mbps, lbl)| {
-                                        // Bitrate can be changed live even while streaming!
-                                        Self::render_pill(lbl, bitrate_mbps == mbps, false)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.state.update(cx, |s, cx| {
-                                                        s.set_bitrate_mbps(mbps);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            )
-                                    }),
-                            )),
-                    ),
-            )
-            // Codec + Encoder
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.codec))
-                    .child(div().flex().gap_2().children(
-                        [
-                            (CodecChoice::Auto, t.codec_auto),
-                            (CodecChoice::H265, "H.265"),
-                            (CodecChoice::H264, "H.264"),
-                        ]
-                        .into_iter()
-                        .map(|(c, lbl)| {
-                            Self::render_pill(lbl, codec == c, is_streaming).when(
-                                !is_streaming,
-                                |el| {
-                                    el.on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| {
-                                                s.set_codec(c);
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                                },
-                            )
-                        }),
-                    )),
-            )
-            // Encoder
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.encoder))
-                    .child(div().flex().gap_2().children(
-                        [
-                            (EncoderChoice::Auto, t.enc_auto),
-                            (EncoderChoice::Nvenc, t.enc_nvenc),
-                            (EncoderChoice::Vaapi, t.enc_vaapi),
-                            (EncoderChoice::X264, t.enc_x264),
-                        ]
-                        .into_iter()
-                        .map(|(enc, lbl)| {
-                            Self::render_pill(lbl, encoder == enc, is_streaming).when(
-                                !is_streaming,
-                                |el| {
-                                    el.on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| {
-                                                s.set_encoder(enc);
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                                },
-                            )
-                        }),
-                    )),
-            )
-            // Transport (UDP+FEC vs TCP) + Audio Codec (Auto / Opus / PCM)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.transport))
-                            .child(div().flex().gap_1().children(
-                                [
-                                    (TransportChoice::Udp, t.transport_udp),
-                                    (TransportChoice::Tcp, t.transport_tcp),
-                                ]
-                                .into_iter()
-                                .map(|(tr, lbl)| {
-                                    Self::render_pill(lbl, transport == tr, is_streaming).when(
-                                        !is_streaming,
-                                        |el| {
-                                            el.on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.state.update(cx, |s, cx| {
-                                                        s.set_transport(tr);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            )
-                                        },
-                                    )
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.audio_codec))
-                            .child(div().flex().gap_1().children(
-                                [
-                                    (AudioCodecChoice::Auto, t.codec_auto),
-                                    (AudioCodecChoice::Opus, "Opus"),
-                                    (AudioCodecChoice::Pcm, "PCM"),
-                                ]
-                                .into_iter()
-                                .map(|(ac, lbl)| {
-                                    Self::render_pill(lbl, audio_codec == ac, is_streaming).when(
-                                        !is_streaming,
-                                        |el| {
-                                            el.on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.state.update(cx, |s, cx| {
-                                                        s.set_audio_codec(ac);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            )
-                                        },
-                                    )
-                                }),
-                            )),
-                    ),
-            )
-            // 10-bit Color (HEVC Main10) toggle
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(t.color_10bit),
-                    )
-                    .child(
-                        Self::render_pill(
-                            if color_10bit { t.abr_on } else { t.abr_off },
-                            color_10bit,
-                            is_streaming,
-                        )
-                        .when(!is_streaming, |el| {
-                            el.on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| {
-                                        s.toggle_color_10bit();
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings_tab = SettingsTab::Video;
                                         cx.notify();
-                                    });
-                                }),
+                                    }),
+                                ),
                             )
-                        }),
-                    ),
-            )
-            // Adaptive Bitrate toggle (live-toggleable!)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(t.adaptive_bitrate),
-                    )
-                    .child(
-                        Self::render_pill(
-                            if adaptive_bitrate { t.abr_on } else { t.abr_off },
-                            adaptive_bitrate,
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    s.toggle_adaptive_bitrate();
-                                    cx.notify();
-                                });
-                            }),
-                        ),
-                    ),
-            )
-            // System Audio toggle (live mute/unmute even while streaming!)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(t.system_audio),
-                    )
-                    .child(
-                        Self::render_pill(
-                            if audio_enabled {
-                                t.audio_on
-                            } else {
-                                t.audio_off
-                            },
-                            audio_enabled,
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    s.toggle_audio();
-                                    cx.notify();
-                                });
-                            }),
-                        ),
-                    ),
-            )
-            // Audio Source (All System vs specific running application)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .pt_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.audio_source))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(ACCENT_TEAL_LIGHT))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| {
-                                                s.refresh_audio_apps();
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                                    .child(t.audio_refresh),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(
-                                Self::render_pill(
-                                    t.audio_all_system,
-                                    audio_app_filter.is_empty(),
-                                    is_streaming,
+                                Self::render_tab_pill(
+                                    t.tab_audio,
+                                    active_settings_tab == SettingsTab::Audio,
                                 )
-                                .when(!is_streaming, |el| {
-                                    el.on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| {
-                                                s.set_audio_app_filter(String::new());
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                                }),
-                            )
-                            .children(available_audio_apps.into_iter().take(6).map(|app_name| {
-                                let selected = audio_app_filter.eq_ignore_ascii_case(&app_name);
-                                let app_click = app_name.clone();
-                                let mut pill = div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .text_xs()
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .border_1();
-                                pill = if selected {
-                                    pill.bg(rgb(ACCENT_TEAL))
-                                        .border_color(rgb(ACCENT_TEAL_LIGHT))
-                                        .text_color(rgb(0x041210))
-                                } else {
-                                    pill.bg(rgb(BG_ELEVATED))
-                                        .border_color(rgb(BORDER_SUBTLE))
-                                        .text_color(rgb(if is_streaming {
-                                            TEXT_DIM
-                                        } else {
-                                            TEXT_MUTED
-                                        }))
-                                };
-                                if !is_streaming {
-                                    pill = pill.cursor_pointer().on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            let app_click = app_click.clone();
-                                            this.state.update(cx, |s, cx| {
-                                                s.set_audio_app_filter(app_click);
-                                                cx.notify();
-                                            });
-                                        }),
-                                    );
-                                }
-                                pill.child(app_name)
-                            })),
-                    ),
-            )
-            // Mute PC Speakers While Casting
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(t.mute_pc_audio),
-                    )
-                    .child(
-                        Self::render_pill(
-                            if mute_pc_while_casting { t.abr_on } else { t.abr_off },
-                            mute_pc_while_casting,
-                            is_streaming,
-                        )
-                        .when(!is_streaming, |el| {
-                            el.on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| {
-                                        s.toggle_mute_pc_speakers();
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings_tab = SettingsTab::Audio;
                                         cx.notify();
-                                    });
-                                }),
+                                    }),
+                                ),
                             )
-                        }),
-                    ),
-            )
-            // Remember Screen (1-Click Cast via Wayland restore_token)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(t.remember_screen),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when(has_saved_screen && !is_streaming, |el| {
-                                el.child(
-                                    Self::render_pill(t.reset_screen, false, false).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| {
-                                                s.reset_saved_screen();
-                                                cx.notify();
-                                            });
-                                        }),
-                                    ),
-                                )
-                            })
                             .child(
-                                Self::render_pill(
-                                    if remember_screen { t.abr_on } else { t.abr_off },
-                                    remember_screen,
-                                    is_streaming,
+                                Self::render_tab_pill(
+                                    t.tab_system,
+                                    active_settings_tab == SettingsTab::System,
                                 )
-                                .when(!is_streaming, |el| {
-                                    el.on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |s, cx| {
-                                                s.toggle_remember_screen();
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                                }),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings_tab = SettingsTab::System;
+                                        cx.notify();
+                                    }),
+                                ),
                             ),
                     ),
             )
-            // Auto-Reconnect toggle
+            .child(settings_tab_content)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(t.auto_reconnect),
-                    )
-                    .child(
-                        Self::render_pill(
-                            if auto_reconnect { t.abr_on } else { t.abr_off },
-                            auto_reconnect,
-                            is_streaming,
-                        )
-                        .when(!is_streaming, |el| {
-                            el.on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| {
-                                        s.toggle_auto_reconnect();
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                        }),
-                    ),
-            )
-            // TV Bluetooth Gamepad -> PC virtual Xbox 360 controller toggle
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(t.gamepad_forward),
-                    )
-                    .child(
-                        Self::render_pill(
-                            if gamepad_enabled { t.abr_on } else { t.abr_off },
-                            gamepad_enabled,
-                            is_streaming,
-                        )
-                        .when(!is_streaming, |el| {
-                            el.on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| {
-                                        s.toggle_gamepad();
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                        }),
-                    ),
-            )
-            // Optional Diagnostic Log toggle (writes PC + TV drop/timing metrics to logs/)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(t.diag_log),
-                    )
-                    .child(
-                        Self::render_pill(
-                            if diag_log { t.abr_on } else { t.abr_off },
-                            diag_log,
-                            is_streaming,
-                        )
-                        .when(!is_streaming, |el| {
-                            el.on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| {
-                                        s.toggle_diag_log();
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                        }),
-                    ),
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .text_xs()
+                    .text_color(rgb(TEXT_DIM))
+                    .child(summary_line),
             );
 
         // ADB TV Installer Card with automatic LAN discovery + manual IP fallback
@@ -2270,32 +3193,40 @@ impl Render for LocalCastView {
         let right_col = div()
             .w_full()
             .min_w_0()
-            .when(is_wide, |el| el.w(px(390.0)).flex_shrink_0())
+            .when(is_wide, |el| el.flex_1())
             .flex()
             .flex_col()
-            .gap_4()
-            .child(settings_card)
-            .child(adb_card);
+            .gap_3()
+            .child(settings_card);
 
-        let columns = if is_wide {
-            div()
+        let main_body = match active_main_tab {
+            MainTab::Cast => {
+                if is_wide {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_4()
+                        .child(left_col)
+                        .child(right_col)
+                } else {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(left_col)
+                        .child(right_col)
+                }
+            }
+            MainTab::AdbInstall => div()
                 .w_full()
-                .min_w_0()
                 .flex()
-                .flex_row()
-                .items_start()
-                .gap_5()
-                .child(left_col)
-                .child(right_col)
-        } else {
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(left_col)
-                .child(right_col)
+                .justify_center()
+                .child(div().w_full().max_w(px(680.0)).child(adb_card)),
         };
 
         div()
@@ -2315,22 +3246,22 @@ impl Render for LocalCastView {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
-                    .p_5()
+                    .p_4()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_3()
                     .when_some(status_banner, |el, banner| el.child(banner))
-                    .child(columns),
+                    .child(main_body),
             )
     }
 }
 
 fn open_main_window(state: Entity<AppState>, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
+    let bounds = Bounds::centered(None, size(px(1060.0), px(640.0)), cx);
     let result = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(460.0), px(500.0))),
+            window_min_size: Some(size(px(520.0), px(500.0))),
             titlebar: Some(TitlebarOptions {
                 title: Some("LocalCast".into()),
                 ..Default::default()
@@ -2363,11 +3294,16 @@ fn close_all_windows(cx: &mut App) {
     }
 }
 
-pub fn run_gui() {
-    Application::new().run(|cx: &mut App| {
-        let state = cx.new(|_cx| AppState::new());
+pub fn run_gui(opts: GuiLaunchOptions) {
+    let start_minimized = opts.start_minimized;
+    let initial_cast_target = opts.initial_cast_target;
+    let instance_guard = opts.instance_guard;
 
-        let initial_snapshot = state.read(cx).tray_snapshot(true);
+    Application::new().run(move |cx: &mut App| {
+        let state = cx.new(|_cx| AppState::new(initial_cast_target));
+
+        let initial_window_open = !start_minimized;
+        let initial_snapshot = state.read(cx).tray_snapshot(initial_window_open);
         let tray_rx = if let Some((controller, rx)) = TrayController::spawn(initial_snapshot) {
             state.update(cx, |s, _| s.tray = Some(controller));
             Some(rx)
@@ -2391,221 +3327,328 @@ pub fn run_gui() {
         })
         .detach();
 
-        open_main_window(state.clone(), cx);
+        if !start_minimized || tray_rx.is_none() {
+            open_main_window(state.clone(), cx);
+        }
 
-        // App-level background loop: handles tray commands, periodic discovery probes, and tray state sync.
+        // App-level background loop: handles tray commands, single-instance IPC, SIGTERM/SIGINT,
+        // CLI --cast auto-start, periodic discovery probes, and tray state sync.
         cx.spawn({
             let state = state.clone();
-            async move |cx| loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
+            async move |cx| {
+                let _instance_guard = instance_guard;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
 
-                let mut should_quit = false;
-
-                if let Some(ref rx) = tray_rx {
-                    while let Ok(cmd) = rx.try_recv() {
-                        let res = cx.update(|cx| match cmd {
-                            TrayCommand::ToggleWindow => {
-                                if cx.windows().is_empty() {
-                                    open_main_window(state.clone(), cx);
-                                } else {
-                                    close_all_windows(cx);
+                    if termination_requested() {
+                        let _ = cx.update(|cx| {
+                            state.update(cx, |s, _| {
+                                s.stop_cast();
+                                if let Some(ref tray) = s.tray {
+                                    tray.shutdown();
                                 }
-                            }
-                            TrayCommand::ShowWindow => {
-                                if cx.windows().is_empty() {
-                                    open_main_window(state.clone(), cx);
-                                } else {
-                                    cx.activate(true);
-                                    if let Some(w) = cx.windows().into_iter().next() {
-                                        let _ = w.update(cx, |_, window, _| {
-                                            window.activate_window();
-                                        });
-                                    }
-                                }
-                            }
-                            TrayCommand::HideWindow => {
-                                close_all_windows(cx);
-                            }
-                            TrayCommand::StartCast(target) => {
-                                state.update(cx, |s, cx| {
-                                    s.start_cast_to(
-                                        target.ip,
-                                        target.port,
-                                        target.name,
-                                        target.supports_h265,
-                                        target.supports_h265_10bit,
-                                        target.supports_opus,
-                                    );
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::StopCast => {
-                                state.update(cx, |s, cx| {
-                                    s.stop_cast();
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::ScanTvs => {
-                                state.update(cx, |s, cx| {
-                                    s.trigger_tv_scan();
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::SetResolution(preset) => {
-                                state.update(cx, |s, cx| {
-                                    s.set_resolution(preset);
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::SetFps(fps) => {
-                                state.update(cx, |s, cx| {
-                                    s.set_fps(fps);
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::SetBitrateMbps(mbps) => {
-                                state.update(cx, |s, cx| {
-                                    s.set_bitrate_mbps(mbps);
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::SetEncoder(enc) => {
-                                state.update(cx, |s, cx| {
-                                    s.set_encoder(enc);
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::SetCodec(codec) => {
-                                state.update(cx, |s, cx| {
-                                    s.set_codec(codec);
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::SetMode(mode) => {
-                                state.update(cx, |s, cx| {
-                                    s.set_mode(mode);
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::SetTransport(tr) => {
-                                state.update(cx, |s, cx| {
-                                    s.set_transport(tr);
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::SetAudioCodec(ac) => {
-                                state.update(cx, |s, cx| {
-                                    s.set_audio_codec(ac);
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::ToggleColor10Bit => {
-                                state.update(cx, |s, cx| {
-                                    s.toggle_color_10bit();
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::ToggleRememberScreen => {
-                                state.update(cx, |s, cx| {
-                                    s.toggle_remember_screen();
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::ToggleMutePcSpeakers => {
-                                state.update(cx, |s, cx| {
-                                    s.toggle_mute_pc_speakers();
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::ToggleAutoReconnect => {
-                                state.update(cx, |s, cx| {
-                                    s.toggle_auto_reconnect();
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::ToggleGamepad => {
-                                state.update(cx, |s, cx| {
-                                    s.toggle_gamepad();
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::ToggleDiagLog => {
-                                state.update(cx, |s, cx| {
-                                    s.toggle_diag_log();
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::ToggleAdaptiveBitrate => {
-                                state.update(cx, |s, cx| {
-                                    s.toggle_adaptive_bitrate();
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::ToggleAudio => {
-                                state.update(cx, |s, cx| {
-                                    s.toggle_audio();
-                                    cx.notify();
-                                });
-                            }
-                            TrayCommand::Quit => {
-                                state.update(cx, |s, _| {
-                                    s.stop_cast();
-                                    if let Some(ref tray) = s.tray {
-                                        tray.shutdown();
-                                    }
-                                });
-                                cx.quit();
-                                should_quit = true;
-                            }
+                            });
+                            cx.quit();
                         });
-                        if res.is_err() || should_quit {
-                            break;
+                        break;
+                    }
+
+                    let mut should_quit = false;
+
+                    if let Some(ref guard) = _instance_guard {
+                        while let Ok(icmd) = guard.rx.try_recv() {
+                            let res = cx.update(|cx| match icmd {
+                                InstanceCommand::ShowWindow => {
+                                    if cx.windows().is_empty() {
+                                        open_main_window(state.clone(), cx);
+                                    } else {
+                                        cx.activate(true);
+                                        if let Some(w) = cx.windows().into_iter().next() {
+                                            let _ = w.update(cx, |_, window, _| {
+                                                window.activate_window();
+                                            });
+                                        }
+                                    }
+                                }
+                                InstanceCommand::CastTo(target) => {
+                                    state.update(cx, |s, cx| {
+                                        if !s.try_cast_by_query(&target) {
+                                            s.trigger_tv_scan();
+                                            s.pending_cli_cast = Some((target, Instant::now()));
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                                InstanceCommand::StopCast => {
+                                    state.update(cx, |s, cx| {
+                                        s.stop_cast();
+                                        cx.notify();
+                                    });
+                                }
+                                InstanceCommand::Quit => {
+                                    state.update(cx, |s, _| {
+                                        s.stop_cast();
+                                        if let Some(ref tray) = s.tray {
+                                            tray.shutdown();
+                                        }
+                                    });
+                                    cx.quit();
+                                    should_quit = true;
+                                }
+                            });
+                            if res.is_err() || should_quit {
+                                break;
+                            }
                         }
                     }
-                }
 
-                if should_quit {
-                    break;
-                }
+                    if should_quit {
+                        break;
+                    }
 
-                let ok = cx
-                    .update(|cx| {
-                        let window_open = !cx.windows().is_empty();
-                        state.update(cx, |s, _| {
-                            if let Some(until) = s.tv_scan_until {
-                                if Instant::now() >= until {
-                                    s.tv_scan_until = None;
-                                }
-                            }
-                            if let Some(until) = s.adb_scan_until {
-                                if Instant::now() >= until {
-                                    s.adb_scan_until = None;
-                                }
-                            }
-                            if let Some(ref active) = s.active_stream {
-                                if let Some(new_tok) = active.take_new_restore_token() {
-                                    if s.remember_screen
-                                        && s.portal_restore_token.as_deref() != Some(new_tok.as_str())
-                                    {
-                                        s.portal_restore_token = Some(new_tok);
-                                        s.save_settings();
+                    if let Some(ref rx) = tray_rx {
+                        while let Ok(cmd) = rx.try_recv() {
+                            let res = cx.update(|cx| match cmd {
+                                TrayCommand::ToggleWindow => {
+                                    if cx.windows().is_empty() {
+                                        open_main_window(state.clone(), cx);
+                                    } else {
+                                        close_all_windows(cx);
                                     }
                                 }
+                                TrayCommand::ShowWindow => {
+                                    if cx.windows().is_empty() {
+                                        open_main_window(state.clone(), cx);
+                                    } else {
+                                        cx.activate(true);
+                                        if let Some(w) = cx.windows().into_iter().next() {
+                                            let _ = w.update(cx, |_, window, _| {
+                                                window.activate_window();
+                                            });
+                                        }
+                                    }
+                                }
+                                TrayCommand::HideWindow => {
+                                    close_all_windows(cx);
+                                }
+                                TrayCommand::StartCast(target) => {
+                                    state.update(cx, |s, cx| {
+                                        s.start_cast_to(
+                                            target.ip,
+                                            target.port,
+                                            target.name,
+                                            target.supports_av1,
+                                            target.supports_hdr10,
+                                            target.supports_h265,
+                                            target.supports_h265_10bit,
+                                            target.supports_opus,
+                                        );
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::StopCast => {
+                                    state.update(cx, |s, cx| {
+                                        s.stop_cast();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ScanTvs => {
+                                    state.update(cx, |s, cx| {
+                                        s.trigger_tv_scan();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::SetResolution(preset) => {
+                                    state.update(cx, |s, cx| {
+                                        s.set_resolution(preset);
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::SetFps(fps) => {
+                                    state.update(cx, |s, cx| {
+                                        s.set_fps(fps);
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::SetBitrateMbps(mbps) => {
+                                    state.update(cx, |s, cx| {
+                                        s.set_bitrate_mbps(mbps);
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::SetEncoder(enc) => {
+                                    state.update(cx, |s, cx| {
+                                        s.set_encoder(enc);
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::SetCodec(codec) => {
+                                    state.update(cx, |s, cx| {
+                                        s.set_codec(codec);
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::SetMode(mode) => {
+                                    state.update(cx, |s, cx| {
+                                        s.set_mode(mode);
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::SetTransport(tr) => {
+                                    state.update(cx, |s, cx| {
+                                        s.set_transport(tr);
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::SetAudioCodec(ac) => {
+                                    state.update(cx, |s, cx| {
+                                        s.set_audio_codec(ac);
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleColor10Bit => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_color_10bit();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleHdr10 => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_hdr10();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleEncrypt => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_encrypt();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleVirtualDisplay => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_virtual_display();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleRememberScreen => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_remember_screen();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleMutePcSpeakers => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_mute_pc_speakers();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleAutoReconnect => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_auto_reconnect();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleGamepad => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_gamepad();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleRemoteInput => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_remote_input();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleDiagLog => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_diag_log();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleAdaptiveBitrate => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_adaptive_bitrate();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::ToggleAudio => {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_audio();
+                                        cx.notify();
+                                    });
+                                }
+                                TrayCommand::Quit => {
+                                    state.update(cx, |s, _| {
+                                        s.stop_cast();
+                                        if let Some(ref tray) = s.tray {
+                                            tray.shutdown();
+                                        }
+                                    });
+                                    cx.quit();
+                                    should_quit = true;
+                                }
+                            });
+                            if res.is_err() || should_quit {
+                                break;
                             }
-                            if !s.is_streaming() && s.last_probe.elapsed() >= Duration::from_secs(2)
-                            {
-                                s.discovery.send_light_probe();
-                                s.last_probe = Instant::now();
-                            }
-                            s.sync_tray(window_open);
-                        });
-                    })
-                    .is_ok();
+                        }
+                    }
 
-                if !ok {
-                    break;
+                    if should_quit {
+                        break;
+                    }
+
+                    let ok = cx
+                        .update(|cx| {
+                            let window_open = !cx.windows().is_empty();
+                            state.update(cx, |s, cx| {
+                                if let Some((target, started_at)) = s.pending_cli_cast.clone() {
+                                    if s.try_cast_by_query(&target) {
+                                        s.pending_cli_cast = None;
+                                        cx.notify();
+                                    } else if started_at.elapsed() >= Duration::from_secs(4) {
+                                        log::warn!("CLI --cast target '{}' not found within 4s", target);
+                                        s.pending_cli_cast = None;
+                                    }
+                                }
+                                if let Some(until) = s.tv_scan_until {
+                                    if Instant::now() >= until {
+                                        s.tv_scan_until = None;
+                                    }
+                                }
+                                if let Some(until) = s.adb_scan_until {
+                                    if Instant::now() >= until {
+                                        s.adb_scan_until = None;
+                                    }
+                                }
+                                if let Some(ref active) = s.active_stream {
+                                    if let Some(new_tok) = active.take_new_restore_token() {
+                                        if s.remember_screen
+                                            && s.portal_restore_token.as_deref()
+                                                != Some(new_tok.as_str())
+                                        {
+                                            s.portal_restore_token = Some(new_tok);
+                                            s.save_settings();
+                                        }
+                                    }
+                                }
+                                if !s.is_streaming()
+                                    && s.last_probe.elapsed() >= Duration::from_secs(2)
+                                {
+                                    s.discovery.send_light_probe();
+                                    s.last_probe = Instant::now();
+                                }
+                                s.sync_tray(window_open);
+                            });
+                        })
+                        .is_ok();
+
+                    if !ok {
+                        break;
+                    }
                 }
             }
         })

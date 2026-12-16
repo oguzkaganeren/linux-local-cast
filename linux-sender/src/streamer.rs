@@ -1,15 +1,20 @@
 use crate::audio::AudioCaptureGuard;
+use crate::crypto::{decode_hex, derive_session_key, generate_random_nonce_hex, StreamCipher};
 use crate::diag_log::DiagLogger;
-use crate::gamepad::VirtualGamepad;
+use crate::gamepad::GamepadManager;
 use crate::i18n::{StreamError, StreamState};
 use crate::portal::request_screen_cast;
 use crate::protocol::{
-    read_bounded_line, read_frame, write_frame, GamepadStatePacket, HandshakeReply,
-    ReceiverTelemetry, StartHandshake, FRAME_TYPE_AUDIO, FRAME_TYPE_DIAG, FRAME_TYPE_GAMEPAD,
-    FRAME_TYPE_KEYFRAME_REQ, FRAME_TYPE_PING, FRAME_TYPE_PONG, FRAME_TYPE_STATS, FRAME_TYPE_STOP,
-    FRAME_TYPE_VIDEO, MAX_HANDSHAKE_LINE_SIZE, PROTOCOL_VERSION,
+    read_bounded_line, read_frame_maybe_encrypted, write_frame_maybe_encrypted, GamepadStatePacket,
+    HandshakeReply, ReceiverTelemetry, RemoteInputEvent, RumblePacket, StartHandshake,
+    FRAME_TYPE_AUDIO, FRAME_TYPE_DIAG, FRAME_TYPE_GAMEPAD, FRAME_TYPE_INPUT,
+    FRAME_TYPE_KEYFRAME_REQ, FRAME_TYPE_PING, FRAME_TYPE_PONG, FRAME_TYPE_RUMBLE,
+    FRAME_TYPE_STATS, FRAME_TYPE_STOP, FRAME_TYPE_VIDEO, MAX_HANDSHAKE_LINE_SIZE,
+    PROTOCOL_VERSION,
 };
+use crate::remote_input::VirtualRemoteInput;
 use crate::udp_transport::UdpFecSender;
+use crate::virtual_display::VirtualDisplayGuard;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -52,6 +57,7 @@ pub enum EncoderChoice {
 #[serde(rename_all = "lowercase")]
 pub enum CodecChoice {
     Auto,
+    Av1,
     H265,
     H264,
 }
@@ -83,6 +89,8 @@ pub struct StreamConfig {
     pub target_ip: String,
     pub target_port: u16,
     pub target_name: String,
+    pub target_supports_av1: bool,
+    pub target_supports_hdr10: bool,
     pub target_supports_h265: bool,
     pub target_supports_h265_10bit: bool,
     pub target_supports_opus: bool,
@@ -97,6 +105,9 @@ pub struct StreamConfig {
     pub transport: TransportChoice,
     pub audio_codec: AudioCodecChoice,
     pub color_10bit: bool,
+    pub hdr10: bool,
+    pub encrypt: bool,
+    pub virtual_display: bool,
     pub adaptive_bitrate: bool,
     pub remember_screen: bool,
     pub portal_restore_token: Option<String>,
@@ -104,6 +115,7 @@ pub struct StreamConfig {
     pub mute_pc_while_casting: bool,
     pub audio_app_filter: Option<String>,
     pub gamepad_enabled: bool,
+    pub remote_input_enabled: bool,
     pub sender_id: String,
     pub pin: Option<String>,
     pub diag_log: bool,
@@ -119,8 +131,13 @@ pub struct StreamStats {
     pub active_width: u32,
     pub active_height: u32,
     pub color_10bit: bool,
+    pub hdr10: bool,
+    pub encrypted: bool,
     pub gpu_zero_copy: bool,
     pub gamepad_active: bool,
+    pub active_gamepads: u8,
+    pub remote_input_active: bool,
+    pub uinput_warning: Option<String>,
     pub diag_log_path: Option<String>,
     pub new_restore_token: Option<String>,
     pub bytes_sent: u64,
@@ -195,21 +212,29 @@ fn has_gl_preprocess() -> bool {
 }
 
 /// Resolves the best (encoder_element, wire_codec) pair for the user's preferences
-/// and target receiver capabilities. Only selects H.265 when a hardware HEVC encoder
-/// (`nvh265enc` or `vah265enc`) is available to avoid CPU-bound software HEVC.
+/// and target receiver capabilities. Only selects AV1/H.265 when a hardware encoder
+/// (`nvav1enc`/`vaav1enc`, `nvh265enc`/`vah265enc`) is available to avoid CPU-bound software encode.
 pub fn resolve_encoder_and_codec(
     choice: EncoderChoice,
     codec: CodecChoice,
     target_supports_h265: bool,
+    target_supports_av1: bool,
 ) -> (&'static str, &'static str) {
+    let want_av1 = match codec {
+        CodecChoice::Av1 => true,
+        CodecChoice::Auto => target_supports_av1,
+        _ => false,
+    };
     let want_h265 = match codec {
         CodecChoice::H265 => true,
         CodecChoice::H264 => false,
-        CodecChoice::Auto => target_supports_h265,
+        CodecChoice::Auto | CodecChoice::Av1 => target_supports_h265,
     };
 
     let pick_nvenc = || -> Option<(&'static str, &'static str)> {
-        if want_h265 && has_gst_element("nvh265enc") && has_gst_element("h265parse") {
+        if want_av1 && has_gst_element("nvav1enc") && has_gst_element("av1parse") {
+            Some(("nvav1enc", "av1"))
+        } else if want_h265 && has_gst_element("nvh265enc") && has_gst_element("h265parse") {
             Some(("nvh265enc", "h265"))
         } else if has_gst_element("nvh264enc") {
             Some(("nvh264enc", "h264"))
@@ -219,7 +244,9 @@ pub fn resolve_encoder_and_codec(
     };
 
     let pick_vaapi = || -> Option<(&'static str, &'static str)> {
-        if want_h265 && has_gst_element("vah265enc") && has_gst_element("h265parse") {
+        if want_av1 && has_gst_element("vaav1enc") && has_gst_element("av1parse") {
+            Some(("vaav1enc", "av1"))
+        } else if want_h265 && has_gst_element("vah265enc") && has_gst_element("h265parse") {
             Some(("vah265enc", "h265"))
         } else if has_gst_element("vah264enc") {
             Some(("vah264enc", "h264"))
@@ -277,10 +304,14 @@ pub fn resolve_stream_dimensions(
 
 fn compute_vbv_kbps(encoder: &str, bitrate_kbps: u32, mode: StreamMode) -> u32 {
     match (encoder, mode) {
-        ("nvh264enc" | "nvh265enc", StreamMode::Game) => (bitrate_kbps / 5).max(1000),
-        ("nvh264enc" | "nvh265enc", StreamMode::Smooth) => (bitrate_kbps / 2).max(1500),
-        ("vah264enc" | "vah265enc", StreamMode::Game) => (bitrate_kbps / 4).max(1000),
-        ("vah264enc" | "vah265enc", StreamMode::Smooth) => (bitrate_kbps / 2).max(1500),
+        ("nvh264enc" | "nvh265enc" | "nvav1enc", StreamMode::Game) => (bitrate_kbps / 5).max(1000),
+        ("nvh264enc" | "nvh265enc" | "nvav1enc", StreamMode::Smooth) => {
+            (bitrate_kbps / 2).max(1500)
+        }
+        ("vah264enc" | "vah265enc" | "vaav1enc", StreamMode::Game) => (bitrate_kbps / 4).max(1000),
+        ("vah264enc" | "vah265enc" | "vaav1enc", StreamMode::Smooth) => {
+            (bitrate_kbps / 2).max(1500)
+        }
         _ => bitrate_kbps,
     }
 }
@@ -309,6 +340,16 @@ fn build_encoder_pipeline_snippet(
                 encoder, preset, bitrate_kbps, vbv_kbps, gop, strict_gop, spatial_aq
             )
         }
+        "nvav1enc" => {
+            let (preset, spatial_aq) = match mode {
+                StreamMode::Game => (if high_res { "p1" } else { "p2" }, "false"),
+                StreamMode::Smooth => (if high_res { "p3" } else { "p4" }, "true"),
+            };
+            format!(
+                "nvav1enc name=vid_enc preset={} tune=ultra-low-latency multi-pass=disabled rc-mode=cbr zerolatency=true bframes=0 bitrate={} vbv-buffer-size={} gop-size={} repeat-sequence-header=true spatial-aq={}",
+                preset, bitrate_kbps, vbv_kbps, gop, spatial_aq
+            )
+        }
         "vah264enc" => {
             let usage = if mode == StreamMode::Game { 6 } else { 4 };
             format!(
@@ -316,11 +357,11 @@ fn build_encoder_pipeline_snippet(
                 bitrate_kbps, vbv_kbps, gop, usage
             )
         }
-        "vah265enc" => {
+        "vah265enc" | "vaav1enc" => {
             let usage = if mode == StreamMode::Game { 6 } else { 4 };
             format!(
-                "vah265enc name=vid_enc rate-control=cbr bitrate={} cpb-size={} key-int-max={} b-frames=0 ref-frames=1 target-usage={}",
-                bitrate_kbps, vbv_kbps, gop, usage
+                "{} name=vid_enc rate-control=cbr bitrate={} cpb-size={} key-int-max={} b-frames=0 ref-frames=1 target-usage={}",
+                encoder, bitrate_kbps, vbv_kbps, gop, usage
             )
         }
         _ => {
@@ -338,8 +379,8 @@ fn build_encoder_pipeline_snippet(
 
 fn supports_gpu_preprocess(encoder: &str) -> bool {
     match encoder {
-        "nvh264enc" | "nvh265enc" => has_gl_preprocess(),
-        "vah264enc" | "vah265enc" => has_gst_element("vapostproc"),
+        "nvh264enc" | "nvh265enc" | "nvav1enc" => has_gl_preprocess(),
+        "vah264enc" | "vah265enc" | "vaav1enc" => has_gst_element("vapostproc"),
         _ => false,
     }
 }
@@ -351,11 +392,15 @@ fn build_video_preprocess_snippet(
     fps: u32,
     use_gpu_preprocess: bool,
     use_10bit: bool,
+    use_hdr10: bool,
     source_dims: Option<(u32, u32)>,
 ) -> String {
     let needs_scale = source_dims != Some((width, height));
-    // Decouple PipeWire capture thread from GPU/CPU upload & conversion right after `videorate`
-    // (which drops excess 75Hz/144Hz frames by timestamp with zero copy).
+    let hdr_caps = if use_hdr10 && use_10bit {
+        ",colorimetry=bt2100-pq"
+    } else {
+        ""
+    };
     let rate_and_queue = format!(
         "videorate drop-only=true max-rate={} skip-to-first=true ! \
          queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream",
@@ -363,8 +408,10 @@ fn build_video_preprocess_snippet(
     );
 
     if use_gpu_preprocess {
-        if matches!(encoder, "vah264enc" | "vah265enc") && has_gst_element("vapostproc") {
-            let va_fmt = if use_10bit && encoder == "vah265enc" {
+        if matches!(encoder, "vah264enc" | "vah265enc" | "vaav1enc")
+            && has_gst_element("vapostproc")
+        {
+            let va_fmt = if use_10bit && matches!(encoder, "vah265enc" | "vaav1enc") {
                 "P010_10LE"
             } else {
                 "NV12"
@@ -372,14 +419,11 @@ fn build_video_preprocess_snippet(
             return format!(
                 "{} ! \
                  vapostproc ! \
-                 video/x-raw(memory:VAMemory),format={},width={},height={},framerate={}/1",
-                rate_and_queue, va_fmt, width, height, fps
+                 video/x-raw(memory:VAMemory),format={},width={},height={},framerate={}/1{}",
+                rate_and_queue, va_fmt, width, height, fps, hdr_caps
             );
         }
-        if matches!(encoder, "nvh264enc" | "nvh265enc") && has_gl_preprocess() {
-            // Pin GLMemory input caps to native PipeWire monitor size before `glcolorscale`,
-            // preventing `glcolorscale` from negotiating 1440p/4K caps upstream into `pipewiresrc`
-            // (which triggers ENOSPC on Wayland DMA-BUF streams).
+        if matches!(encoder, "nvh264enc" | "nvh265enc" | "nvav1enc") && has_gl_preprocess() {
             let src_gl_caps = match source_dims {
                 Some((sw, sh)) if needs_scale => {
                     format!(" ! video/x-raw(memory:GLMemory),width={},height={}", sw, sh)
@@ -387,28 +431,25 @@ fn build_video_preprocess_snippet(
                 _ => String::new(),
             };
 
-            if use_10bit && encoder == "nvh265enc" {
+            if use_10bit && matches!(encoder, "nvh265enc" | "nvav1enc") {
                 if needs_scale {
                     return format!(
                         "{} ! \
                          glupload{} ! glcolorconvert ! glcolorscale ! \
                          video/x-raw(memory:GLMemory),format=RGBA,width={},height={},framerate={}/1 ! \
                          glcolorconvert ! \
-                         video/x-raw(memory:GLMemory),format=RGB10A2_LE",
-                        rate_and_queue, src_gl_caps, width, height, fps
+                         video/x-raw(memory:GLMemory),format=RGB10A2_LE{}",
+                        rate_and_queue, src_gl_caps, width, height, fps, hdr_caps
                     );
                 }
                 return format!(
                     "{} ! \
                      glupload ! glcolorconvert ! \
-                     video/x-raw(memory:GLMemory),format=RGB10A2_LE,width={},height={},framerate={}/1",
-                    rate_and_queue, width, height, fps
+                     video/x-raw(memory:GLMemory),format=RGB10A2_LE,width={},height={},framerate={}/1{}",
+                    rate_and_queue, width, height, fps, hdr_caps
                 );
             }
             if !needs_scale {
-                // Convert directly on GPU to NVENC's native 4:2:0 NV12 format.
-                // Feeding raw GLMemory BGRx into nvh265enc triggers a 55ms CUDA stall every 444ms;
-                // GLMemory NV12 eliminates the stall completely and halves VRAM bandwidth.
                 return format!(
                     "{} ! \
                      glupload ! glcolorconvert ! \
@@ -441,7 +482,9 @@ fn build_video_preprocess_snippet(
 }
 
 fn build_parser_snippet(wire_codec: &str, use_10bit: bool) -> &'static str {
-    if wire_codec == "h265" {
+    if wire_codec == "av1" {
+        "av1parse ! video/x-av1,stream-format=obu-stream,alignment=tu"
+    } else if wire_codec == "h265" {
         if use_10bit {
             "h265parse config-interval=-1 ! video/x-h265,profile=main-10,stream-format=byte-stream,alignment=au"
         } else {
@@ -464,12 +507,13 @@ fn build_pipeline_description(
     config: &StreamConfig,
     use_gpu_preprocess: bool,
     use_10bit: bool,
+    use_hdr10: bool,
     with_audio: bool,
 ) -> String {
     let actual_10bit = use_10bit
         && use_gpu_preprocess
-        && wire_codec == "h265"
-        && matches!(encoder_name, "nvh265enc" | "vah265enc");
+        && matches!(wire_codec, "h265" | "av1")
+        && matches!(encoder_name, "nvh265enc" | "vah265enc" | "nvav1enc" | "vaav1enc");
 
     let preprocess_snippet = build_video_preprocess_snippet(
         encoder_name,
@@ -478,6 +522,7 @@ fn build_pipeline_description(
         config.fps,
         use_gpu_preprocess,
         actual_10bit,
+        use_hdr10 && actual_10bit,
         source_dims,
     );
     let enc_snippet = build_encoder_pipeline_snippet(
@@ -596,9 +641,9 @@ fn apply_encoder_bitrate(
 ) {
     enc.set_property("bitrate", bitrate_kbps);
     let vbv_kbps = compute_vbv_kbps(encoder_name, bitrate_kbps, mode);
-    if matches!(encoder_name, "nvh264enc" | "nvh265enc") {
+    if matches!(encoder_name, "nvh264enc" | "nvh265enc" | "nvav1enc") {
         enc.set_property("vbv-buffer-size", vbv_kbps);
-    } else if matches!(encoder_name, "vah264enc" | "vah265enc") {
+    } else if matches!(encoder_name, "vah264enc" | "vah265enc" | "vaav1enc") {
         enc.set_property("cpb-size", vbv_kbps);
     }
 }
@@ -694,6 +739,7 @@ struct ConnectedSession {
     writer_stream: TcpStream,
     reader: BufReader<TcpStream>,
     udp_port: Option<u16>,
+    session_key: Option<[u8; 32]>,
 }
 
 fn connect_and_handshake(
@@ -703,6 +749,7 @@ fn connect_and_handshake(
     wire_codec: &str,
     wire_audio_format: &str,
     actual_audio_enabled: bool,
+    want_hdr: bool,
     sender_name: &str,
 ) -> Result<ConnectedSession, StreamError> {
     let addr = format!("{}:{}", config.target_ip, config.target_port);
@@ -729,6 +776,12 @@ fn connect_and_handshake(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let client_nonce_hex = if config.encrypt {
+        Some(generate_random_nonce_hex())
+    } else {
+        None
+    };
+
     let handshake = StartHandshake {
         msg_type: "start".to_string(),
         version: PROTOCOL_VERSION,
@@ -740,13 +793,17 @@ fn connect_and_handshake(
         transport: transport_str.to_string(),
         feedback: true,
         diag_log: config.diag_log,
+        hdr: want_hdr,
+        encrypt: config.encrypt,
+        enc_nonce: client_nonce_hex.clone(),
+        benchmark: false,
         audio_enabled: actual_audio_enabled,
         audio_sample_rate: 48000,
         audio_channels: 2,
         audio_format: wire_audio_format.to_string(),
         sender_name: sender_name.to_string(),
         sender_id: config.sender_id.clone(),
-        pin: pin_opt,
+        pin: pin_opt.clone(),
     };
 
     let mut writer_stream = stream
@@ -774,10 +831,35 @@ fn connect_and_handshake(
         return Err(StreamError::TvRejected(reply.reason));
     }
 
+    let session_key = if config.encrypt {
+        if !reply.encrypted {
+            return Err(StreamError::TvRejected(Some(
+                "TV receiver does not support encrypted streaming (update LocalCast TV)".to_string(),
+            )));
+        }
+        let c_nonce = client_nonce_hex
+            .as_deref()
+            .and_then(decode_hex)
+            .ok_or_else(|| StreamError::Internal("Invalid client nonce".to_string()))?;
+        let s_nonce = reply
+            .enc_nonce
+            .as_deref()
+            .and_then(decode_hex)
+            .ok_or_else(|| StreamError::TvInvalidResponse("Missing server enc_nonce".to_string()))?;
+        let secret = pin_opt
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or(config.sender_id.as_str());
+        Some(derive_session_key(secret, &c_nonce, &s_nonce))
+    } else {
+        None
+    };
+
     Ok(ConnectedSession {
         writer_stream,
         reader,
         udp_port: reply.udp_port,
+        session_key,
     })
 }
 
@@ -788,8 +870,10 @@ struct LaunchedPipeline {
     first_sample: Option<gst::Sample>,
     gpu_zero_copy: bool,
     color_10bit: bool,
+    hdr10: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_and_probe_pipeline(
     portal_cast: &crate::portal::PortalScreenCast,
     audio_monitor: &Option<String>,
@@ -801,12 +885,14 @@ fn launch_and_probe_pipeline(
     config: &StreamConfig,
     use_gpu_preprocess: bool,
     use_10bit: bool,
+    use_hdr10: bool,
     conn_stop: &Arc<AtomicBool>,
 ) -> Result<LaunchedPipeline, StreamError> {
     let actual_10bit = use_10bit
         && use_gpu_preprocess
-        && wire_codec == "h265"
-        && matches!(encoder_name, "nvh265enc" | "vah265enc");
+        && matches!(wire_codec, "h265" | "av1")
+        && matches!(encoder_name, "nvh265enc" | "vah265enc" | "nvav1enc" | "vaav1enc");
+    let actual_hdr10 = use_hdr10 && actual_10bit;
 
     let source_dims = match (portal_cast.width, portal_cast.height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
@@ -823,12 +909,14 @@ fn launch_and_probe_pipeline(
         config,
         use_gpu_preprocess,
         actual_10bit,
+        actual_hdr10,
         audio_monitor.is_some(),
     );
     log::info!(
-        "Starting GStreamer pipeline (gpu_zero_copy={}, 10bit={}, audio={}): {}",
+        "Starting GStreamer pipeline (gpu_zero_copy={}, 10bit={}, hdr10={}, audio={}): {}",
         use_gpu_preprocess,
         actual_10bit,
+        actual_hdr10,
         wire_audio_format,
         desc
     );
@@ -882,6 +970,7 @@ fn launch_and_probe_pipeline(
                     first_sample: Some(sample),
                     gpu_zero_copy: true,
                     color_10bit: actual_10bit,
+                    hdr10: actual_hdr10,
                 });
             }
             if let Some(ref b) = bus {
@@ -910,12 +999,14 @@ fn launch_and_probe_pipeline(
         first_sample: None,
         gpu_zero_copy: use_gpu_preprocess,
         color_10bit: actual_10bit,
+        hdr10: actual_hdr10,
     })
 }
 
 enum OutboundPacket {
     Video { pts_us: u64, data: Vec<u8> },
     Audio { pts_us: u64, data: Vec<u8> },
+    Rumble(RumblePacket),
     Ping { sent_us: u64 },
     Stop,
 }
@@ -925,7 +1016,9 @@ struct FeedbackState {
     keyframe_requested: AtomicBool,
     tv_stopped_cleanly: AtomicBool,
     connection_lost: AtomicBool,
-    gamepad_active: AtomicBool,
+    active_gamepads: AtomicU32,
+    remote_input_active: AtomicBool,
+    uinput_warning: Mutex<Option<String>>,
     tv_render_fps_x10: AtomicU32,
     tv_decode_us_avg: AtomicU32,
     tv_dropped_frames: AtomicU32,
@@ -987,19 +1080,24 @@ fn run_stream_session(
         );
     }
 
+    let virtual_display_guard =
+        VirtualDisplayGuard::prepare(config.virtual_display, config.target_dims, config.fps);
+
     let portal_cast = rt.block_on(request_screen_cast(
         config.portal_restore_token.as_deref(),
         config.remember_screen,
+        config.virtual_display,
     ))?;
     if let Some(ref d) = diag {
         d.log_line(
             "PORTAL",
             &format!(
-                "node_id={} native_size={:?}x{:?} restored_token={}",
+                "node_id={} native_size={:?}x{:?} restored_token={} virtual={}",
                 portal_cast.node_id,
                 portal_cast.width,
                 portal_cast.height,
-                portal_cast.restore_token.is_some()
+                portal_cast.restore_token.is_some(),
+                config.virtual_display
             ),
         );
     }
@@ -1013,11 +1111,16 @@ fn run_stream_session(
         }
     }
 
-    // Prepare PipeWire/PulseAudio routing once for the session (RAII Drop always restores PC audio!)
-    let audio_guard = AudioCaptureGuard::prepare(
-        config.mute_pc_while_casting,
-        config.audio_app_filter.as_deref(),
-    );
+    // Only touch PipeWire/PulseAudio sinks when audio is actually enabled!
+    // (Prevents muting PC speakers or spawning pulsesrc/opusenc when audio is OFF.)
+    let audio_guard = if config.audio_enabled {
+        AudioCaptureGuard::prepare(
+            config.mute_pc_while_casting,
+            config.audio_app_filter.as_deref(),
+        )
+    } else {
+        AudioCaptureGuard::disabled()
+    };
 
     let mut attempt = 0u32;
     let session_result = loop {
@@ -1070,6 +1173,7 @@ fn run_stream_session(
 
     drop(audio_guard);
     rt.block_on(portal_cast.close());
+    drop(virtual_display_guard);
     session_result
 }
 
@@ -1092,10 +1196,17 @@ fn run_single_connection(
 
     let (width, height) =
         resolve_stream_dimensions(config.target_dims, (portal_cast.width, portal_cast.height));
-    let (mut encoder_name, mut wire_codec) =
-        resolve_encoder_and_codec(config.encoder, config.codec, config.target_supports_h265);
+    let (mut encoder_name, mut wire_codec) = resolve_encoder_and_codec(
+        config.encoder,
+        config.codec,
+        config.target_supports_h265,
+        config.target_supports_av1,
+    );
     let mut wire_audio_format =
         resolve_audio_format(config.audio_codec, config.target_supports_opus);
+    let mut want_hdr = config.hdr10
+        && matches!(wire_codec, "h265" | "av1")
+        && (config.target_supports_hdr10 || config.target_supports_h265_10bit);
 
     let addr = format!("{}:{}", config.target_ip, config.target_port);
     if !is_reconnect {
@@ -1107,10 +1218,10 @@ fn run_single_connection(
         .and_then(|h| h.into_string().ok())
         .unwrap_or_else(|| "Linux".to_string());
 
-    let actual_audio_enabled = audio_monitor.is_some();
+    let actual_audio_enabled = config.audio_enabled && audio_monitor.is_some();
 
     let mut session = None;
-    for _attempt in 0..3 {
+    for _attempt in 0..4 {
         match connect_and_handshake(
             config,
             width,
@@ -1118,6 +1229,7 @@ fn run_single_connection(
             wire_codec,
             wire_audio_format,
             actual_audio_enabled,
+            want_hdr,
             &sender_name,
         ) {
             Ok(s) => {
@@ -1132,17 +1244,37 @@ fn run_single_connection(
             }
             Err(StreamError::TvRejected(ref reason)) => {
                 let reason_lower = reason.as_deref().unwrap_or("").to_lowercase();
+                if reason_lower.contains("encrypt") || reason_lower.contains("pin") {
+                    return ConnectionExit::Fatal(StreamError::TvRejected(reason.clone()));
+                }
                 if wire_audio_format == "opus" && reason_lower.contains("audio") {
                     log::warn!("TV rejected Opus audio ({:?}); falling back to PCM", reason);
                     wire_audio_format = "pcm_s16le";
                     continue;
                 }
+                if wire_codec == "av1" {
+                    log::warn!("TV rejected AV1 ({:?}); falling back to H.265/H.264", reason);
+                    let (fb_enc, fb_codec) = resolve_encoder_and_codec(
+                        config.encoder,
+                        if config.target_supports_h265 {
+                            CodecChoice::H265
+                        } else {
+                            CodecChoice::H264
+                        },
+                        config.target_supports_h265,
+                        false,
+                    );
+                    encoder_name = fb_enc;
+                    wire_codec = fb_codec;
+                    continue;
+                }
                 if wire_codec == "h265" {
                     log::warn!("TV rejected H.265 ({:?}); falling back to H.264", reason);
                     let (fb_enc, fb_codec) =
-                        resolve_encoder_and_codec(config.encoder, CodecChoice::H264, false);
+                        resolve_encoder_and_codec(config.encoder, CodecChoice::H264, false, false);
                     encoder_name = fb_enc;
                     wire_codec = fb_codec;
+                    want_hdr = false;
                     continue;
                 }
                 if wire_audio_format == "opus" {
@@ -1159,6 +1291,7 @@ fn run_single_connection(
         mut writer_stream,
         reader,
         udp_port,
+        session_key,
     } = match session {
         Some(s) => s,
         None => {
@@ -1168,15 +1301,24 @@ fn run_single_connection(
         }
     };
 
+    let is_encrypted = session_key.is_some();
+    let mut tx_cipher = session_key.map(StreamCipher::for_sender);
+    let mut rx_cipher = session_key.map(StreamCipher::for_sender);
+
     // Per-connection stop flag (distinct from session_stop so auto-reconnect can restart cleanly!)
     let conn_stop = Arc::new(AtomicBool::new(false));
 
     let mut udp_sender: Option<UdpFecSender> = None;
     if let Some(port) = udp_port {
         if let Ok(ip) = config.target_ip.parse::<IpAddr>() {
-            match UdpFecSender::connect(SocketAddr::new(ip, port)) {
+            match UdpFecSender::connect(SocketAddr::new(ip, port), session_key) {
                 Ok(s) => {
-                    log::info!("Hybrid UDP+FEC video transport active -> {}:{}", ip, port);
+                    log::info!(
+                        "Hybrid UDP+FEC video transport active -> {}:{} (encrypted={})",
+                        ip,
+                        port,
+                        is_encrypted
+                    );
                     udp_sender = Some(s);
                 }
                 Err(e) => {
@@ -1188,24 +1330,30 @@ fn run_single_connection(
     let active_transport = if udp_sender.is_some() { "UDP+FEC" } else { "TCP" };
 
     // Build & start GStreamer Pipeline with progressive fallbacks
-    let want_10bit = config.color_10bit
-        && wire_codec == "h265"
-        && matches!(encoder_name, "nvh265enc" | "vah265enc")
-        && (config.target_supports_h265_10bit || config.codec == CodecChoice::H265);
+    let want_10bit = (config.color_10bit || want_hdr)
+        && matches!(wire_codec, "h265" | "av1")
+        && matches!(encoder_name, "nvh265enc" | "vah265enc" | "nvav1enc" | "vaav1enc")
+        && (config.target_supports_h265_10bit
+            || config.target_supports_hdr10
+            || config.codec == CodecChoice::H265
+            || config.codec == CodecChoice::Av1);
     let try_gpu = supports_gpu_preprocess(encoder_name);
 
-    let mut attempts: Vec<(bool, bool)> = Vec::new();
+    let mut attempts: Vec<(bool, bool, bool)> = Vec::new();
     if try_gpu {
-        if want_10bit {
-            attempts.push((true, true));
+        if want_hdr && want_10bit {
+            attempts.push((true, true, true));
         }
-        attempts.push((true, false));
+        if want_10bit {
+            attempts.push((true, true, false));
+        }
+        attempts.push((true, false, false));
     }
-    attempts.push((false, false));
+    attempts.push((false, false, false));
 
     let mut launched_opt: Option<LaunchedPipeline> = None;
     let mut last_err: Option<StreamError> = None;
-    for (use_gpu, use_10bit) in attempts {
+    for (use_gpu, use_10bit, use_hdr) in attempts {
         match launch_and_probe_pipeline(
             portal_cast,
             audio_monitor,
@@ -1217,6 +1365,7 @@ fn run_single_connection(
             config,
             use_gpu,
             use_10bit,
+            use_hdr,
             &conn_stop,
         ) {
             Ok(lp) => {
@@ -1227,13 +1376,14 @@ fn run_single_connection(
                 if let Some(ref d) = diag {
                     d.log_line(
                         "PC_PIPELINE_FALLBACK",
-                        &format!("gpu={} 10bit={} err={}", use_gpu, use_10bit, e),
+                        &format!("gpu={} 10bit={} hdr={} err={}", use_gpu, use_10bit, use_hdr, e),
                     );
                 }
                 log::warn!(
-                    "Pipeline attempt (gpu={}, 10bit={}) failed: {}",
+                    "Pipeline attempt (gpu={}, 10bit={}, hdr={}) failed: {}",
                     use_gpu,
                     use_10bit,
+                    use_hdr,
                     e
                 );
                 last_err = Some(e);
@@ -1248,10 +1398,17 @@ fn run_single_connection(
         mut first_sample,
         gpu_zero_copy,
         color_10bit,
+        hdr10,
     } = match launched_opt {
         Some(lp) => lp,
         None => {
-            let _ = write_frame(&mut writer_stream, FRAME_TYPE_STOP, 0, &[]);
+            let _ = write_frame_maybe_encrypted(
+                &mut writer_stream,
+                FRAME_TYPE_STOP,
+                0,
+                &[],
+                tx_cipher.as_mut(),
+            );
             let _ = writer_stream.flush();
             return ConnectionExit::Fatal(last_err.unwrap_or_else(|| {
                 StreamError::Internal("Failed to start GStreamer pipeline".to_string())
@@ -1261,8 +1418,10 @@ fn run_single_connection(
 
     if let Ok(mut s) = stats.lock() {
         s.active_encoder = encoder_name.to_string();
-        s.active_codec = if color_10bit {
-            "H.265 10b".to_string()
+        s.active_codec = if hdr10 {
+            format!("{} HDR10", wire_codec.to_uppercase())
+        } else if color_10bit {
+            format!("{} 10b", wire_codec.to_uppercase())
         } else {
             wire_codec.to_uppercase()
         };
@@ -1279,6 +1438,8 @@ fn run_single_connection(
         s.active_width = width;
         s.active_height = height;
         s.color_10bit = color_10bit;
+        s.hdr10 = hdr10;
+        s.encrypted = is_encrypted;
         s.gpu_zero_copy = gpu_zero_copy;
         s.effective_bitrate_kbps = live_bitrate_kbps.load(Ordering::Relaxed);
         s.abr_throttled = false;
@@ -1304,13 +1465,14 @@ fn run_single_connection(
             config,
             gpu_zero_copy,
             color_10bit,
+            hdr10,
             audio_monitor.is_some(),
         );
         d.log_line(
             "PC_STARTED",
             &format!(
-                "dims={}x{}@{} enc={} codec={} 10bit={} gpu_zero_copy={} transport={} audio={} udp_port={:?}",
-                width, height, config.fps, encoder_name, wire_codec, color_10bit, gpu_zero_copy,
+                "dims={}x{}@{} enc={} codec={} 10bit={} hdr10={} enc_aead={} gpu_zero_copy={} transport={} audio={} udp_port={:?}",
+                width, height, config.fps, encoder_name, wire_codec, color_10bit, hdr10, is_encrypted, gpu_zero_copy,
                 active_transport, wire_audio_format, udp_port
             ),
         );
@@ -1318,24 +1480,44 @@ fn run_single_connection(
         d.flush();
     }
 
-    // Reverse Feedback & Gamepad Reader Thread (TV -> PC)
+    // Dedicated Network Writer Thread (created before feedback thread so feedback can send rumble!)
+    let raw_tcp_fd = writer_stream.as_raw_fd();
+    let (tx, rx) = mpsc::sync_channel::<OutboundPacket>(16);
+    let bytes_counter = Arc::new(AtomicU64::new(0));
+    let video_counter = Arc::new(AtomicU64::new(0));
+    let audio_counter = Arc::new(AtomicU64::new(0));
+    let pending_video = Arc::new(AtomicU32::new(0));
+    let max_write_ms_window = Arc::new(AtomicU32::new(0));
+    let last_outq_bytes = Arc::new(AtomicU32::new(0));
+
+    // Reverse Feedback, Multi-Gamepad (+ Rumble), & Remote Mouse/Keyboard Reader Thread (TV -> PC)
     let start_instant = Instant::now();
     let feedback = Arc::new(FeedbackState::default());
     let fb_conn_stop = conn_stop.clone();
     let fb_sess_stop = session_stop.clone();
     let fb_state = feedback.clone();
     let fb_diag = diag.clone();
+    let fb_tx = tx.clone();
     let gamepad_enabled = config.gamepad_enabled;
+    let remote_input_enabled = config.remote_input_enabled;
     let fb_handle = thread::spawn(move || {
         let _ = reader
             .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(250)));
+            .set_read_timeout(Some(Duration::from_millis(25)));
         let mut reader = reader;
-        let mut virtual_pad: Option<VirtualGamepad> = None;
-        let mut pad_init_failed = false;
+        let mut gamepad_mgr = GamepadManager::new();
+        let mut remote_input: Option<VirtualRemoteInput> = None;
+        let mut remote_input_failed = false;
 
         while !fb_conn_stop.load(Ordering::SeqCst) && !fb_sess_stop.load(Ordering::SeqCst) {
-            match read_frame(&mut reader) {
+            // Poll Linux game force-feedback (rumble) events and forward to Android TV controllers
+            if gamepad_enabled && gamepad_mgr.active_count() > 0 {
+                for rumble in gamepad_mgr.poll_all_rumble() {
+                    let _ = fb_tx.try_send(OutboundPacket::Rumble(rumble));
+                }
+            }
+
+            match read_frame_maybe_encrypted(&mut reader, rx_cipher.as_mut()) {
                 Ok((ftype, pts_us, payload)) => match ftype {
                     FRAME_TYPE_KEYFRAME_REQ => {
                         if let Some(ref d) = fb_diag {
@@ -1386,25 +1568,54 @@ fn run_single_connection(
                     FRAME_TYPE_GAMEPAD => {
                         if gamepad_enabled {
                             if let Some(gp) = GamepadStatePacket::decode(&payload) {
-                                if virtual_pad.is_none() && !pad_init_failed {
-                                    match VirtualGamepad::create() {
-                                        Ok(pad) => {
-                                            virtual_pad = Some(pad);
-                                            fb_state.gamepad_active.store(true, Ordering::Relaxed);
-                                        }
-                                        Err(e) => {
-                                            pad_init_failed = true;
-                                            log::warn!(
-                                                "Virtual gamepad (/dev/uinput) unavailable: {} (try: sudo usermod -aG input $USER)",
-                                                e
-                                            );
+                                match gamepad_mgr.apply_state(gp) {
+                                    Ok(count) => {
+                                        fb_state
+                                            .active_gamepads
+                                            .store(count as u32, Ordering::Relaxed);
+                                    }
+                                    Err(err_msg) => {
+                                        log::warn!("{}", err_msg);
+                                        if let Ok(mut warn_slot) = fb_state.uinput_warning.lock() {
+                                            if warn_slot.is_none() {
+                                                *warn_slot = Some(err_msg);
+                                            }
                                         }
                                     }
                                 }
-                                if let Some(ref mut pad) = virtual_pad {
-                                    if let Err(e) = pad.apply_state(gp) {
-                                        log::warn!("Virtual gamepad write warning: {}", e);
+                            }
+                        }
+                    }
+                    FRAME_TYPE_INPUT => {
+                        if remote_input_enabled {
+                            if let Some(ev) = RemoteInputEvent::decode(&payload) {
+                                if remote_input.is_none() && !remote_input_failed {
+                                    match VirtualRemoteInput::create() {
+                                        Ok(dev) => {
+                                            remote_input = Some(dev);
+                                            fb_state
+                                                .remote_input_active
+                                                .store(true, Ordering::Relaxed);
+                                        }
+                                        Err(e) => {
+                                            remote_input_failed = true;
+                                            let msg = format!(
+                                                "Remote input (/dev/uinput) unavailable: {} (try: sudo usermod -aG input $USER)",
+                                                e
+                                            );
+                                            log::warn!("{}", msg);
+                                            if let Ok(mut warn_slot) =
+                                                fb_state.uinput_warning.lock()
+                                            {
+                                                if warn_slot.is_none() {
+                                                    *warn_slot = Some(msg);
+                                                }
+                                            }
+                                        }
                                     }
+                                }
+                                if let Some(ref mut dev) = remote_input {
+                                    let _ = dev.apply_event(ev);
                                 }
                             }
                         }
@@ -1429,18 +1640,8 @@ fn run_single_connection(
                 }
             }
         }
-        // Dropping `virtual_pad` here cleanly destroys `/dev/uinput` device
+        // Dropping `gamepad_mgr` & `remote_input` cleanly destroys all `/dev/uinput` devices
     });
-
-    // Dedicated Network Writer Thread
-    let raw_tcp_fd = writer_stream.as_raw_fd();
-    let (tx, rx) = mpsc::sync_channel::<OutboundPacket>(12);
-    let bytes_counter = Arc::new(AtomicU64::new(0));
-    let video_counter = Arc::new(AtomicU64::new(0));
-    let audio_counter = Arc::new(AtomicU64::new(0));
-    let pending_video = Arc::new(AtomicU32::new(0));
-    let max_write_ms_window = Arc::new(AtomicU32::new(0));
-    let last_outq_bytes = Arc::new(AtomicU32::new(0));
 
     let w_stop = conn_stop.clone();
     let w_fb = feedback.clone();
@@ -1494,8 +1695,14 @@ fn run_single_connection(
                             }
                         }
                     } else {
-                        let res = write_frame(&mut writer, FRAME_TYPE_VIDEO, pts_us, &data)
-                            .and_then(|_| writer.flush());
+                        let res = write_frame_maybe_encrypted(
+                            &mut writer,
+                            FRAME_TYPE_VIDEO,
+                            pts_us,
+                            &data,
+                            tx_cipher.as_mut(),
+                        )
+                        .and_then(|_| writer.flush());
                         let write_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                         let outq_now = query_tcp_outq_bytes(raw_tcp_fd);
                         w_max_write_ms.fetch_max(write_ms, Ordering::Relaxed);
@@ -1528,8 +1735,14 @@ fn run_single_connection(
                     }
                 }
                 OutboundPacket::Audio { pts_us, data } => {
-                    let res = write_frame(&mut writer, FRAME_TYPE_AUDIO, pts_us, &data)
-                        .and_then(|_| writer.flush());
+                    let res = write_frame_maybe_encrypted(
+                        &mut writer,
+                        FRAME_TYPE_AUDIO,
+                        pts_us,
+                        &data,
+                        tx_cipher.as_mut(),
+                    )
+                    .and_then(|_| writer.flush());
                     if let Err(e) = res {
                         log::warn!("Audio TCP write failed: {}", e);
                         w_fb.connection_lost.store(true, Ordering::SeqCst);
@@ -1539,9 +1752,26 @@ fn run_single_connection(
                     w_bytes.fetch_add(data.len() as u64 + 13, Ordering::Relaxed);
                     w_audio.fetch_add(1, Ordering::Relaxed);
                 }
+                OutboundPacket::Rumble(rumble) => {
+                    let payload = rumble.encode();
+                    let _ = write_frame_maybe_encrypted(
+                        &mut writer,
+                        FRAME_TYPE_RUMBLE,
+                        0,
+                        &payload,
+                        tx_cipher.as_mut(),
+                    )
+                    .and_then(|_| writer.flush());
+                }
                 OutboundPacket::Ping { sent_us } => {
-                    let res = write_frame(&mut writer, FRAME_TYPE_PING, sent_us, &[])
-                        .and_then(|_| writer.flush());
+                    let res = write_frame_maybe_encrypted(
+                        &mut writer,
+                        FRAME_TYPE_PING,
+                        sent_us,
+                        &[],
+                        tx_cipher.as_mut(),
+                    )
+                    .and_then(|_| writer.flush());
                     if let Err(e) = res {
                         log::warn!("Keepalive ping write failed: {}", e);
                         w_fb.connection_lost.store(true, Ordering::SeqCst);
@@ -1550,7 +1780,13 @@ fn run_single_connection(
                     }
                 }
                 OutboundPacket::Stop => {
-                    let _ = write_frame(&mut writer, FRAME_TYPE_STOP, 0, &[]);
+                    let _ = write_frame_maybe_encrypted(
+                        &mut writer,
+                        FRAME_TYPE_STOP,
+                        0,
+                        &[],
+                        tx_cipher.as_mut(),
+                    );
                     let _ = writer.flush();
                     break;
                 }
@@ -1869,6 +2105,7 @@ fn run_single_connection(
             };
 
             if let Ok(mut s) = stats.lock() {
+                let pad_count = feedback.active_gamepads.load(Ordering::Relaxed) as u8;
                 s.bytes_sent = cur_bytes;
                 s.video_frames = cur_frames;
                 s.audio_chunks = audio_counter.load(Ordering::Relaxed);
@@ -1878,7 +2115,12 @@ fn run_single_connection(
                 s.tv_render_fps = tv_fps;
                 s.tv_decode_ms = tv_dec_ms;
                 s.tv_dropped_frames = tv_dropped;
-                s.gamepad_active = feedback.gamepad_active.load(Ordering::Relaxed);
+                s.gamepad_active = pad_count > 0;
+                s.active_gamepads = pad_count;
+                s.remote_input_active = feedback.remote_input_active.load(Ordering::Relaxed);
+                if let Ok(w) = feedback.uinput_warning.lock() {
+                    s.uinput_warning = w.clone();
+                }
                 s.effective_bitrate_kbps = applied_bitrate_kbps;
                 s.abr_throttled = abr_on && applied_bitrate_kbps < user_target_kbps;
             }
@@ -1982,6 +2224,8 @@ mod tests {
             target_ip: "127.0.0.1".into(),
             target_port: 53320,
             target_name: "TV".into(),
+            target_supports_av1: true,
+            target_supports_hdr10: true,
             target_supports_h265: true,
             target_supports_h265_10bit: true,
             target_supports_opus: true,
@@ -1995,6 +2239,9 @@ mod tests {
             transport: TransportChoice::Udp,
             audio_codec: AudioCodecChoice::Opus,
             color_10bit: true,
+            hdr10: false,
+            encrypt: false,
+            virtual_display: false,
             adaptive_bitrate: true,
             remember_screen: true,
             portal_restore_token: None,
@@ -2002,6 +2249,7 @@ mod tests {
             mute_pc_while_casting: false,
             audio_app_filter: None,
             gamepad_enabled: true,
+            remote_input_enabled: true,
             sender_id: "test-pc".into(),
             pin: None,
             diag_log: false,
@@ -2017,6 +2265,7 @@ mod tests {
             &cfg,
             false,
             false,
+            false,
             true,
         );
         assert!(desc.contains("max-size-bytes=0 max-size-time=0"));
@@ -2025,5 +2274,22 @@ mod tests {
         assert!(desc.contains("h265parse config-interval=-1"));
         assert!(desc.contains("preset=p1"));
         assert!(desc.contains("opusenc audio-type=restricted-lowdelay frame-size=10"));
+
+        let av1_desc = build_pipeline_description(
+            42,
+            "nvav1enc",
+            "av1",
+            "opus",
+            1920,
+            1080,
+            Some((1920, 1080)),
+            &cfg,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(av1_desc.contains("nvav1enc name=vid_enc"));
+        assert!(av1_desc.contains("av1parse ! video/x-av1"));
     }
 }

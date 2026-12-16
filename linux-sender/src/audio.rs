@@ -1,4 +1,11 @@
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+const SINK_SILENT: &str = "localcast_silent_tv";
+const SINK_APP: &str = "localcast_app_tv";
 
 /// Returns the default PipeWire/PulseAudio sink name (e.g. "alsa_output...").
 pub fn get_default_sink() -> Option<String> {
@@ -15,6 +22,81 @@ pub fn get_default_sink() -> Option<String> {
     } else {
         Some(sink)
     }
+}
+
+/// Lists non-LocalCast sinks so crash recovery can restore a real hardware output.
+fn find_first_real_sink() -> Option<String> {
+    let output = Command::new("pactl")
+        .args(["list", "short", "sinks"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let _id = cols.next();
+        if let Some(name) = cols.next() {
+            if name != SINK_SILENT && name != SINK_APP {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Cleans up orphaned LocalCast virtual null-sinks left behind after a crash or SIGKILL,
+/// ensuring PC speakers are never stuck muted on a dead virtual sink.
+pub fn cleanup_orphaned_null_sinks() {
+    let Ok(output) = Command::new("pactl")
+        .args(["list", "short", "modules"])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut orphan_ids: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.contains("module-null-sink")
+            && (line.contains(SINK_SILENT) || line.contains(SINK_APP))
+        {
+            if let Some(id) = line.split_whitespace().next() {
+                orphan_ids.push(id.to_string());
+            }
+        }
+    }
+    if orphan_ids.is_empty() {
+        return;
+    }
+
+    let fallback_sink = find_first_real_sink();
+    if let Some(ref real_sink) = fallback_sink {
+        if let Some(cur_default) = get_default_sink() {
+            if cur_default == SINK_SILENT || cur_default == SINK_APP {
+                let _ = Command::new("pactl")
+                    .args(["set-default-sink", real_sink])
+                    .status();
+            }
+        }
+        for inp in list_sink_inputs() {
+            let _ = Command::new("pactl")
+                .args(["move-sink-input", &inp.id, real_sink])
+                .status();
+        }
+    }
+    for mod_id in &orphan_ids {
+        let _ = Command::new("pactl")
+            .args(["unload-module", mod_id])
+            .status();
+    }
+    log::info!(
+        "Cleaned up {} orphaned LocalCast virtual audio sink(s)",
+        orphan_ids.len()
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -88,22 +170,42 @@ pub fn list_audio_apps() -> Vec<String> {
 
 /// RAII guard for PipeWire/PulseAudio audio capture routing.
 /// Supports:
+/// - Disabled audio (no-op: never touches PC sinks or spawns null-sinks)
 /// - Default system audio (`<default-sink>.monitor`)
 /// - Auto-muting PC speakers while streaming (routes audio through a temporary virtual null-sink)
-/// - Capturing a single specific application's audio stream (moves only that app's sink-inputs)
+/// - Capturing a single specific application's audio stream (moves existing AND newly spawned
+///   sink-inputs matching that application in real time via `pactl subscribe`)
 /// Automatically restores the original sink & unloads any temporary virtual sink on Drop.
 pub struct AudioCaptureGuard {
     pub monitor_source: Option<String>,
     null_module_id: Option<String>,
     original_default_sink: Option<String>,
     switched_default_sink: bool,
-    moved_input_ids: Vec<String>,
+    moved_input_ids: Arc<Mutex<Vec<String>>>,
+    watcher_stop: Arc<AtomicBool>,
+    watcher_child: Arc<Mutex<Option<Child>>>,
+    watcher_handle: Option<JoinHandle<()>>,
 }
 
 impl AudioCaptureGuard {
+    /// Creates an inactive guard when audio streaming is disabled.
+    pub fn disabled() -> Self {
+        Self {
+            monitor_source: None,
+            null_module_id: None,
+            original_default_sink: None,
+            switched_default_sink: false,
+            moved_input_ids: Arc::new(Mutex::new(Vec::new())),
+            watcher_stop: Arc::new(AtomicBool::new(true)),
+            watcher_child: Arc::new(Mutex::new(None)),
+            watcher_handle: None,
+        }
+    }
+
     pub fn prepare(mute_pc_speakers: bool, app_filter: Option<&str>) -> Self {
         let app_filter = app_filter.map(str::trim).filter(|s| !s.is_empty());
-        let original_sink = get_default_sink();
+        let original_sink = get_default_sink().filter(|s| s != SINK_SILENT && s != SINK_APP)
+            .or_else(find_first_real_sink);
 
         // Standard capture when neither PC auto-mute nor per-app isolation is requested
         if !mute_pc_speakers && app_filter.is_none() {
@@ -112,16 +214,17 @@ impl AudioCaptureGuard {
                 null_module_id: None,
                 original_default_sink: None,
                 switched_default_sink: false,
-                moved_input_ids: Vec::new(),
+                moved_input_ids: Arc::new(Mutex::new(Vec::new())),
+                watcher_stop: Arc::new(AtomicBool::new(true)),
+                watcher_child: Arc::new(Mutex::new(None)),
+                watcher_handle: None,
             };
         }
 
-        // Create a temporary PipeWire/PulseAudio virtual null-sink so we can capture clean audio
-        // without muting the monitor or leaking sound to PC speakers.
         let sink_name = if app_filter.is_some() {
-            "localcast_app_tv"
+            SINK_APP
         } else {
-            "localcast_silent_tv"
+            SINK_SILENT
         };
         let load_out = Command::new("pactl")
             .args([
@@ -151,16 +254,22 @@ impl AudioCaptureGuard {
                 null_module_id: None,
                 original_default_sink: None,
                 switched_default_sink: false,
-                moved_input_ids: Vec::new(),
+                moved_input_ids: Arc::new(Mutex::new(Vec::new())),
+                watcher_stop: Arc::new(AtomicBool::new(true)),
+                watcher_child: Arc::new(Mutex::new(None)),
+                watcher_handle: None,
             };
         };
 
         let mut switched_default = false;
-        let mut moved_ids = Vec::new();
+        let moved_ids = Arc::new(Mutex::new(Vec::new()));
         let inputs = list_sink_inputs();
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+        let watcher_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let mut watcher_handle = None;
 
         if let Some(target_app) = app_filter {
-            // Move only the selected application's audio streams to the virtual sink
+            let mut moved_count = 0usize;
             for inp in inputs {
                 if inp.app_name.eq_ignore_ascii_case(target_app) {
                     if Command::new("pactl")
@@ -169,18 +278,80 @@ impl AudioCaptureGuard {
                         .map(|s| s.success())
                         .unwrap_or(false)
                     {
-                        moved_ids.push(inp.id);
+                        if let Ok(mut list) = moved_ids.lock() {
+                            list.push(inp.id);
+                        }
+                        moved_count += 1;
                     }
                 }
             }
             log::info!(
                 "Isolated app audio '{}' ({} stream(s)) to {}",
                 target_app,
-                moved_ids.len(),
+                moved_count,
                 sink_name
             );
+
+            // Spawn live `pactl subscribe` watcher so newly opened tabs/games matching `target_app`
+            // are moved to the isolated TV sink automatically during the cast session!
+            let target_owned = target_app.to_string();
+            let sink_owned = sink_name.to_string();
+            let moved_ref = moved_ids.clone();
+            let stop_ref = watcher_stop.clone();
+            let child_ref = watcher_child.clone();
+            watcher_handle = Some(thread::spawn(move || {
+                let Ok(mut child) = Command::new("pactl")
+                    .arg("subscribe")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                else {
+                    return;
+                };
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                };
+                if let Ok(mut slot) = child_ref.lock() {
+                    *slot = Some(child);
+                }
+
+                let reader = BufReader::new(stdout);
+                for line_res in reader.lines() {
+                    if stop_ref.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(line) = line_res else {
+                        break;
+                    };
+                    if line.contains("on sink-input")
+                        && (line.contains("'new'") || line.contains("'change'"))
+                    {
+                        for inp in list_sink_inputs() {
+                            if inp.app_name.eq_ignore_ascii_case(&target_owned) {
+                                let already = moved_ref
+                                    .lock()
+                                    .map(|l| l.contains(&inp.id))
+                                    .unwrap_or(false);
+                                if !already
+                                    && Command::new("pactl")
+                                        .args(["move-sink-input", &inp.id, &sink_owned])
+                                        .status()
+                                        .map(|s| s.success())
+                                        .unwrap_or(false)
+                                {
+                                    if let Ok(mut list) = moved_ref.lock() {
+                                        list.push(inp.id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
         } else if mute_pc_speakers {
-            // Switch default sink to virtual null-sink and move all active playback streams to it
             if Command::new("pactl")
                 .args(["set-default-sink", sink_name])
                 .status()
@@ -189,6 +360,7 @@ impl AudioCaptureGuard {
             {
                 switched_default = true;
             }
+            let mut moved_count = 0usize;
             for inp in inputs {
                 if Command::new("pactl")
                     .args(["move-sink-input", &inp.id, sink_name])
@@ -196,13 +368,16 @@ impl AudioCaptureGuard {
                     .map(|s| s.success())
                     .unwrap_or(false)
                 {
-                    moved_ids.push(inp.id);
+                    if let Ok(mut list) = moved_ids.lock() {
+                        list.push(inp.id);
+                    }
+                    moved_count += 1;
                 }
             }
             log::info!(
                 "Auto-muted PC speakers via virtual sink {} (moved {} stream(s))",
                 sink_name,
-                moved_ids.len()
+                moved_count
             );
         }
 
@@ -212,27 +387,46 @@ impl AudioCaptureGuard {
             original_default_sink: original_sink,
             switched_default_sink: switched_default,
             moved_input_ids: moved_ids,
+            watcher_stop,
+            watcher_child,
+            watcher_handle,
         }
     }
 }
 
 impl Drop for AudioCaptureGuard {
     fn drop(&mut self) {
+        self.watcher_stop.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.watcher_child.lock() {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Some(handle) = self.watcher_handle.take() {
+            let _ = handle.join();
+        }
+
+        let moved_ids = self
+            .moved_input_ids
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default();
+
         if let Some(ref orig_sink) = self.original_default_sink {
             if self.switched_default_sink {
                 let _ = Command::new("pactl")
                     .args(["set-default-sink", orig_sink])
                     .status();
             }
-            for id in &self.moved_input_ids {
+            for id in &moved_ids {
                 let _ = Command::new("pactl")
                     .args(["move-sink-input", id, orig_sink])
                     .status();
             }
-            // Also move any newly spawned streams on the virtual sink back before unloading it
             if self.switched_default_sink {
                 for inp in list_sink_inputs() {
-                    if !self.moved_input_ids.contains(&inp.id) {
+                    if !moved_ids.contains(&inp.id) {
                         let _ = Command::new("pactl")
                             .args(["move-sink-input", &inp.id, orig_sink])
                             .status();
@@ -273,5 +467,12 @@ Sink Input #55
         assert_eq!(parsed[0].app_name, "Counter-Strike 2");
         assert_eq!(parsed[1].id, "55");
         assert_eq!(parsed[1].app_name, "Firefox");
+    }
+
+    #[test]
+    fn disabled_guard_does_not_enable_monitor() {
+        let guard = AudioCaptureGuard::disabled();
+        assert!(guard.monitor_source.is_none());
+        assert!(guard.null_module_id.is_none());
     }
 }

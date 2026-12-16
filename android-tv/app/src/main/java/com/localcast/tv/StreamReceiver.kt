@@ -28,13 +28,16 @@ import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 interface StreamCallbacks {
     fun onStreamStarted(senderName: String, width: Int, height: Int)
     fun onStreamStopped(reason: String)
     fun onHudStats(primaryLine: String, secondaryLine: String)
+    fun onRumble(padId: Int, strong: Int, weak: Int, durationMs: Int)
     fun verifyPairing(senderId: String, pin: String): Boolean
+    fun getEncryptionSecret(senderId: String, pin: String): String?
     fun getSurface(): Surface?
     fun getDisplayRefreshRate(): Float
 }
@@ -110,10 +113,19 @@ class StreamReceiver(
     @Volatile
     private var activeControlOut: DataOutputStream? = null
     @Volatile
+    private var activeControlCipher: StreamCipher? = null
+    @Volatile
     private var activeFeedbackEnabled: Boolean = false
     private val activeControlLock = Any()
-    private val controlOutQueue = ArrayBlockingQueue<ControlPacket>(32)
+    private val controlOutQueue = ArrayBlockingQueue<ControlPacket>(64)
+    private val audioDelayMs = AtomicInteger(0)
     private var serverThread: Thread? = null
+
+    fun setAudioDelayMs(ms: Int) {
+        audioDelayMs.set(ms.coerceIn(-150, 150))
+    }
+
+    fun getAudioDelayMs(): Int = audioDelayMs.get()
 
     fun start() {
         if (running.getAndSet(true)) return
@@ -141,15 +153,23 @@ class StreamReceiver(
         enqueueControl(Protocol.FRAME_TYPE_GAMEPAD, 0L, payload)
     }
 
+    /**
+     * Non-blocking UI-thread-safe enqueue of a 12-byte remote mouse/keyboard packet to forward to PC.
+     */
+    fun sendRemoteInput(payload: ByteArray) {
+        enqueueControl(Protocol.FRAME_TYPE_INPUT, 0L, payload)
+    }
+
     fun stopCurrentSession() {
         val out = activeControlOut
+        val cipher = activeControlCipher
         val fb = activeFeedbackEnabled
         sessionActive.set(false)
         if (out != null && fb) {
             Thread({
                 try {
                     synchronized(activeControlLock) {
-                        writeControlFrame(out, Protocol.FRAME_TYPE_STOP, 0L)
+                        writeControlFrame(out, Protocol.FRAME_TYPE_STOP, 0L, ByteArray(0), cipher)
                     }
                 } catch (_: Exception) {}
                 try {
@@ -261,7 +281,9 @@ class StreamReceiver(
         socket: Socket,
         type: String,
         reason: String? = null,
-        udpPort: Int? = null
+        udpPort: Int? = null,
+        encrypted: Boolean = false,
+        encNonce: String? = null
     ) {
         val obj = JSONObject().put("type", type)
         if (reason != null) {
@@ -269,6 +291,12 @@ class StreamReceiver(
         }
         if (udpPort != null && udpPort > 0) {
             obj.put("udp_port", udpPort)
+        }
+        if (encrypted) {
+            obj.put("encrypted", true)
+            if (!encNonce.isNullOrEmpty()) {
+                obj.put("enc_nonce", encNonce)
+            }
         }
         val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
         writer.write(obj.toString() + "\n")
@@ -298,13 +326,29 @@ class StreamReceiver(
     }
 
     private fun createAndStartVideoDecoder(hs: StartHandshake, surface: Surface): Pair<MediaCodec, String> {
-        val mimeType = if (hs.isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val mimeType = when {
+            hs.isAv1 -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaFormat.MIMETYPE_VIDEO_AV1
+            } else {
+                "video/av01"
+            }
+            hs.isHevc -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            else -> MediaFormat.MIMETYPE_VIDEO_AVC
+        }
         val preferredHwName = findPreferredHardwareDecoderName(mimeType)
 
         val opRate = if (hs.width * hs.height > 1920 * 1080) {
             hs.fps.coerceIn(30, 60)
         } else {
             maxOf(hs.fps * 2, 120)
+        }
+
+        val applyHdrIfRequested: MediaFormat.() -> Unit = {
+            if (hs.hdr) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            }
         }
 
         val configs = listOf<Pair<String, () -> MediaFormat>>(
@@ -319,6 +363,7 @@ class StreamReceiver(
                     setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                     setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
                     setInteger("vendor.low-latency.enable", 1)
+                    applyHdrIfRequested()
                 }
             },
             "ultra-low-latency-no-oprate" to {
@@ -331,6 +376,7 @@ class StreamReceiver(
                     setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                     setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
                     setInteger("vendor.low-latency.enable", 1)
+                    applyHdrIfRequested()
                 }
             },
             "low-latency+operating-rate" to {
@@ -495,6 +541,92 @@ class StreamReceiver(
                 return
             }
 
+            // Fast-path LAN Speed / Jitter Benchmark mode (no UI switch, no MediaCodec needed)
+            if (hs.benchmark) {
+                sendJsonReply(socket, "ok")
+                socket.soTimeout = STREAM_TIMEOUT_MS
+                val benchIn = DataInputStream(bufferedIn)
+                val benchOut = DataOutputStream(socket.getOutputStream())
+                var benchBuf = ByteArray(64 * 1024)
+                var benchStartNs = 0L
+                var benchBytes = 0L
+                var prevBenchNs = 0L
+                var jitterSumNs = 0L
+                var jitterSamples = 0L
+                var prevDeltaNs = -1L
+
+                while (sessionActive.get() && running.get()) {
+                    val fType = benchIn.readByte()
+                    val pts = benchIn.readLong()
+                    val len = benchIn.readInt()
+                    if (len < 0 || len > Protocol.MAX_FRAME_SIZE) break
+                    if (len > benchBuf.size) benchBuf = ByteArray(len)
+                    if (len > 0) benchIn.readFully(benchBuf, 0, len)
+
+                    when (fType) {
+                        Protocol.FRAME_TYPE_PING -> {
+                            writeControlFrame(benchOut, Protocol.FRAME_TYPE_PONG, pts)
+                        }
+                        Protocol.FRAME_TYPE_BENCH -> {
+                            val nowNs = System.nanoTime()
+                            if (benchStartNs == 0L) benchStartNs = nowNs
+                            if (prevBenchNs != 0L) {
+                                val delta = nowNs - prevBenchNs
+                                if (prevDeltaNs >= 0L) {
+                                    jitterSumNs += kotlin.math.abs(delta - prevDeltaNs)
+                                    jitterSamples++
+                                }
+                                prevDeltaNs = delta
+                            }
+                            prevBenchNs = nowNs
+                            benchBytes += len.toLong()
+                        }
+                        Protocol.FRAME_TYPE_STOP -> {
+                            val durMs = if (benchStartNs > 0L) {
+                                ((System.nanoTime() - benchStartNs) / 1_000_000L).toInt().coerceAtLeast(1)
+                            } else {
+                                1
+                            }
+                            val avgJitterUs = if (jitterSamples > 0L) {
+                                ((jitterSumNs / jitterSamples) / 1000L).toInt().coerceAtLeast(0)
+                            } else {
+                                0
+                            }
+                            val ack = encodeBenchAckPayload(benchBytes, durMs, avgJitterUs)
+                            writeControlFrame(benchOut, Protocol.FRAME_TYPE_BENCH_ACK, 0L, ack)
+                            break
+                        }
+                    }
+                }
+                return
+            }
+
+            // Optional ChaCha20-Poly1305 AEAD Encryption setup (requires PIN pairing enabled on TV)
+            var sessionKey: ByteArray? = null
+            var serverNonceHex: String? = null
+            if (hs.encrypt) {
+                val secret = callbacks.getEncryptionSecret(hs.senderId, hs.pin)
+                val clientNonce = Crypto.decodeHex(hs.encNonce)
+                if (secret == null) {
+                    val msg = "Enable PIN pairing on TV to use encrypted streaming"
+                    try {
+                        sendJsonReply(socket, "error", msg)
+                    } catch (_: Exception) {}
+                    return
+                }
+                if (clientNonce == null || clientNonce.size < 8) {
+                    try {
+                        sendJsonReply(socket, "error", "Invalid encryption nonce")
+                    } catch (_: Exception) {}
+                    return
+                }
+                val sNonceHex = Crypto.generateRandomNonceHex()
+                val sNonce = Crypto.decodeHex(sNonceHex)!!
+                sessionKey = Crypto.deriveSessionKey(secret, clientNonce, sNonce)
+                serverNonceHex = sNonceHex
+            }
+            val streamCipher = sessionKey?.let { StreamCipher(it) }
+
             // Switch UI to SurfaceView and prepare hardware decoders BEFORE replying OK
             callbacks.onStreamStarted(hs.senderName, hs.width, hs.height)
             streamStartedNotified = true
@@ -580,14 +712,21 @@ class StreamReceiver(
             // Keep Android TV Wi-Fi radio out of 802.11 Power Save Mode during active streaming
             wifiLock = acquireLowLatencyWifiLock()
 
-            // Reply OK (with optional udp_port) and switch socket to active stream timeout
-            sendJsonReply(socket, "ok", udpPort = boundUdpPort)
+            // Reply OK (with optional udp_port and encryption nonce) and switch socket to active stream timeout
+            sendJsonReply(
+                socket,
+                "ok",
+                udpPort = boundUdpPort,
+                encrypted = sessionKey != null,
+                encNonce = serverNonceHex
+            )
             socket.soTimeout = STREAM_TIMEOUT_MS
 
             // Bidirectional non-blocking control/telemetry/gamepad writer (TV -> PC).
             // Never blocks VideoDrain or Client reader on TCP writes!
             val controlOut = if (hs.feedback) DataOutputStream(socket.getOutputStream()) else null
             activeControlOut = controlOut
+            activeControlCipher = streamCipher
             activeFeedbackEnabled = hs.feedback
             controlOutQueue.clear()
 
@@ -601,7 +740,7 @@ class StreamReceiver(
                         } ?: continue
                         try {
                             synchronized(activeControlLock) {
-                                writeControlFrame(controlOut, pkt.type, pkt.ptsUs, pkt.payload)
+                                writeControlFrame(controlOut, pkt.type, pkt.ptsUs, pkt.payload, streamCipher)
                             }
                         } catch (_: Exception) {
                             break
@@ -655,7 +794,7 @@ class StreamReceiver(
                     try {
                         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
                     } catch (_: Exception) {}
-                    val reassembler = UdpFecReassembler()
+                    val reassembler = UdpFecReassembler(sessionKey)
                     val rxBuf = ByteArray(2048)
                     val dgram = DatagramPacket(rxBuf, rxBuf.size)
                     var prevUnrecoverable = 0L
@@ -729,7 +868,7 @@ class StreamReceiver(
                             awaitingKeyframe = true
                         }
                         if (awaitingKeyframe) {
-                            if (!isVideoKeyframe(pkt.data, pkt.length, hs.isHevc)) {
+                            if (!isVideoKeyframe(pkt.data, pkt.length, hs.videoCodec)) {
                                 sendDiag("TV_SKIP reason=awaiting_keyframe len=${pkt.length} vq=${videoQueue.size}")
                                 sendKeyframeRequest()
                                 continue
@@ -778,6 +917,8 @@ class StreamReceiver(
 
             val streamHz = hs.fps.toDouble().coerceIn(15.0, displayHz)
             val framePeriodNs = (1_000_000_000.0 / streamHz).toLong()
+            val sharedVideoJitterNs = AtomicLong(if (hs.lowLatency) 16_000_000L else 24_000_000L)
+            val sharedVideoBaseOffsetNs = AtomicLong(Long.MIN_VALUE)
 
             drainThread = Thread({
                 try {
@@ -866,23 +1007,30 @@ class StreamReceiver(
                             }
 
                             val transportLabel = if (boundUdpPort != null) "UDP+FEC" else "TCP"
+                            val encTag = if (sessionKey != null) "  •  ENC" else ""
+                            val hdrTag = if (hs.hdr) " HDR10" else ""
                             val audioLabel = if (!hs.audioEnabled) "No Audio" else if (hs.isOpusAudio) "Opus" else "PCM"
+                            val delayMs = audioDelayMs.get()
+                            val delayTag = if (delayMs != 0) " (${if (delayMs > 0) "+" else ""}${delayMs}ms)" else ""
                             val primaryHud = String.format(
                                 java.util.Locale.US,
-                                "%.1f FPS  •  %dx%d  •  %s  •  %s",
+                                "%.1f FPS  •  %dx%d  •  %s%s  •  %s%s",
                                 fpsVal,
                                 hs.width,
                                 hs.height,
                                 hs.videoCodec.uppercase(),
-                                transportLabel
+                                hdrTag,
+                                transportLabel,
+                                encTag
                             )
                             val secondaryHud = String.format(
                                 java.util.Locale.US,
-                                "Dec: %.1fms  •  Buf: %dms  •  Drop: %d  •  %s",
+                                "Dec: %.1fms  •  Buf: %dms  •  Drop: %d  •  %s%s",
                                 avgDecodeUs / 1000.0,
                                 adaptiveJitterNs / 1_000_000L,
                                 dropsTotal,
-                                audioLabel
+                                audioLabel,
+                                delayTag
                             )
                             callbacks.onHudStats(primaryHud, secondaryHud)
 
@@ -1050,6 +1198,8 @@ class StreamReceiver(
                         }
 
                         lastScheduledRenderNs = renderTimeNs
+                        sharedVideoJitterNs.set(adaptiveJitterNs)
+                        sharedVideoBaseOffsetNs.set(baseOffsetNs)
                         activeVideoCodec.releaseOutputBuffer(outIdx, renderTimeNs)
                         renderedInWindow++
                         renderedTotal++
@@ -1136,6 +1286,21 @@ class StreamReceiver(
                             break
                         } ?: continue
                         try {
+                            // Align audio playback smoothly with video jitter buffer + user audio delay offset
+                            val vBase = sharedVideoBaseOffsetNs.get()
+                            if (vBase != Long.MIN_VALUE && pkt.ptsUs > 0L) {
+                                val userDelayNs = audioDelayMs.get().toLong() * 1_000_000L
+                                val targetPlayNs = (pkt.ptsUs * 1000L) + vBase + userDelayNs
+                                val leadNs = targetPlayNs - System.nanoTime()
+                                if (leadNs in 8_000_000L..160_000_000L) {
+                                    // Subtract ~8ms AudioTrack internal latency so sound hits speakers right on video VSync
+                                    val sleepMs = ((leadNs - 8_000_000L) / 1_000_000L).coerceIn(1L, 120L)
+                                    Thread.sleep(sleepMs)
+                                } else if (leadNs < -90_000_000L && queue.size >= 2) {
+                                    // Audio fell noticeably behind video; drop one stale chunk to snap back in sync
+                                    continue
+                                }
+                            }
                             if (activeOpus != null) {
                                 val inIdx = activeOpus.dequeueInputBuffer(10_000)
                                 if (inIdx >= 0) {
@@ -1182,31 +1347,54 @@ class StreamReceiver(
                 audioPool = null
             }
 
-            // Read TCP stream frames (audio, PING/PONG, STOP, and video when in TCP mode)
+            // Read TCP stream frames (audio, PING/PONG, RUMBLE, STOP, and video when in TCP mode)
             val dataIn = DataInputStream(bufferedIn)
             var scratchSkipBuf = ByteArray(16 * 1024)
+            val headerBytes = ByteArray(13)
 
             while (sessionActive.get() && running.get()) {
-                val frameType = dataIn.readByte()
-                val ptsUs = dataIn.readLong()
-                val length = dataIn.readInt()
+                dataIn.readFully(headerBytes, 0, 13)
+                val frameType = headerBytes[0]
+                val ptsUs = ((headerBytes[1].toLong() and 0xFF) shl 56) or
+                    ((headerBytes[2].toLong() and 0xFF) shl 48) or
+                    ((headerBytes[3].toLong() and 0xFF) shl 40) or
+                    ((headerBytes[4].toLong() and 0xFF) shl 32) or
+                    ((headerBytes[5].toLong() and 0xFF) shl 24) or
+                    ((headerBytes[6].toLong() and 0xFF) shl 16) or
+                    ((headerBytes[7].toLong() and 0xFF) shl 8) or
+                    (headerBytes[8].toLong() and 0xFF)
+                val wireLength = ((headerBytes[9].toInt() and 0xFF) shl 24) or
+                    ((headerBytes[10].toInt() and 0xFF) shl 16) or
+                    ((headerBytes[11].toInt() and 0xFF) shl 8) or
+                    (headerBytes[12].toInt() and 0xFF)
                 val maxAllowed = if (frameType == Protocol.FRAME_TYPE_AUDIO) {
                     Protocol.MAX_AUDIO_FRAME_SIZE
                 } else {
                     Protocol.MAX_FRAME_SIZE
                 }
-                if (length < 0 || length > maxAllowed) {
-                    throw java.io.IOException("Invalid frame length: $length (max $maxAllowed)")
+                if (wireLength < 0 || wireLength > maxAllowed) {
+                    throw java.io.IOException("Invalid frame length: $wireLength (max $maxAllowed)")
                 }
 
                 when (frameType) {
                     Protocol.FRAME_TYPE_VIDEO -> {
-                        if (length == 0) continue
-                        val pkt = videoPool.poll() ?: PooledPacket(maxOf(length, 256 * 1024))
-                        pkt.ensureCapacity(length)
-                        dataIn.readFully(pkt.data, 0, length)
+                        if (wireLength == 0) continue
+                        val pkt = videoPool.poll() ?: PooledPacket(maxOf(wireLength, 256 * 1024))
+                        pkt.ensureCapacity(wireLength)
+                        dataIn.readFully(pkt.data, 0, wireLength)
+                        val plainLen = if (streamCipher != null) {
+                            val d = streamCipher.decryptTcpInPlace(headerBytes, pkt.data, wireLength)
+                            if (d < 0) throw java.io.IOException("Video frame AEAD authentication failed")
+                            d
+                        } else {
+                            wireLength
+                        }
+                        if (plainLen <= 0) {
+                            videoPool.offer(pkt)
+                            continue
+                        }
                         pkt.ptsUs = ptsUs
-                        pkt.length = length
+                        pkt.length = plainLen
                         pkt.needsKeyframeResync = false
                         var queued = false
                         while (sessionActive.get() && running.get() && !queued) {
@@ -1217,12 +1405,23 @@ class StreamReceiver(
                         }
                     }
                     Protocol.FRAME_TYPE_AUDIO -> {
-                        if (audioQueue != null && audioPool != null && length > 0) {
-                            val pkt = audioPool.poll() ?: PooledPacket(maxOf(length, 8 * 1024))
-                            pkt.ensureCapacity(length)
-                            dataIn.readFully(pkt.data, 0, length)
+                        if (audioQueue != null && audioPool != null && wireLength > 0) {
+                            val pkt = audioPool.poll() ?: PooledPacket(maxOf(wireLength, 8 * 1024))
+                            pkt.ensureCapacity(wireLength)
+                            dataIn.readFully(pkt.data, 0, wireLength)
+                            val plainLen = if (streamCipher != null) {
+                                val d = streamCipher.decryptTcpInPlace(headerBytes, pkt.data, wireLength)
+                                if (d < 0) throw java.io.IOException("Audio frame AEAD authentication failed")
+                                d
+                            } else {
+                                wireLength
+                            }
+                            if (plainLen <= 0) {
+                                audioPool.offer(pkt)
+                                continue
+                            }
                             pkt.ptsUs = ptsUs
-                            pkt.length = length
+                            pkt.length = plainLen
                             if (!audioQueue.offer(pkt)) {
                                 val stale = audioQueue.poll()
                                 if (stale != null) audioPool.offer(stale)
@@ -1230,47 +1429,83 @@ class StreamReceiver(
                                     audioPool.offer(pkt)
                                 }
                             }
-                        } else if (length > 0) {
-                            if (length > scratchSkipBuf.size) {
-                                scratchSkipBuf = ByteArray(length)
+                        } else if (wireLength > 0) {
+                            if (wireLength > scratchSkipBuf.size) {
+                                scratchSkipBuf = ByteArray(wireLength)
                             }
-                            dataIn.readFully(scratchSkipBuf, 0, length)
+                            dataIn.readFully(scratchSkipBuf, 0, wireLength)
+                            if (streamCipher != null) {
+                                if (streamCipher.decryptTcpInPlace(headerBytes, scratchSkipBuf, wireLength) < 0) {
+                                    throw java.io.IOException("Frame AEAD authentication failed")
+                                }
+                            }
+                        }
+                    }
+                    Protocol.FRAME_TYPE_RUMBLE -> {
+                        if (wireLength > scratchSkipBuf.size) scratchSkipBuf = ByteArray(wireLength)
+                        if (wireLength > 0) dataIn.readFully(scratchSkipBuf, 0, wireLength)
+                        val plainLen = if (streamCipher != null) {
+                            val d = streamCipher.decryptTcpInPlace(headerBytes, scratchSkipBuf, wireLength)
+                            if (d < 0) throw java.io.IOException("Rumble frame AEAD authentication failed")
+                            d
+                        } else {
+                            wireLength
+                        }
+                        if (plainLen >= 7) {
+                            val padId = scratchSkipBuf[0].toInt() and 0xFF
+                            val strong = ((scratchSkipBuf[1].toInt() and 0xFF) shl 8) or (scratchSkipBuf[2].toInt() and 0xFF)
+                            val weak = ((scratchSkipBuf[3].toInt() and 0xFF) shl 8) or (scratchSkipBuf[4].toInt() and 0xFF)
+                            val durationMs = ((scratchSkipBuf[5].toInt() and 0xFF) shl 8) or (scratchSkipBuf[6].toInt() and 0xFF)
+                            callbacks.onRumble(padId, strong, weak, durationMs)
                         }
                     }
                     Protocol.FRAME_TYPE_PING -> {
-                        if (length > 0) {
-                            if (length > scratchSkipBuf.size) scratchSkipBuf = ByteArray(length)
-                            dataIn.readFully(scratchSkipBuf, 0, length)
+                        if (wireLength > 0) {
+                            if (wireLength > scratchSkipBuf.size) scratchSkipBuf = ByteArray(wireLength)
+                            dataIn.readFully(scratchSkipBuf, 0, wireLength)
+                            if (streamCipher != null) {
+                                if (streamCipher.decryptTcpInPlace(headerBytes, scratchSkipBuf, wireLength) < 0) {
+                                    throw java.io.IOException("Ping frame AEAD authentication failed")
+                                }
+                            }
                         }
-                        // Non-blocking PONG echo for exact LAN RTT measurement
                         if (controlOut != null) {
                             enqueueControl(Protocol.FRAME_TYPE_PONG, ptsUs)
                         }
                     }
                     Protocol.FRAME_TYPE_STOP -> {
-                        if (length > 0) {
-                            if (length > scratchSkipBuf.size) scratchSkipBuf = ByteArray(length)
-                            dataIn.readFully(scratchSkipBuf, 0, length)
+                        if (wireLength > 0) {
+                            if (wireLength > scratchSkipBuf.size) scratchSkipBuf = ByteArray(wireLength)
+                            dataIn.readFully(scratchSkipBuf, 0, wireLength)
+                            if (streamCipher != null) {
+                                streamCipher.decryptTcpInPlace(headerBytes, scratchSkipBuf, wireLength)
+                            }
                         }
                         stopReason = "Sender stopped the stream"
                         break
                     }
                     else -> {
-                        if (length > 0) {
-                            if (length > scratchSkipBuf.size) scratchSkipBuf = ByteArray(length)
-                            dataIn.readFully(scratchSkipBuf, 0, length)
+                        if (wireLength > 0) {
+                            if (wireLength > scratchSkipBuf.size) scratchSkipBuf = ByteArray(wireLength)
+                            dataIn.readFully(scratchSkipBuf, 0, wireLength)
+                            if (streamCipher != null) {
+                                if (streamCipher.decryptTcpInPlace(headerBytes, scratchSkipBuf, wireLength) < 0) {
+                                    throw java.io.IOException("Frame AEAD authentication failed")
+                                }
+                            }
                         }
                     }
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Stream closed: ${e.message}", e)
-            stopReason = "Connection lost"
+            stopReason = e.message?.takeIf { it.isNotBlank() } ?: "Connection lost"
         } finally {
             sessionActive.set(false)
             activeClientSocket = null
             activeUdpSocket = null
             activeControlOut = null
+            activeControlCipher = null
             activeFeedbackEnabled = false
             controlOutQueue.clear()
             try {

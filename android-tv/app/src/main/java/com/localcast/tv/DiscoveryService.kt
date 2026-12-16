@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class DiscoveryService(
     private val context: Context,
-    private val deviceName: String,
+    private val deviceNameProvider: () -> String,
     private val screenWidth: Int,
     private val screenHeight: Int,
     private val isPinRequiredProvider: () -> Boolean = { false }
@@ -34,6 +34,14 @@ class DiscoveryService(
     private var activeSocket: MulticastSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val deviceId: String = getOrCreateDeviceId()
+    private val appVersion: String = resolveAppVersion()
+
+    private fun resolveAppVersion(): String = try {
+        val pkgInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+        pkgInfo.versionName ?: "1.0.0"
+    } catch (_: Exception) {
+        "1.0.0"
+    }
 
     private fun getOrCreateDeviceId(): String {
         val prefs = context.getSharedPreferences("localcast", Context.MODE_PRIVATE)
@@ -51,6 +59,8 @@ class DiscoveryService(
             val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             var hasHwHevc = false
             var hasHwHevc10Bit = false
+            var hasHwHdr10 = false
+            var hasHwAv1 = false
             var hasOpus = false
 
             for (info in codecs) {
@@ -66,14 +76,26 @@ class DiscoveryService(
                     hasHwHevc = true
                     try {
                         val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
-                        if (caps.profileLevels.any {
-                                it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
-                                    it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                        for (pl in caps.profileLevels) {
+                            if (pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10) {
+                                hasHwHevc10Bit = true
                             }
-                        ) {
-                            hasHwHevc10Bit = true
+                            if (pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                    pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
+                            ) {
+                                hasHwHevc10Bit = true
+                                hasHwHdr10 = true
+                            }
                         }
                     } catch (_: Exception) {}
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    isHw &&
+                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AV1, ignoreCase = true) }
+                ) {
+                    hasHwAv1 = true
                 }
 
                 if (info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_AUDIO_OPUS, ignoreCase = true) }) {
@@ -83,6 +105,8 @@ class DiscoveryService(
 
             if (hasHwHevc) videoCodecs.add("h265")
             if (hasHwHevc10Bit) videoCodecs.add("h265_10bit")
+            if (hasHwHdr10) videoCodecs.add("hdr10")
+            if (hasHwAv1) videoCodecs.add("av1")
             if (hasOpus) audioCodecs.add("opus")
         } catch (e: Exception) {
             Log.w(TAG, "Codec probe warning: ${e.message}")
@@ -104,7 +128,7 @@ class DiscoveryService(
             put("type", "localcast_receiver")
             put("version", Protocol.PROTOCOL_VERSION)
             put("id", deviceId)
-            put("name", deviceName)
+            put("name", deviceNameProvider())
             put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
             put("stream_port", Protocol.STREAM_PORT)
             put("width", screenWidth)
@@ -112,6 +136,7 @@ class DiscoveryService(
             put("codecs", codecsArray)
             put("audio_codecs", audioCodecsArray)
             put("pin_required", isPinRequiredProvider())
+            put("app_version", appVersion)
         }
         return json.toString().toByteArray(Charsets.UTF_8)
     }
@@ -185,7 +210,6 @@ class DiscoveryService(
                     }
                 }
 
-                // Listen for discovery probes
                 try {
                     val packet = DatagramPacket(rxBuf, rxBuf.size)
                     socket.receive(packet)
@@ -197,9 +221,7 @@ class DiscoveryService(
                         socket.send(reply)
                     }
                 } catch (_: SocketTimeoutException) {
-                    // Normal timeout
                 } catch (_: Exception) {
-                    // Ignore malformed packets
                 }
             }
         } catch (e: Exception) {

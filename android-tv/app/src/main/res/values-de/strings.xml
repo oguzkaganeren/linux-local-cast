@@ -1,13 +1,22 @@
 <resources>
     <string name="app_name">LocalCast TV</string>
     <string name="waiting_title">Bereit zum Spiegeln</string>
-    <string name="waiting_subtitle">Öffnen Sie LocalCast auf Ihrem PC und wählen Sie diesen TV aus.</string>
-    <string name="hint_back">ZURÜCK zum Beenden • OK/INFO für Leistungs-HUD.</string>
+    <string name="waiting_subtitle">Öffnen Sie LocalCast auf Ihrem PC und wählen Sie dieses Gerät aus.</string>
+    <string name="hint_back">ZURÜCK zum Beenden • OK/INFO für HUD • MENU oder Tippen für Schnellmenü.</string>
     <string name="no_network">Kein Netzwerk</string>
     <string name="pin_toggle_off">PIN-Schutz: AUS</string>
     <string name="pin_toggle_on">PIN-Schutz: EIN</string>
     <string name="pin_clear_trusted">Geräte zurücksetzen</string>
     <string name="pin_code_format">PIN: %1$s</string>
+    <string name="rename_device">Umbenennen</string>
+    <string name="rename_dialog_title">Gerätename</string>
+    <string name="rename_save">Speichern</string>
+    <string name="rename_cancel">Abbrechen</string>
+    <string name="scale_fit">Skalierung: Einpassen</string>
+    <string name="scale_fill">Skalierung: Füllen</string>
+    <string name="scale_stretch">Skalierung: Strecken</string>
+    <string name="menu_hud">HUD</string>
+    <string name="menu_stop">Stopp</string>
     <string name="download_pc_title">PC-App herunterladen</string>
     <string name="download_pc_hint">QR-Code scannen, um LocalCast für Linux herunterzuladen</string>
     <string name="download_pc_qr_desc">QR-Code für die LocalCast Linux-Downloadseite</string>

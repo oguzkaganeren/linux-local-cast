@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#000000"
@@ -12,7 +13,7 @@
         android:layout_height="match_parent"
         android:visibility="invisible" />
 
-    <!-- Toggleable Live Performance HUD (press OK / INFO / MENU during casting) -->
+    <!-- Toggleable Live Performance HUD (press OK / INFO during casting) -->
     <LinearLayout
         android:id="@+id/hudOverlay"
         android:layout_width="wrap_content"
@@ -46,193 +47,303 @@
             android:typeface="monospace" />
     </LinearLayout>
 
-    <!-- Waiting / LocalSend-style Idle Overlay -->
+    <!-- In-Stream Quick Settings Menu (MENU key on TV remote or tap on phone/tablet) -->
     <LinearLayout
+        android:id="@+id/quickMenuOverlay"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="28dp"
+        android:background="#DC0F172A"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="10dp"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/menuScaleBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:text="@string/scale_fit"
+            android:textAllCaps="false"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/menuAudioMinusBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:text="-10ms"
+            android:textAllCaps="false"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/menuAudioDelayText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginHorizontal="6dp"
+            android:text="A/V: 0ms"
+            android:textColor="#E2E8F0"
+            android:textSize="12sp"
+            android:typeface="monospace" />
+
+        <Button
+            android:id="@+id/menuAudioPlusBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:text="+10ms"
+            android:textAllCaps="false"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/menuHudBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:text="@string/menu_hud"
+            android:textAllCaps="false"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/menuStopBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:text="@string/menu_stop"
+            android:textAllCaps="false"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Waiting / LocalSend-style Idle Overlay (responsive for Android TV, tablets & phones) -->
+    <ScrollView
         android:id="@+id/idleOverlay"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="#0F1117"
-        android:gravity="center"
-        android:orientation="horizontal"
-        android:paddingHorizontal="56dp"
-        android:paddingVertical="36dp">
+        android:fillViewport="true">
 
-        <!-- Left column: Branding, status, and TV network info -->
         <LinearLayout
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:gravity="center_horizontal"
-            android:orientation="vertical"
-            android:paddingEnd="36dp">
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingHorizontal="40dp"
+            android:paddingVertical="28dp">
 
-            <ImageView
-                android:layout_width="80dp"
-                android:layout_height="80dp"
-                android:layout_marginBottom="10dp"
-                android:contentDescription="@string/app_name"
-                android:src="@drawable/ic_launcher_foreground" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="LocalCast TV"
-                android:textColor="#2DD4BF"
-                android:textSize="40sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/statusText"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="14dp"
-                android:text="@string/waiting_title"
-                android:textColor="#FFFFFF"
-                android:textSize="24sp" />
-
-            <TextView
-                android:id="@+id/subtitleText"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center"
-                android:text="@string/waiting_subtitle"
-                android:textColor="#94A3B8"
-                android:textSize="16sp" />
-
+            <!-- Left column: Branding, status, and device network info -->
             <LinearLayout
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="28dp"
-                android:background="@drawable/bg_tv_card"
-                android:gravity="center"
+                android:layout_weight="1"
+                android:gravity="center_horizontal"
                 android:orientation="vertical"
-                android:paddingHorizontal="32dp"
-                android:paddingVertical="18dp">
+                android:paddingEnd="28dp">
+
+                <ImageView
+                    android:layout_width="72dp"
+                    android:layout_height="72dp"
+                    android:layout_marginBottom="8dp"
+                    android:contentDescription="@string/app_name"
+                    android:src="@drawable/ic_launcher_foreground" />
 
                 <TextView
-                    android:id="@+id/deviceNameText"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Android TV"
-                    android:textColor="#E2E8F0"
-                    android:textSize="19sp"
+                    android:text="LocalCast TV"
+                    android:textColor="#2DD4BF"
+                    android:textSize="36sp"
                     android:textStyle="bold" />
 
                 <TextView
-                    android:id="@+id/ipAddressText"
+                    android:id="@+id/statusText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/waiting_title"
+                    android:textColor="#FFFFFF"
+                    android:textSize="22sp" />
+
+                <TextView
+                    android:id="@+id/lastErrorText"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="IP: --"
-                    android:textColor="#2DD4BF"
-                    android:textSize="21sp"
-                    android:typeface="monospace" />
-
-                <TextView
-                    android:id="@+id/pinCodeText"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="PIN: 0000"
-                    android:textColor="#FACC15"
-                    android:textSize="22sp"
-                    android:textStyle="bold"
-                    android:typeface="monospace"
-                    android:visibility="gone" />
-            </LinearLayout>
-
-            <!-- Optional PIN Pairing Controls (OFF by default, D-Pad focusable) -->
-            <LinearLayout
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
-                android:gravity="center"
-                android:orientation="horizontal">
-
-                <Button
-                    android:id="@+id/pinToggleBtn"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:focusable="true"
-                    android:focusableInTouchMode="true"
-                    android:paddingHorizontal="18dp"
-                    android:paddingVertical="8dp"
-                    android:text="@string/pin_toggle_off"
-                    android:textAllCaps="false"
-                    android:textSize="13sp" />
-
-                <Button
-                    android:id="@+id/pinClearTrustedBtn"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="10dp"
-                    android:focusable="true"
-                    android:focusableInTouchMode="true"
-                    android:paddingHorizontal="14dp"
-                    android:paddingVertical="8dp"
-                    android:text="@string/pin_clear_trusted"
-                    android:textAllCaps="false"
+                    android:background="#331618"
+                    android:gravity="center"
+                    android:paddingHorizontal="12dp"
+                    android:paddingVertical="6dp"
+                    android:textColor="#FCA5A5"
                     android:textSize="13sp"
                     android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/subtitleText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:gravity="center"
+                    android:text="@string/waiting_subtitle"
+                    android:textColor="#94A3B8"
+                    android:textSize="15sp" />
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="20dp"
+                    android:background="@drawable/bg_tv_card"
+                    android:gravity="center"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="28dp"
+                    android:paddingVertical="16dp">
+
+                    <TextView
+                        android:id="@+id/deviceNameText"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Android TV"
+                        android:textColor="#E2E8F0"
+                        android:textSize="19sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/ipAddressText"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="IP: --"
+                        android:textColor="#2DD4BF"
+                        android:textSize="20sp"
+                        android:typeface="monospace" />
+
+                    <TextView
+                        android:id="@+id/pinCodeText"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:text="PIN: 0000"
+                        android:textColor="#FACC15"
+                        android:textSize="22sp"
+                        android:textStyle="bold"
+                        android:typeface="monospace"
+                        android:visibility="gone" />
+                </LinearLayout>
+
+                <!-- Optional PIN Pairing & Rename Controls (D-Pad + Touch focusable) -->
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:gravity="center"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/renameDeviceBtn"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:focusable="true"
+                        android:focusableInTouchMode="true"
+                        android:paddingHorizontal="14dp"
+                        android:paddingVertical="8dp"
+                        android:text="@string/rename_device"
+                        android:textAllCaps="false"
+                        android:textSize="13sp" />
+
+                    <Button
+                        android:id="@+id/pinToggleBtn"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:focusable="true"
+                        android:focusableInTouchMode="true"
+                        android:paddingHorizontal="16dp"
+                        android:paddingVertical="8dp"
+                        android:text="@string/pin_toggle_off"
+                        android:textAllCaps="false"
+                        android:textSize="13sp" />
+
+                    <Button
+                        android:id="@+id/pinClearTrustedBtn"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:focusable="true"
+                        android:focusableInTouchMode="true"
+                        android:paddingHorizontal="14dp"
+                        android:paddingVertical="8dp"
+                        android:text="@string/pin_clear_trusted"
+                        android:textAllCaps="false"
+                        android:textSize="13sp"
+                        android:visibility="gone" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:gravity="center"
+                    android:text="@string/hint_back"
+                    android:textColor="#64748B"
+                    android:textSize="13sp" />
             </LinearLayout>
 
-            <TextView
-                android:layout_width="wrap_content"
+            <!-- Right column: PC App download QR code card -->
+            <LinearLayout
+                android:layout_width="256dp"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="24dp"
-                android:gravity="center"
-                android:text="@string/hint_back"
-                android:textColor="#64748B"
-                android:textSize="13sp" />
+                android:background="@drawable/bg_tv_card"
+                android:gravity="center_horizontal"
+                android:orientation="vertical"
+                android:paddingHorizontal="20dp"
+                android:paddingVertical="18dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="@string/download_pc_title"
+                    android:textColor="#E2E8F0"
+                    android:textSize="17sp"
+                    android:textStyle="bold" />
+
+                <ImageView
+                    android:id="@+id/downloadQrImage"
+                    android:layout_width="164dp"
+                    android:layout_height="164dp"
+                    android:layout_marginTop="12dp"
+                    android:contentDescription="@string/download_pc_qr_desc"
+                    android:src="@drawable/qr_download_pc" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:gravity="center"
+                    android:text="@string/download_pc_hint"
+                    android:textColor="#94A3B8"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:gravity="center"
+                    android:text="github.com/oguzkaganeren/\nlinux-local-cast/releases"
+                    android:textColor="#2DD4BF"
+                    android:textSize="11sp"
+                    android:typeface="monospace" />
+            </LinearLayout>
         </LinearLayout>
-
-        <!-- Right column: PC App download QR code card -->
-        <LinearLayout
-            android:layout_width="276dp"
-            android:layout_height="wrap_content"
-            android:background="@drawable/bg_tv_card"
-            android:gravity="center_horizontal"
-            android:orientation="vertical"
-            android:paddingHorizontal="24dp"
-            android:paddingVertical="22dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:gravity="center"
-                android:text="@string/download_pc_title"
-                android:textColor="#E2E8F0"
-                android:textSize="18sp"
-                android:textStyle="bold" />
-
-            <ImageView
-                android:id="@+id/downloadQrImage"
-                android:layout_width="180dp"
-                android:layout_height="180dp"
-                android:layout_marginTop="14dp"
-                android:contentDescription="@string/download_pc_qr_desc"
-                android:src="@drawable/qr_download_pc" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:gravity="center"
-                android:text="@string/download_pc_hint"
-                android:textColor="#94A3B8"
-                android:textSize="13sp" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:gravity="center"
-                android:text="github.com/oguzkaganeren/\nlinux-local-cast/releases"
-                android:textColor="#2DD4BF"
-                android:textSize="11sp"
-                android:typeface="monospace" />
-        </LinearLayout>
-    </LinearLayout>
+    </ScrollView>
 
 </FrameLayout>

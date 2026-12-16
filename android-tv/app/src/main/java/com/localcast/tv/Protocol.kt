@@ -1,7 +1,6 @@
 package com.localcast.tv
 
 import org.json.JSONObject
-import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 
@@ -21,6 +20,10 @@ object Protocol {
     const val FRAME_TYPE_PONG: Byte = 0x07
     const val FRAME_TYPE_GAMEPAD: Byte = 0x08
     const val FRAME_TYPE_DIAG: Byte = 0x09
+    const val FRAME_TYPE_INPUT: Byte = 0x0A
+    const val FRAME_TYPE_RUMBLE: Byte = 0x0B
+    const val FRAME_TYPE_BENCH: Byte = 0x0C
+    const val FRAME_TYPE_BENCH_ACK: Byte = 0x0D
 
     // Gamepad button bitmask shared with Linux virtual Xbox 360 controller
     const val GP_BTN_A = 1 shl 0
@@ -57,6 +60,10 @@ data class StartHandshake(
     val transport: String,
     val feedback: Boolean,
     val diagLog: Boolean,
+    val hdr: Boolean,
+    val encrypt: Boolean,
+    val encNonce: String,
+    val benchmark: Boolean,
     val audioEnabled: Boolean,
     val audioSampleRate: Int,
     val audioChannels: Int,
@@ -68,6 +75,9 @@ data class StartHandshake(
     val isHevc: Boolean
         get() = videoCodec.equals("h265", ignoreCase = true) ||
             videoCodec.equals("hevc", ignoreCase = true)
+
+    val isAv1: Boolean
+        get() = videoCodec.equals("av1", ignoreCase = true)
 
     val isUdpTransport: Boolean
         get() = transport.equals("udp", ignoreCase = true)
@@ -88,6 +98,7 @@ data class StartHandshake(
             val videoCodec = when (rawCodec) {
                 "", "h264", "avc" -> "h264"
                 "h265", "hevc" -> "h265"
+                "av1", "av01" -> "av1"
                 else -> throw IOException("Unsupported video codec: $rawCodec")
             }
             val lowLatency = obj.optBoolean("low_latency", true)
@@ -95,6 +106,10 @@ data class StartHandshake(
             val transport = if (rawTransport == "udp") "udp" else "tcp"
             val feedback = obj.optBoolean("feedback", false)
             val diagLog = obj.optBoolean("diag_log", false)
+            val hdr = obj.optBoolean("hdr", false)
+            val encrypt = obj.optBoolean("encrypt", false)
+            val encNonce = obj.optString("enc_nonce", "").trim().take(64)
+            val benchmark = obj.optBoolean("benchmark", false)
             val audioEnabled = obj.optBoolean("audio_enabled", false)
             val audioSampleRate = obj.optInt("audio_sample_rate", 48000)
             val audioChannels = obj.optInt("audio_channels", 2)
@@ -108,18 +123,20 @@ data class StartHandshake(
             val senderId = obj.optString("sender_id", "").trim().take(128)
             val pin = obj.optString("pin", "").trim().take(16)
 
-            if (width !in 160..7680 || height !in 120..4320) {
-                throw IOException("Unsupported video dimensions: ${width}x${height}")
-            }
-            if (fps !in 1..240) {
-                throw IOException("Unsupported frame rate: $fps")
-            }
-            if (audioEnabled) {
-                if (audioSampleRate !in 8000..192000) {
-                    throw IOException("Unsupported audio sample rate: $audioSampleRate")
+            if (!benchmark) {
+                if (width !in 160..7680 || height !in 120..4320) {
+                    throw IOException("Unsupported video dimensions: ${width}x${height}")
                 }
-                if (audioChannels !in 1..2) {
-                    throw IOException("Unsupported audio channel count: $audioChannels")
+                if (fps !in 1..240) {
+                    throw IOException("Unsupported frame rate: $fps")
+                }
+                if (audioEnabled) {
+                    if (audioSampleRate !in 8000..192000) {
+                        throw IOException("Unsupported audio sample rate: $audioSampleRate")
+                    }
+                    if (audioChannels !in 1..2) {
+                        throw IOException("Unsupported audio channel count: $audioChannels")
+                    }
                 }
             }
 
@@ -132,6 +149,10 @@ data class StartHandshake(
                 transport = transport,
                 feedback = feedback,
                 diagLog = diagLog,
+                hdr = hdr,
+                encrypt = encrypt,
+                encNonce = encNonce,
+                benchmark = benchmark,
                 audioEnabled = audioEnabled,
                 audioSampleRate = audioSampleRate,
                 audioChannels = audioChannels,
@@ -144,20 +165,43 @@ data class StartHandshake(
     }
 }
 
+fun buildFrameHeader(frameType: Byte, ptsUs: Long, payloadLen: Int): ByteArray {
+    val hdr = ByteArray(13)
+    hdr[0] = frameType
+    for (i in 0 until 8) {
+        hdr[1 + i] = ((ptsUs ushr ((7 - i) * 8)) and 0xFFL).toByte()
+    }
+    hdr[9] = ((payloadLen ushr 24) and 0xFF).toByte()
+    hdr[10] = ((payloadLen ushr 16) and 0xFF).toByte()
+    hdr[11] = ((payloadLen ushr 8) and 0xFF).toByte()
+    hdr[12] = (payloadLen and 0xFF).toByte()
+    return hdr
+}
+
 @Throws(IOException::class)
 fun writeControlFrame(
     out: DataOutputStream,
     frameType: Byte,
     ptsUs: Long,
-    payload: ByteArray = ByteArray(0)
+    payload: ByteArray = ByteArray(0),
+    cipher: StreamCipher? = null
 ) {
-    out.writeByte(frameType.toInt())
-    out.writeLong(ptsUs)
-    out.writeInt(payload.size)
-    if (payload.isNotEmpty()) {
-        out.write(payload)
+    if (cipher != null) {
+        val wireLen = payload.size + Crypto.TAG_LEN
+        val header = buildFrameHeader(frameType, ptsUs, wireLen)
+        val encrypted = cipher.encryptTcp(header, payload)
+        out.write(header)
+        out.write(encrypted)
+        out.flush()
+    } else {
+        out.writeByte(frameType.toInt())
+        out.writeLong(ptsUs)
+        out.writeInt(payload.size)
+        if (payload.isNotEmpty()) {
+            out.write(payload)
+        }
+        out.flush()
     }
-    out.flush()
 }
 
 fun encodeTelemetryPayload(
@@ -219,37 +263,62 @@ fun encodeGamepadPayload(
     return buf
 }
 
-class ReusableMediaFrame(initialCapacity: Int = 256 * 1024) {
-    var type: Byte = 0
-    var ptsUs: Long = 0
-    var length: Int = 0
-    var payload: ByteArray = ByteArray(initialCapacity)
+fun encodeMouseMovePayload(dx: Int, dy: Int): ByteArray {
+    val buf = ByteArray(12)
+    val dxC = dx.coerceIn(-32768, 32767)
+    val dyC = dy.coerceIn(-32768, 32767)
+    buf[0] = 1
+    buf[2] = ((dxC ushr 8) and 0xFF).toByte()
+    buf[3] = (dxC and 0xFF).toByte()
+    buf[4] = ((dyC ushr 8) and 0xFF).toByte()
+    buf[5] = (dyC and 0xFF).toByte()
+    return buf
 }
 
-@Throws(IOException::class)
-fun readMediaFrameInto(input: DataInputStream, out: ReusableMediaFrame) {
-    val frameType = input.readByte()
-    val ptsUs = input.readLong()
-    val length = input.readInt()
-    val maxAllowed = if (frameType == Protocol.FRAME_TYPE_AUDIO) {
-        Protocol.MAX_AUDIO_FRAME_SIZE
-    } else {
-        Protocol.MAX_FRAME_SIZE
+fun encodeMouseButtonPayload(button: Int, pressed: Boolean): ByteArray {
+    val buf = ByteArray(12)
+    buf[0] = 2
+    buf[1] = if (pressed) 1 else 0
+    buf[2] = (button and 0xFF).toByte()
+    return buf
+}
+
+fun encodeMouseScrollPayload(dy: Int, dx: Int = 0): ByteArray {
+    val buf = ByteArray(12)
+    val dyC = dy.coerceIn(-32768, 32767)
+    val dxC = dx.coerceIn(-32768, 32767)
+    buf[0] = 3
+    buf[2] = ((dyC ushr 8) and 0xFF).toByte()
+    buf[3] = (dyC and 0xFF).toByte()
+    buf[4] = ((dxC ushr 8) and 0xFF).toByte()
+    buf[5] = (dxC and 0xFF).toByte()
+    return buf
+}
+
+fun encodeKeyEventPayload(linuxKeycode: Int, pressed: Boolean): ByteArray {
+    val buf = ByteArray(12)
+    val kc = linuxKeycode and 0xFFFF
+    buf[0] = 4
+    buf[1] = if (pressed) 1 else 0
+    buf[2] = ((kc ushr 8) and 0xFF).toByte()
+    buf[3] = (kc and 0xFF).toByte()
+    return buf
+}
+
+fun encodeBenchAckPayload(bytesReceived: Long, durationMs: Int, jitterUs: Int): ByteArray {
+    val buf = ByteArray(16)
+    for (i in 0 until 8) {
+        buf[i] = ((bytesReceived ushr ((7 - i) * 8)) and 0xFFL).toByte()
     }
-    if (length < 0 || length > maxAllowed) {
-        throw IOException("Invalid frame length: $length (max $maxAllowed)")
-    }
-    if (length > out.payload.size) {
-        // Grow buffer cleanly to avoid repeated allocations on subsequent large frames
-        val newCap = maxOf(length, out.payload.size * 2).coerceAtMost(Protocol.MAX_FRAME_SIZE)
-        out.payload = ByteArray(newCap)
-    }
-    if (length > 0) {
-        input.readFully(out.payload, 0, length)
-    }
-    out.type = frameType
-    out.ptsUs = ptsUs
-    out.length = length
+    buf[8] = ((durationMs ushr 24) and 0xFF).toByte()
+    buf[9] = ((durationMs ushr 16) and 0xFF).toByte()
+    buf[10] = ((durationMs ushr 8) and 0xFF).toByte()
+    buf[11] = (durationMs and 0xFF).toByte()
+    buf[12] = ((jitterUs ushr 24) and 0xFF).toByte()
+    buf[13] = ((jitterUs ushr 16) and 0xFF).toByte()
+    buf[14] = ((jitterUs ushr 8) and 0xFF).toByte()
+    buf[15] = (jitterUs and 0xFF).toByte()
+    return buf
 }
 
 /**
@@ -308,5 +377,44 @@ fun isH265Keyframe(data: ByteArray, length: Int): Boolean {
     return false
 }
 
-fun isVideoKeyframe(data: ByteArray, length: Int, isHevc: Boolean): Boolean =
-    if (isHevc) isH265Keyframe(data, length) else isH264Keyframe(data, length)
+/**
+ * Checks whether an AV1 OBU temporal unit contains a Sequence Header OBU (type 1),
+ * which precedes every random-access keyframe in AV1 streams.
+ */
+fun isAv1Keyframe(data: ByteArray, length: Int): Boolean {
+    var pos = 0
+    while (pos < length) {
+        val hdr = data[pos].toInt() and 0xFF
+        val obuType = (hdr ushr 3) and 0x0F
+        val hasExtension = (hdr and 0x04) != 0
+        val hasSize = (hdr and 0x02) != 0
+        if (obuType == 1) return true
+        pos++
+        if (hasExtension) {
+            if (pos >= length) break
+            pos++
+        }
+        if (hasSize) {
+            var obuSize = 0L
+            var shift = 0
+            while (pos < length && shift < 56) {
+                val b = data[pos++].toInt() and 0xFF
+                obuSize = obuSize or ((b and 0x7F).toLong() shl shift)
+                if ((b and 0x80) == 0) break
+                shift += 7
+            }
+            if (obuSize < 0 || pos + obuSize > length) break
+            pos += obuSize.toInt()
+        } else {
+            break
+        }
+    }
+    return false
+}
+
+fun isVideoKeyframe(data: ByteArray, length: Int, videoCodec: String): Boolean = when {
+    videoCodec.equals("av1", ignoreCase = true) -> isAv1Keyframe(data, length)
+    videoCodec.equals("h265", ignoreCase = true) || videoCodec.equals("hevc", ignoreCase = true) ->
+        isH265Keyframe(data, length)
+    else -> isH264Keyframe(data, length)
+}

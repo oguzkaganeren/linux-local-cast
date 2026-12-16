@@ -1,13 +1,22 @@
 <resources>
     <string name="app_name">LocalCast TV</string>
     <string name="waiting_title">Yayına Hazır</string>
-    <string name="waiting_subtitle">Bilgisayarınızdan LocalCast uygulamasını açıp bu TV\'yi seçin.</string>
-    <string name="hint_back">Çıkmak için GERİ • Performans HUD için OK/INFO tuşuna basın.</string>
+    <string name="waiting_subtitle">Bilgisayarınızdan LocalCast uygulamasını açıp bu cihazı seçin.</string>
+    <string name="hint_back">GERİ ile çık • OK/INFO ile HUD • MENU veya dokunarak hızlı ayarlar.</string>
     <string name="no_network">Ağ bulunamadı</string>
     <string name="pin_toggle_off">PIN Koruması: KAPALI</string>
     <string name="pin_toggle_on">PIN Koruması: AÇIK</string>
     <string name="pin_clear_trusted">Cihazları Sıfırla</string>
     <string name="pin_code_format">PIN: %1$s</string>
+    <string name="rename_device">Adı Değiştir</string>
+    <string name="rename_dialog_title">Cihaz Adı</string>
+    <string name="rename_save">Kaydet</string>
+    <string name="rename_cancel">İptal</string>
+    <string name="scale_fit">Ölçek: Sığdır</string>
+    <string name="scale_fill">Ölçek: Doldur</string>
+    <string name="scale_stretch">Ölçek: Tam Ekran</string>
+    <string name="menu_hud">HUD</string>
+    <string name="menu_stop">Durdur</string>
     <string name="download_pc_title">Bilgisayar Uygulaması</string>
     <string name="download_pc_hint">Linux için LocalCast\'i indirmek üzere QR kodu okutun</string>
     <string name="download_pc_qr_desc">LocalCast Linux indirme sayfası için QR kod</string>

@@ -10,6 +10,8 @@ pub struct CastTarget {
     pub ip: String,
     pub port: u16,
     pub name: String,
+    pub supports_av1: bool,
+    pub supports_hdr10: bool,
     pub supports_h265: bool,
     pub supports_h265_10bit: bool,
     pub supports_opus: bool,
@@ -32,12 +34,16 @@ pub struct TraySnapshot {
     pub transport: TransportChoice,
     pub audio_codec: AudioCodecChoice,
     pub color_10bit: bool,
+    pub hdr10: bool,
+    pub encrypt: bool,
+    pub virtual_display: bool,
     pub adaptive_bitrate: bool,
     pub audio_enabled: bool,
     pub remember_screen: bool,
     pub mute_pc_while_casting: bool,
     pub auto_reconnect: bool,
     pub gamepad_enabled: bool,
+    pub remote_input_enabled: bool,
     pub diag_log: bool,
 }
 
@@ -58,10 +64,14 @@ pub enum TrayCommand {
     SetTransport(TransportChoice),
     SetAudioCodec(AudioCodecChoice),
     ToggleColor10Bit,
+    ToggleHdr10,
+    ToggleEncrypt,
+    ToggleVirtualDisplay,
     ToggleRememberScreen,
     ToggleMutePcSpeakers,
     ToggleAutoReconnect,
     ToggleGamepad,
+    ToggleRemoteInput,
     ToggleDiagLog,
     ToggleAdaptiveBitrate,
     ToggleAudio,
@@ -287,7 +297,7 @@ impl Tray for LocalCastTray {
         let res_selected = resolutions
             .iter()
             .position(|&r| r == self.state.resolution)
-            .unwrap_or(1);
+            .unwrap_or(2);
         items.push(
             SubMenu {
                 label: format!("{} ({})", t.resolution, self.state.resolution.short_label()),
@@ -425,6 +435,7 @@ impl Tray for LocalCastTray {
 
         let codecs = [
             (CodecChoice::Auto, t.codec_auto),
+            (CodecChoice::Av1, "AV1"),
             (CodecChoice::H265, "H.265"),
             (CodecChoice::H264, "H.264"),
         ];
@@ -554,6 +565,45 @@ impl Tray for LocalCastTray {
 
         items.push(
             CheckmarkItem {
+                label: t.hdr10.into(),
+                checked: self.state.hdr10,
+                enabled: !is_streaming,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleHdr10);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            CheckmarkItem {
+                label: t.encrypt_stream.into(),
+                checked: self.state.encrypt,
+                enabled: !is_streaming,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleEncrypt);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            CheckmarkItem {
+                label: t.virtual_display.into(),
+                checked: self.state.virtual_display,
+                enabled: !is_streaming,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleVirtualDisplay);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            CheckmarkItem {
                 label: t.remember_screen.into(),
                 checked: self.state.remember_screen,
                 enabled: !is_streaming,
@@ -598,6 +648,19 @@ impl Tray for LocalCastTray {
                 enabled: !is_streaming,
                 activate: Box::new(|this: &mut Self| {
                     this.send(TrayCommand::ToggleGamepad);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            CheckmarkItem {
+                label: t.remote_input.into(),
+                checked: self.state.remote_input_enabled,
+                enabled: !is_streaming,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleRemoteInput);
                 }),
                 ..Default::default()
             }

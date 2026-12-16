@@ -1,124 +1,75 @@
-# LocalCast — Zero-Internet Local Network Screen Mirroring (Linux → Android TV)
+# LocalCast — Zero-Internet Local Network Screen Mirroring (Linux → Android TV / Tablet / Phone)
 
-**LocalCast** is an open-source, LocalSend-inspired screen mirroring tool for mirroring your **Linux (CachyOS / Arch — Wayland/PipeWire)** desktop and system audio to an **Android TV** over your local Wi-Fi or Ethernet network — **without internet, accounts, or cloud servers**.
+**LocalCast** is an open-source, LocalSend-inspired screen mirroring tool for streaming your **Linux (CachyOS / Arch — Wayland/PipeWire)** desktop and system audio to an **Android TV, Android tablet, or phone** over your local Wi-Fi or Ethernet network — **without internet, accounts, or cloud servers**.
 
 ## Features
 
 - **100% Local & Offline**: Works over Wi-Fi or Ethernet LAN with zero internet dependency.
-- **LocalSend-Style Auto-Discovery**: Open LocalCast TV on your Android TV and it automatically appears in the Linux app for one-click mirroring (with manual IP fallback).
-- **Modern Wayland + PipeWire Support**: Uses `xdg-desktop-portal` (`ashpd`) for native monitor/window selection on KDE Plasma, GNOME, Hyprland, and other Wayland compositors.
-- **Hardware-Accelerated Video**:
-  - **Linux Sender**: Automatically selects the best available GStreamer H.264 encoder: **NVIDIA NVENC (`nvh264enc`) → Intel/AMD VA-API (`vah264enc`) → CPU (`x264enc`)**.
-  - **Android TV Receiver**: Decodes H.264 directly on hardware `MediaCodec` (`KEY_LOW_LATENCY`) straight to a fullscreen `SurfaceView`.
-- **Video + System Audio**: Streams 48 kHz stereo PCM audio (`AudioTrack` low-latency mode) alongside video with zero audio codec latency.
-- **Built-In Network APK Installer (ADB)**: Automatically scans your local network for Android TVs with ADB debugging enabled (with manual IP fallback) and installs + launches LocalCast TV directly from the Linux GUI — no USB stick required.
-- **GPU-Accelerated Desktop UI (`GPUI`) & Multi-Language**: Built with Zed's `gpui` framework with instant language switching (**EN / TR / DE**).
+- **LocalSend-Style Auto-Discovery + Version Detection**: Open LocalCast on your Android TV / tablet / phone and it appears automatically in the Linux app for one-click mirroring, custom device naming, and one-click ADB updates when a newer APK is available.
+- **Modern Wayland + PipeWire + Virtual Display Support**: Uses `xdg-desktop-portal` (`ashpd`) with 1-click **Remember Screen** (`restore_token`) and optional **Virtual Display** (`SourceType::Virtual` on KDE Plasma / GNOME and `hyprctl` headless output on Hyprland).
+- **Hardware-Accelerated Video (AV1 / H.265 10-bit / HDR10 / H.264)**:
+  - **Linux Sender**: GPU zero-copy preprocessing (`GLMemory` / `VAMemory`) with automatic hardware encoder selection: **NVIDIA NVENC (`nvav1enc` / `nvh265enc` / `nvh264enc`) → AMD/Intel VA-API (`vaav1enc` / `vah265enc` / `vah264enc`) → CPU (`x264enc`)**, plus **Native** monitor resolution, 10-bit color, **HDR10 (BT.2020 PQ)** passthrough, and **Adaptive Bitrate (ABR)**.
+  - **Android Receiver**: Decodes AV1/HEVC/H.264 directly on hardware `MediaCodec` (`KEY_LOW_LATENCY`) straight to a fullscreen `SurfaceView` with adaptive jitter buffering, **Fit / Fill / Stretch** scaling, and an in-stream quick menu (`MENU` key on TV remote or tap on touch screens).
+- **Low-Latency Transport (UDP+FEC & TCP) + Optional LAN Encryption**:
+  - Choose between **UDP + burst-resistant interleaved XOR FEC** (recovers up to 4+ consecutive Wi-Fi drops with zero RTT delay) or **TCP**.
+  - Optional **PIN Pairing** and **ChaCha20-Poly1305 AEAD** authenticated encryption for shared Wi-Fi networks.
+- **Smart System Audio (Opus / PCM) + A/V Sync**:
+  - Streams 48 kHz stereo **Opus** (10 ms low-latency frames) or uncompressed **PCM** with automatic A/V lip-sync and live `±150 ms` delay fine-tuning on the TV.
+  - Supports **Auto-Mute PC Speakers** while casting, **Per-App Audio Isolation** (with live `pactl subscribe` tracking for newly launched streams), and automatic crash recovery for orphaned virtual sinks.
+- **4-Player Couch Co-Op Gamepads (+ Rumble) & Remote Mouse/Keyboard**:
+  - Forwards up to **4 simultaneous Bluetooth gamepads** from Android TV to Linux `/dev/uinput` virtual Xbox 360 controllers — including **Force Feedback rumble** back to the controllers.
+  - Forwards connected USB/Bluetooth **mouse & keyboard** input to Linux `/dev/uinput`.
+- **LAN Speed & Jitter Benchmark + Quick Presets**:
+  - Built-in 2-second **LAN Test** measures real RTT, jitter, and throughput to recommend ideal bitrate and transport.
+  - One-click presets: **Game 1080p60**, **Cinema 4K 10-bit**, and **Low Wi-Fi**.
+- **System Tray, Single Instance, Autostart & CLI Automation**:
+  - GPU-accelerated `GPUI` desktop UI (**EN / TR / DE**), background system tray with live controls, optional **Start Minimized on Login**, single-instance IPC, and CLI flags (`--minimized`, `--cast <IP_OR_NAME>`, `--stop`, `--quit`).
+- **Built-In Network APK Installer (ADB)**: Scans your LAN for Android TVs on ADB port 5555 and installs + launches LocalCast TV directly from the Linux GUI.
 
 ---
 
 ## Repository Layout
 
-- `linux-sender/` — Rust + `gpui` + `ashpd` (Wayland Portal) + `GStreamer` desktop sender app (includes a built-in `--test-receiver` simulator, LAN ADB TV scanner, and multi-language UI).
-- `android-tv/` — Native Kotlin + `MediaCodec` + `AudioTrack` Android TV receiver app.
+- `linux-sender/` — Rust + `gpui` + `ashpd` (Wayland Portal) + `GStreamer` desktop sender app (includes `--test-receiver` simulator, LAN benchmark, virtual display, `/dev/uinput` multi-gamepad/rumble/mouse/keyboard, ChaCha20-Poly1305 AEAD, and ADB installer).
+- `android-tv/` — Native Kotlin + `MediaCodec` + `AudioTrack` receiver app for Android TV, tablets, and phones.
 - `packaging/arch/` — Arch Linux / CachyOS `PKGBUILD` and `.desktop` launcher.
-- `PROTOCOL.md` — Wire protocol specification (UDP `53318` discovery + TCP `53320` framed H.264/PCM stream).
+- `PROTOCOL.md` — Wire protocol specification (UDP `53318` discovery, TCP `53320` framed stream, UDP `53321` interleaved FEC, AEAD encryption, feedback/gamepad/input/rumble/benchmark frames).
 
 ---
 
 ## 1. Linux (CachyOS / Arch) Installation & Build
 
 ### Option A: Install from AUR (Recommended)
-LocalCast is available on the AUR as [`localcast-bin`](https://aur.archlinux.org/packages/localcast-bin) (pre-built binary with all required GStreamer/PipeWire dependencies):
-
 ```bash
 yay -S localcast-bin
 # or
 paru -S localcast-bin
 ```
 
-*(Optional: install `android-tools` if you want one-click ADB APK installation to your Android TV: `sudo pacman -S android-tools`.)*
+*(Optional: install `android-tools` for one-click ADB APK installation, and add your user to the `input` group for `/dev/uinput` gamepad/remote input: `sudo usermod -aG input $USER`.)*
 
 ### Option B: Build from Source
 
-#### Dependencies
-Most packages are already installed on CachyOS. To install any missing dependencies (including `android-tools` if you want one-click ADB APK installation):
 ```bash
 sudo pacman -S rust gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-plugin-pipewire xdg-desktop-portal android-tools
-```
-
-#### Build & Run
-```bash
 cd linux-sender
 cargo build --release
 ./target/release/localcast
 ```
 
-#### Optional: Install Locally via `PKGBUILD`
+### CLI Options
 ```bash
-cd packaging/arch
-makepkg -si
+localcast --minimized              # Start hidden in the system tray
+localcast --cast "Living Room TV"  # Auto-cast by TV name or IP (works via running instance too)
+localcast --stop                   # Stop active cast on running instance
+localcast --test-receiver          # Run local PC receiver simulator (add --no-play for counters only)
 ```
 
 ---
 
-## 2. Testing Locally Without an Android TV
+## 2. Installing the Android Receiver Over the Local Network (ADB)
 
-The Linux binary includes a built-in receiver simulator (`--test-receiver`) that mimics the Android TV app on your PC:
-
-1. Start the local test receiver in Terminal 1:
-   ```bash
-   ./linux-sender/target/release/localcast --test-receiver
-   ```
-2. Launch the Linux sender GUI in Terminal 2:
-   ```bash
-   ./linux-sender/target/release/localcast
-   ```
-3. **LocalCast Test TV (PC)** will appear automatically. Click **Cast** and choose a monitor or window in your Wayland portal dialog.
-
----
-
-## 3. Installing the Android TV Receiver Over the Local Network (No USB Needed)
-
-You can sideload the LocalCast TV APK directly from your Linux PC over Wi-Fi/Ethernet using Android TV's built-in ADB debugging.
-
-### Step A: Build the APK
-Open `android-tv/` in **Android Studio** and run **Build → Build Bundle(s) / APK(s) → Build APK(s)**, or build from the command line (requires JDK 17 + Android SDK):
-```bash
-cd android-tv
-gradle assembleDebug
-```
-The generated APK will be at:
-`android-tv/app/build/outputs/apk/debug/app-debug.apk`
-
-### Step B: Enable Developer Options & Debugging on Android TV
-1. On your Android TV, go to **Settings → Device Preferences → About** (or **System → About**).
-2. Scroll down to **Android TV OS build** and press **OK/Select 7 times** until you see *"You are now a developer!"*.
-3. Go back to **Settings → Device Preferences → Developer options** (or **System → Developer options**).
-4. Turn on **USB debugging** (and **Network debugging** / **Wireless debugging** if shown on your TV model).
-5. Note your TV's local IP address under **Settings → Network & Internet → (your Wi-Fi/Ethernet connection)** (e.g. `192.168.1.50`).
-
-### Step C: Install Over the Network (Option 1 — Directly Inside LocalCast GUI)
-1. Make sure `android-tools` (`adb`) is installed on your Linux PC (`sudo pacman -S android-tools`).
-2. Open **LocalCast** on Linux and expand **"Install TV App over Network (ADB)"**.
-3. Enter your TV's IP address and the path to the APK, then click **Install to TV (ADB)**.
-4. On your TV screen, accept the **"Allow USB debugging?"** prompt when it pops up.
-5. LocalCast will install the APK and automatically launch **LocalCast TV** on your television — it will appear in the device list within seconds!
-
-### Step C: Install Over the Network (Option 2 — Command Line)
-```bash
-adb connect <TV_IP>:5555
-# Accept the authorization prompt on your TV screen
-adb install -r android-tv/app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.localcast.tv/.MainActivity
-```
-
-*(Alternatively, you can also transfer the APK to your TV using **LocalSend** or a USB drive and install it with any Android TV file manager.)*
-
----
-
-## 4. Daily Usage
-
-1. Open **LocalCast TV** on your Android TV (it displays its name and IP and broadcasts its presence on the LAN).
-2. Open **LocalCast** on your Linux PC — your TV appears automatically.
-3. Choose resolution, FPS, bitrate, encoder, and system audio toggle, then click **Cast**.
-4. To stop mirroring, click **Stop** on Linux or press the **BACK** button on your Android TV remote.
+1. Build the APK (`cd android-tv && gradle assembleRelease` or `gradle assembleDebug`) or download it from GitHub Releases.
+2. On Android TV, enable **Developer Options → USB / Network Debugging**.
+3. Open **LocalCast** on Linux, click **Scan ADB TVs** (or enter your TV IP), select the APK, and click **Install & Launch on TV**.
+4. *(On Android tablets/phones, simply install the APK directly and use touch gestures: tap for quick controls, double-tap to cycle scaling.)*

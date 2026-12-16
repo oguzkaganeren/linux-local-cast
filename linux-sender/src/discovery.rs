@@ -20,10 +20,21 @@ pub struct DiscoveredDevice {
     pub codecs: Vec<String>,
     pub audio_codecs: Vec<String>,
     pub pin_required: bool,
+    pub app_version: String,
     pub last_seen: Instant,
 }
 
 impl DiscoveredDevice {
+    pub fn supports_av1(&self) -> bool {
+        self.codecs
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("av1") || c.eq_ignore_ascii_case("av01"))
+    }
+
+    pub fn supports_hdr10(&self) -> bool {
+        self.codecs.iter().any(|c| c.eq_ignore_ascii_case("hdr10"))
+    }
+
     pub fn supports_h265(&self) -> bool {
         self.codecs
             .iter()
@@ -41,6 +52,32 @@ impl DiscoveredDevice {
             .iter()
             .any(|c| c.eq_ignore_ascii_case("opus"))
     }
+
+    pub fn needs_update(&self, local_version: &str) -> bool {
+        let remote = self.app_version.trim();
+        if remote.is_empty() {
+            return false;
+        }
+        parse_semver(remote)
+            .zip(parse_semver(local_version))
+            .map(|(r, l)| r < l)
+            .unwrap_or(false)
+    }
+}
+
+fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
+    let clean = s.trim().trim_start_matches('v');
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch_raw = parts.next().unwrap_or("0");
+    let patch = patch_raw
+        .split('-')
+        .next()
+        .unwrap_or("0")
+        .parse()
+        .ok()?;
+    Some((major, minor, patch))
 }
 
 pub struct DiscoveryManager {
@@ -180,6 +217,7 @@ fn spawn_receiver_loop(
                                     codecs: beacon.codecs,
                                     audio_codecs: beacon.audio_codecs,
                                     pin_required: beacon.pin_required,
+                                    app_version: beacon.app_version,
                                     last_seen: Instant::now(),
                                 };
                                 if let Ok(mut map) = devices.lock() {
@@ -317,9 +355,10 @@ mod tests {
                 stream_port: STREAM_PORT,
                 width: 1920,
                 height: 1080,
-                codecs: vec!["h264".to_string(), "h265".to_string(), "h265_10bit".to_string()],
+                codecs: vec!["h264".to_string(), "h265".to_string(), "h265_10bit".to_string(), "av1".to_string()],
                 audio_codecs: vec!["pcm_s16le".to_string(), "opus".to_string()],
                 pin_required: false,
+                app_version: "1.0.3".to_string(),
             };
             let reply = serde_json::to_vec(&beacon).unwrap();
             if let Ok((len, src)) = rx_sock.recv_from(&mut buf) {

@@ -1,6 +1,8 @@
+use crate::crypto::{decode_hex, derive_session_key, generate_random_nonce_hex, StreamCipher};
 use crate::protocol::{
-    read_bounded_line, read_frame, write_frame, DiscoveryProbe, HandshakeReply, ReceiverBeacon,
-    ReceiverTelemetry, StartHandshake, DISCOVERY_PORT, FRAME_TYPE_AUDIO, FRAME_TYPE_PING,
+    read_bounded_line, read_frame_maybe_encrypted, write_frame_maybe_encrypted, BenchAckPacket,
+    DiscoveryProbe, HandshakeReply, ReceiverBeacon, ReceiverTelemetry, StartHandshake,
+    DISCOVERY_PORT, FRAME_TYPE_AUDIO, FRAME_TYPE_BENCH, FRAME_TYPE_BENCH_ACK, FRAME_TYPE_PING,
     FRAME_TYPE_PONG, FRAME_TYPE_STATS, FRAME_TYPE_STOP, FRAME_TYPE_VIDEO, MAX_HANDSHAKE_LINE_SIZE,
     MULTICAST_ADDR, PROTOCOL_VERSION, STREAM_PORT, UDP_VIDEO_PORT,
 };
@@ -88,9 +90,12 @@ fn run_udp_beacon() -> Result<()> {
             "h264".to_string(),
             "h265".to_string(),
             "h265_10bit".to_string(),
+            "hdr10".to_string(),
+            "av1".to_string(),
         ],
         audio_codecs: vec!["pcm_s16le".to_string(), "opus".to_string()],
         pin_required: false,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let beacon_bytes = serde_json::to_vec(&beacon)?;
     let bcast = SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT);
@@ -145,6 +150,77 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
         hs.low_latency
     );
 
+    if hs.benchmark {
+        let reply = HandshakeReply {
+            msg_type: "ok".to_string(),
+            reason: None,
+            udp_port: None,
+            encrypted: false,
+            enc_nonce: None,
+        };
+        writer.write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes())?;
+        writer.flush()?;
+
+        let mut bench_start: Option<Instant> = None;
+        let mut bench_bytes = 0u64;
+        loop {
+            match read_frame_maybe_encrypted(&mut reader, None) {
+                Ok((FRAME_TYPE_PING, pts_us, _)) => {
+                    let _ = write_frame_maybe_encrypted(&mut writer, FRAME_TYPE_PONG, pts_us, &[], None);
+                    let _ = writer.flush();
+                }
+                Ok((FRAME_TYPE_BENCH, _, payload)) => {
+                    if bench_start.is_none() {
+                        bench_start = Some(Instant::now());
+                    }
+                    bench_bytes += payload.len() as u64;
+                }
+                Ok((FRAME_TYPE_STOP, _, _)) => {
+                    let dur_ms = bench_start
+                        .map(|t| t.elapsed().as_millis() as u32)
+                        .unwrap_or(1)
+                        .max(1);
+                    let ack = BenchAckPacket {
+                        bytes_received: bench_bytes,
+                        duration_ms: dur_ms,
+                        jitter_us: 0,
+                    };
+                    let _ = write_frame_maybe_encrypted(
+                        &mut writer,
+                        FRAME_TYPE_BENCH_ACK,
+                        0,
+                        &ack.encode(),
+                        None,
+                    );
+                    let _ = writer.flush();
+                    break;
+                }
+                _ => break,
+            }
+        }
+        return Ok(());
+    }
+
+    let (session_key, server_nonce_hex) = if hs.encrypt {
+        let s_nonce_hex = generate_random_nonce_hex();
+        let c_nonce = hs
+            .enc_nonce
+            .as_deref()
+            .and_then(decode_hex)
+            .unwrap_or_default();
+        let s_nonce = decode_hex(&s_nonce_hex).unwrap_or_default();
+        let secret = hs
+            .pin
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or(hs.sender_id.as_str());
+        (Some(derive_session_key(secret, &c_nonce, &s_nonce)), Some(s_nonce_hex))
+    } else {
+        (None, None)
+    };
+    let mut rx_cipher = session_key.map(StreamCipher::for_receiver);
+    let mut tx_cipher = session_key.map(StreamCipher::for_receiver);
+
     let udp_sock = if hs.transport.eq_ignore_ascii_case("udp") {
         UdpSocket::bind(("0.0.0.0", UDP_VIDEO_PORT))
             .or_else(|_| UdpSocket::bind(("0.0.0.0", 0)))
@@ -158,6 +234,8 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
         msg_type: "ok".to_string(),
         reason: None,
         udp_port,
+        encrypted: session_key.is_some(),
+        enc_nonce: server_nonce_hex,
     };
     writer.write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes())?;
     writer.flush()?;
@@ -165,10 +243,14 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
     // Optional local GStreamer player
     let mut pipeline_opt: Option<(gst::Pipeline, gst_app::AppSrc, Option<gst_app::AppSrc>)> = None;
     if play_media {
+        let is_av1 = hs.video_codec.eq_ignore_ascii_case("av1");
         let is_hevc = hs.video_codec.eq_ignore_ascii_case("h265")
             || hs.video_codec.eq_ignore_ascii_case("hevc");
         let is_opus = hs.audio_format.eq_ignore_ascii_case("opus");
-        let video_pipe = if is_hevc {
+        let video_pipe = if is_av1 {
+            "appsrc name=vsrc is-live=true format=time caps=video/x-av1,stream-format=obu-stream,alignment=tu ! \
+             av1parse ! avdec_av1 ! videoconvert ! autovideosink sync=false"
+        } else if is_hevc {
             "appsrc name=vsrc is-live=true format=time caps=video/x-h265,stream-format=byte-stream,alignment=au ! \
              h265parse ! avdec_h265 ! videoconvert ! autovideosink sync=false"
         } else {
@@ -210,7 +292,7 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
         let vc = v_count.clone();
         let vsrc_opt = pipeline_opt.as_ref().map(|(_, vsrc, _)| vsrc.clone());
         thread::spawn(move || {
-            let mut reassembler = UdpFecReassembler::new();
+            let mut reassembler = UdpFecReassembler::new(session_key);
             let mut buf = [0u8; 2048];
             while !stop.load(Ordering::SeqCst) {
                 match sock.recv_from(&mut buf) {
@@ -251,10 +333,16 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
                 dropped_frames: 0,
                 queue_depth: 0,
             };
-            let _ = write_frame(&mut writer, FRAME_TYPE_STATS, 0, &tel.encode());
+            let _ = write_frame_maybe_encrypted(
+                &mut writer,
+                FRAME_TYPE_STATS,
+                0,
+                &tel.encode(),
+                tx_cipher.as_mut(),
+            );
             let _ = writer.flush();
         }
-        match read_frame(&mut reader) {
+        match read_frame_maybe_encrypted(&mut reader, rx_cipher.as_mut()) {
             Ok((ftype, pts_us, payload)) => match ftype {
                 FRAME_TYPE_VIDEO => {
                     let c = v_count.fetch_add(1, Ordering::Relaxed) + 1;
@@ -281,7 +369,13 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
                 }
                 FRAME_TYPE_PING => {
                     if hs.feedback {
-                        let _ = write_frame(&mut writer, FRAME_TYPE_PONG, pts_us, &[]);
+                        let _ = write_frame_maybe_encrypted(
+                            &mut writer,
+                            FRAME_TYPE_PONG,
+                            pts_us,
+                            &[],
+                            tx_cipher.as_mut(),
+                        );
                         let _ = writer.flush();
                     }
                 }

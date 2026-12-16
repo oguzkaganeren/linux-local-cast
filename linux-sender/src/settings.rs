@@ -90,6 +90,22 @@ fn default_color_10bit() -> bool {
     false
 }
 
+fn default_hdr10() -> bool {
+    false
+}
+
+fn default_encrypt() -> bool {
+    false
+}
+
+fn default_virtual_display() -> bool {
+    false
+}
+
+fn default_remote_input_enabled() -> bool {
+    true
+}
+
 fn default_remember_screen() -> bool {
     true
 }
@@ -143,6 +159,12 @@ pub struct AppSettings {
     pub audio_codec: AudioCodecChoice,
     #[serde(default = "default_color_10bit")]
     pub color_10bit: bool,
+    #[serde(default = "default_hdr10")]
+    pub hdr10: bool,
+    #[serde(default = "default_encrypt")]
+    pub encrypt: bool,
+    #[serde(default = "default_virtual_display")]
+    pub virtual_display: bool,
     #[serde(default = "default_adaptive_bitrate")]
     pub adaptive_bitrate: bool,
     #[serde(default = "default_remember_screen")]
@@ -157,6 +179,8 @@ pub struct AppSettings {
     pub audio_app_filter: String,
     #[serde(default = "default_gamepad_enabled")]
     pub gamepad_enabled: bool,
+    #[serde(default = "default_remote_input_enabled")]
+    pub remote_input_enabled: bool,
     #[serde(default = "default_diag_log")]
     pub diag_log: bool,
     #[serde(default)]
@@ -183,6 +207,9 @@ impl Default for AppSettings {
             transport: default_transport(),
             audio_codec: default_audio_codec(),
             color_10bit: default_color_10bit(),
+            hdr10: default_hdr10(),
+            encrypt: default_encrypt(),
+            virtual_display: default_virtual_display(),
             adaptive_bitrate: default_adaptive_bitrate(),
             remember_screen: default_remember_screen(),
             portal_restore_token: None,
@@ -190,6 +217,7 @@ impl Default for AppSettings {
             mute_pc_while_casting: default_mute_pc_while_casting(),
             audio_app_filter: String::new(),
             gamepad_enabled: default_gamepad_enabled(),
+            remote_input_enabled: default_remote_input_enabled(),
             diag_log: default_diag_log(),
             client_id: String::new(),
             manual_ip: String::new(),
@@ -332,6 +360,9 @@ mod tests {
             transport: TransportChoice::Tcp,
             audio_codec: AudioCodecChoice::Opus,
             color_10bit: true,
+            hdr10: true,
+            encrypt: true,
+            virtual_display: true,
             adaptive_bitrate: false,
             remember_screen: true,
             portal_restore_token: Some("tok-123".to_string()),
@@ -339,6 +370,7 @@ mod tests {
             mute_pc_while_casting: true,
             audio_app_filter: "Counter-Strike 2".to_string(),
             gamepad_enabled: false,
+            remote_input_enabled: false,
             diag_log: true,
             client_id: "lc-test-id".to_string(),
             manual_ip: "192.168.1.42".to_string(),

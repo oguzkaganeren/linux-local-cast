@@ -1,16 +1,25 @@
 use crate::protocol::{
-    GamepadStatePacket, GP_BTN_A, GP_BTN_B, GP_BTN_BACK, GP_BTN_GUIDE, GP_BTN_LB, GP_BTN_LS,
-    GP_BTN_RB, GP_BTN_RS, GP_BTN_START, GP_BTN_X, GP_BTN_Y, GP_DPAD_DOWN, GP_DPAD_LEFT,
+    GamepadStatePacket, RumblePacket, GP_BTN_A, GP_BTN_B, GP_BTN_BACK, GP_BTN_GUIDE, GP_BTN_LB,
+    GP_BTN_LS, GP_BTN_RB, GP_BTN_RS, GP_BTN_START, GP_BTN_X, GP_BTN_Y, GP_DPAD_DOWN, GP_DPAD_LEFT,
     GP_DPAD_RIGHT, GP_DPAD_UP,
 };
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+
+pub const MAX_GAMEPADS: usize = 4;
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
+const EV_FF: u16 = 0x15;
+const EV_UINPUT: u16 = 0x0101;
 const SYN_REPORT: u16 = 0x00;
+
+const UI_FF_UPLOAD: u16 = 1;
+const UI_FF_ERASE: u16 = 2;
+const FF_RUMBLE: u16 = 0x50;
 
 const BUS_USB: u16 = 0x03;
 
@@ -43,6 +52,11 @@ const UI_ABS_SETUP: libc::c_ulong = 0x401c5504;
 const UI_SET_EVBIT: libc::c_ulong = 0x40045564;
 const UI_SET_KEYBIT: libc::c_ulong = 0x40045565;
 const UI_SET_ABSBIT: libc::c_ulong = 0x40045567;
+const UI_SET_FFBIT: libc::c_ulong = 0x4004556b;
+const UI_BEGIN_FF_UPLOAD: libc::c_ulong = 0xc06855c8;
+const UI_END_FF_UPLOAD: libc::c_ulong = 0x406855c9;
+const UI_BEGIN_FF_ERASE: libc::c_ulong = 0xc00c55ca;
+const UI_END_FF_ERASE: libc::c_ulong = 0x400c55cb;
 
 #[repr(C)]
 struct InputId {
@@ -76,6 +90,7 @@ struct UinputAbsSetup {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct InputEvent {
     time: libc::timeval,
     type_: u16,
@@ -83,17 +98,104 @@ struct InputEvent {
     value: i32,
 }
 
-/// Virtual Linux `/dev/uinput` Xbox 360 gamepad driven by Android TV Bluetooth controller events.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FfTrigger {
+    button: u16,
+    interval: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FfReplay {
+    length: u16,
+    delay: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FfEffect {
+    type_: u16,
+    id: i16,
+    direction: u16,
+    trigger: FfTrigger,
+    replay: FfReplay,
+    _pad: u16,
+    // Union payload (32 bytes on x86_64; for FF_RUMBLE: strong_magnitude u16, weak_magnitude u16)
+    u: [u8; 32],
+}
+
+impl Default for FfEffect {
+    fn default() -> Self {
+        Self {
+            type_: 0,
+            id: 0,
+            direction: 0,
+            trigger: FfTrigger {
+                button: 0,
+                interval: 0,
+            },
+            replay: FfReplay {
+                length: 0,
+                delay: 0,
+            },
+            _pad: 0,
+            u: [0u8; 32],
+        }
+    }
+}
+
+#[repr(C)]
+struct UinputFfUpload {
+    request_id: u32,
+    retval: i32,
+    effect: FfEffect,
+    old: FfEffect,
+}
+
+#[repr(C)]
+struct UinputFfErase {
+    request_id: u32,
+    retval: i32,
+    effect_id: u32,
+}
+
+#[derive(Clone, Copy)]
+struct StoredRumbleEffect {
+    strong: u16,
+    weak: u16,
+    length_ms: u16,
+}
+
+/// Checks whether `/dev/uinput` is accessible for virtual gamepads & remote mouse/keyboard.
+pub fn check_uinput_access() -> Result<(), String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        return Err("uinput is only supported on Linux".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match OpenOptions::new().read(true).write(true).open("/dev/uinput") {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Virtual Linux `/dev/uinput` Xbox 360 gamepad with Force Feedback (rumble) support.
 /// Recognized natively by Steam, Proton, SDL2/SDL3, and Linux games.
 pub struct VirtualGamepad {
+    pad_id: u8,
     file: File,
     prev: GamepadStatePacket,
+    effects: HashMap<i16, StoredRumbleEffect>,
 }
 
 impl VirtualGamepad {
-    pub fn create() -> io::Result<Self> {
+    pub fn create(pad_id: u8) -> io::Result<Self> {
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = pad_id;
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "uinput virtual gamepad is only supported on Linux",
@@ -102,7 +204,12 @@ impl VirtualGamepad {
 
         #[cfg(target_os = "linux")]
         {
-            let file = OpenOptions::new().write(true).open("/dev/uinput")?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open("/dev/uinput")?;
             let fd = file.as_raw_fd();
 
             let ioctl_int = |req: libc::c_ulong, val: u16| -> io::Result<()> {
@@ -116,6 +223,8 @@ impl VirtualGamepad {
 
             ioctl_int(UI_SET_EVBIT, EV_KEY)?;
             ioctl_int(UI_SET_EVBIT, EV_ABS)?;
+            ioctl_int(UI_SET_EVBIT, EV_FF)?;
+            ioctl_int(UI_SET_FFBIT, FF_RUMBLE)?;
 
             for btn in [
                 BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR, BTN_SELECT, BTN_START,
@@ -155,8 +264,10 @@ impl VirtualGamepad {
             }
 
             let mut name = [0u8; 80];
-            let label = b"LocalCast Virtual Xbox 360 Pad";
-            name[..label.len()].copy_from_slice(label);
+            let label_str = format!("LocalCast Virtual Xbox 360 Pad #{}", pad_id + 1);
+            let label = label_str.as_bytes();
+            let copy_len = label.len().min(79);
+            name[..copy_len].copy_from_slice(&label[..copy_len]);
             let setup = UinputSetup {
                 id: InputId {
                     bustype: BUS_USB,
@@ -165,7 +276,7 @@ impl VirtualGamepad {
                     version: 0x0110,
                 },
                 name,
-                ff_effects_max: 0,
+                ff_effects_max: 4,
             };
 
             let rc = unsafe { libc::ioctl(fd, UI_DEV_SETUP, &setup) };
@@ -177,10 +288,18 @@ impl VirtualGamepad {
                 return Err(io::Error::last_os_error());
             }
 
-            log::info!("Created Linux /dev/uinput virtual Xbox 360 gamepad");
+            log::info!(
+                "Created Linux /dev/uinput virtual Xbox 360 gamepad #{} (rumble enabled)",
+                pad_id + 1
+            );
             Ok(Self {
+                pad_id,
                 file,
-                prev: GamepadStatePacket::default(),
+                prev: GamepadStatePacket {
+                    pad_id,
+                    ..Default::default()
+                },
+                effects: HashMap::new(),
             })
         }
     }
@@ -266,16 +385,155 @@ impl VirtualGamepad {
         self.prev = state;
         Ok(())
     }
+
+    /// Non-blocking poll for Linux game Force Feedback (rumble) requests on `/dev/uinput`.
+    pub fn poll_rumble(&mut self) -> Vec<RumblePacket> {
+        let mut out = Vec::new();
+        #[cfg(target_os = "linux")]
+        {
+            let ev_size = std::mem::size_of::<InputEvent>();
+            let mut buf = [0u8; 64];
+            let fd = self.file.as_raw_fd();
+
+            loop {
+                match self.file.read(&mut buf[..ev_size]) {
+                    Ok(n) if n == ev_size => {
+                        let ev = unsafe { *(buf.as_ptr() as *const InputEvent) };
+                        if ev.type_ == EV_UINPUT && ev.code == UI_FF_UPLOAD {
+                            let mut upload = UinputFfUpload {
+                                request_id: ev.value as u32,
+                                retval: 0,
+                                effect: FfEffect::default(),
+                                old: FfEffect::default(),
+                            };
+                            if unsafe { libc::ioctl(fd, UI_BEGIN_FF_UPLOAD, &mut upload) } == 0 {
+                                if upload.effect.type_ == FF_RUMBLE {
+                                    let strong =
+                                        u16::from_ne_bytes([upload.effect.u[0], upload.effect.u[1]]);
+                                    let weak =
+                                        u16::from_ne_bytes([upload.effect.u[2], upload.effect.u[3]]);
+                                    let length_ms = upload.effect.replay.length;
+                                    self.effects.insert(
+                                        upload.effect.id,
+                                        StoredRumbleEffect {
+                                            strong,
+                                            weak,
+                                            length_ms,
+                                        },
+                                    );
+                                }
+                                upload.retval = 0;
+                                unsafe {
+                                    let _ = libc::ioctl(fd, UI_END_FF_UPLOAD, &mut upload);
+                                }
+                            }
+                        } else if ev.type_ == EV_UINPUT && ev.code == UI_FF_ERASE {
+                            let mut erase = UinputFfErase {
+                                request_id: ev.value as u32,
+                                retval: 0,
+                                effect_id: 0,
+                            };
+                            if unsafe { libc::ioctl(fd, UI_BEGIN_FF_ERASE, &mut erase) } == 0 {
+                                self.effects.remove(&(erase.effect_id as i16));
+                                erase.retval = 0;
+                                unsafe {
+                                    let _ = libc::ioctl(fd, UI_END_FF_ERASE, &mut erase);
+                                }
+                            }
+                        } else if ev.type_ == EV_FF {
+                            let effect_id = ev.code as i16;
+                            if ev.value > 0 {
+                                if let Some(eff) = self.effects.get(&effect_id) {
+                                    out.push(RumblePacket {
+                                        pad_id: self.pad_id,
+                                        strong_magnitude: eff.strong,
+                                        weak_magnitude: eff.weak,
+                                        duration_ms: eff.length_ms,
+                                    });
+                                }
+                            } else {
+                                out.push(RumblePacket {
+                                    pad_id: self.pad_id,
+                                    strong_magnitude: 0,
+                                    weak_magnitude: 0,
+                                    duration_ms: 0,
+                                });
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Drop for VirtualGamepad {
     fn drop(&mut self) {
-        let _ = self.apply_state(GamepadStatePacket::default());
+        let _ = self.apply_state(GamepadStatePacket {
+            pad_id: self.pad_id,
+            ..Default::default()
+        });
         #[cfg(target_os = "linux")]
         unsafe {
             let _ = libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY);
         }
-        log::info!("Destroyed virtual Xbox 360 gamepad");
+        log::info!("Destroyed virtual Xbox 360 gamepad #{}", self.pad_id + 1);
+    }
+}
+
+/// Manages up to 4 simultaneous virtual Xbox 360 controllers for local couch co-op.
+pub struct GamepadManager {
+    pads: [Option<VirtualGamepad>; MAX_GAMEPADS],
+    init_failed: bool,
+}
+
+impl GamepadManager {
+    pub fn new() -> Self {
+        Self {
+            pads: [None, None, None, None],
+            init_failed: false,
+        }
+    }
+
+    pub fn active_count(&self) -> u8 {
+        self.pads.iter().filter(|p| p.is_some()).count() as u8
+    }
+
+    pub fn apply_state(&mut self, state: GamepadStatePacket) -> Result<u8, String> {
+        let idx = (state.pad_id as usize).min(MAX_GAMEPADS - 1);
+        if self.pads[idx].is_none() {
+            if self.init_failed {
+                return Err("uinput unavailable".to_string());
+            }
+            match VirtualGamepad::create(idx as u8) {
+                Ok(pad) => {
+                    self.pads[idx] = Some(pad);
+                }
+                Err(e) => {
+                    self.init_failed = true;
+                    return Err(format!(
+                        "Virtual gamepad (/dev/uinput) unavailable: {} (try: sudo usermod -aG input $USER)",
+                        e
+                    ));
+                }
+            }
+        }
+        if let Some(ref mut pad) = self.pads[idx] {
+            if let Err(e) = pad.apply_state(state) {
+                log::warn!("Virtual gamepad #{} write warning: {}", idx + 1, e);
+            }
+        }
+        Ok(self.active_count())
+    }
+
+    pub fn poll_all_rumble(&mut self) -> Vec<RumblePacket> {
+        let mut events = Vec::new();
+        for pad in self.pads.iter_mut().flatten() {
+            events.extend(pad.poll_rumble());
+        }
+        events
     }
 }
 
@@ -297,6 +555,9 @@ mod tests {
     fn uinput_struct_sizes_match_linux_abi() {
         assert_eq!(std::mem::size_of::<UinputSetup>(), 92);
         assert_eq!(std::mem::size_of::<UinputAbsSetup>(), 28);
+        assert_eq!(std::mem::size_of::<FfEffect>(), 48);
+        assert_eq!(std::mem::size_of::<UinputFfUpload>(), 104);
+        assert_eq!(std::mem::size_of::<UinputFfErase>(), 12);
     }
 
     #[test]
@@ -309,7 +570,7 @@ mod tests {
             ry: -4321,
             lt: 200,
             rt: 255,
-            pad_id: 0,
+            pad_id: 2,
         };
         let encoded = pkt.encode();
         let decoded = GamepadStatePacket::decode(&encoded).unwrap();

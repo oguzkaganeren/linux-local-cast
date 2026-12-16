@@ -106,8 +106,29 @@ jobs:
         run: cargo build --release
 
       - name: Build Android TV APK
+        id: build_apk
         working-directory: android-tv
-        run: gradle assembleDebug
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > localcast-upload.jks
+            cat > keystore.properties <<EOF
+          storeFile=localcast-upload.jks
+          storePassword=$STORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+            gradle assembleRelease
+            echo "apk_path=android-tv/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release keystore secrets not configured; building debug APK fallback"
+            gradle assembleDebug
+            echo "apk_path=android-tv/app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Package release artifacts
         id: package
@@ -122,9 +143,9 @@ jobs:
           TARBALL="dist/localcast-v${VERSION}-linux-x86_64.tar.gz"
           tar -czf "$TARBALL" -C dist localcast localcast.desktop README.md
 
-          # Android TV APK
+          # Android TV APK (signed release if keystore secrets configured, else debug)
           APK="dist/localcast-tv-v${VERSION}.apk"
-          cp android-tv/app/build/outputs/apk/debug/app-debug.apk "$APK"
+          cp "${{ steps.build_apk.outputs.apk_path }}" "$APK"
 
           TARBALL_SHA256=$(sha256sum "$TARBALL" | cut -d' ' -f1)
           APK_SHA256=$(sha256sum "$APK" | cut -d' ' -f1)

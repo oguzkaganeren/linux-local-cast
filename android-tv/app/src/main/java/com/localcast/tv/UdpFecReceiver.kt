@@ -1,11 +1,10 @@
 package com.localcast.tv
 
 /**
- * Reassembles MTU-safe UDP video datagrams with burst-resistant interleaved strided XOR FEC.
- * Parity group `g` covers data fragments `g, g + stride, g + 2*stride, ...`, allowing instant
- * recovery of up to `stride` (4..32) CONSECUTIVE Wi-Fi dropped packets with zero RTT delay.
+ * Reassembles MTU-safe UDP video datagrams with burst-resistant interleaved strided XOR FEC
+ * and optional per-datagram ChaCha20-Poly1305 AEAD decryption.
  */
-class UdpFecReassembler {
+class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
 
     data class CompletedFrame(
         val frameId: Int,
@@ -63,6 +62,24 @@ class UdpFecReassembler {
             return null
         }
 
+        val rawBodyLen = length - Protocol.UDP_HEADER_LEN
+        val bodyLen = if (encryptionKey != null) {
+            val nonce = Crypto.udpNonce(flags, frameId, fragIdx, fragCount)
+            val decLen = Crypto.decryptInPlace(
+                key = encryptionKey,
+                nonce = nonce,
+                aad = buf,
+                aadLen = Protocol.UDP_HEADER_LEN,
+                buf = buf,
+                offset = Protocol.UDP_HEADER_LEN,
+                totalLen = rawBodyLen
+            )
+            if (decLen < 0) return null
+            decLen
+        } else {
+            rawBodyLen
+        }
+
         var slot = active[frameId]
         if (slot == null) {
             while (active.size >= 6) {
@@ -76,7 +93,6 @@ class UdpFecReassembler {
             return null
         }
 
-        val bodyLen = length - Protocol.UDP_HEADER_LEN
         val groupIdx: Int
         if (flags == Protocol.UDP_FLAG_DATA) {
             if (fragIdx !in 0 until fragCount) return null

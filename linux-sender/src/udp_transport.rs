@@ -1,3 +1,6 @@
+use crate::crypto::{
+    chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, StreamCipher, KEY_LEN, TAG_LEN,
+};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -17,16 +20,18 @@ pub const UDP_MAX_CHUNK: usize = 1200;
 /// recovering up to 4 consecutive dropped Wi-Fi packets in <0.1ms with zero RTT!
 pub const UDP_FEC_STRIDE: usize = 4;
 
-/// MTU-safe UDP video packetizer with burst-resistant interleaved XOR FEC and smooth frame pacing.
+/// MTU-safe UDP video packetizer with burst-resistant interleaved XOR FEC, optional
+/// per-datagram ChaCha20-Poly1305 AEAD encryption, and smooth frame pacing.
 pub struct UdpFecSender {
     socket: UdpSocket,
     target: SocketAddr,
     next_frame_id: u32,
     packet_buf: Vec<u8>,
+    encryption_key: Option<[u8; KEY_LEN]>,
 }
 
 impl UdpFecSender {
-    pub fn connect(target: SocketAddr) -> io::Result<Self> {
+    pub fn connect(target: SocketAddr, encryption_key: Option<[u8; KEY_LEN]>) -> io::Result<Self> {
         let socket = UdpSocket::bind(("0.0.0.0", 0))?;
         #[cfg(target_os = "linux")]
         unsafe {
@@ -53,11 +58,12 @@ impl UdpFecSender {
             socket,
             target,
             next_frame_id: 1,
-            packet_buf: Vec::with_capacity(UDP_HEADER_LEN + UDP_MAX_CHUNK + 2),
+            packet_buf: Vec::with_capacity(UDP_HEADER_LEN + UDP_MAX_CHUNK + TAG_LEN + 2),
+            encryption_key,
         })
     }
 
-    /// Fragments a single H.264/H.265 Access Unit into MTU-safe UDP datagrams + interleaved
+    /// Fragments a single H.264/H.265/AV1 Access Unit into MTU-safe UDP datagrams + interleaved
     /// XOR FEC parity packets, smoothly paced over up to 5ms so large IDR keyframes never
     /// overflow Wi-Fi AP TX queues.
     pub fn send_frame(&mut self, pts_us: u64, payload: &[u8]) -> io::Result<usize> {
@@ -71,17 +77,17 @@ impl UdpFecSender {
             self.next_frame_id = 1;
         }
 
-        let packets = build_interleaved_fec_packets(
+        let packets = build_interleaved_fec_packets_encrypted(
             frame_id,
             pts_us,
             payload,
             UDP_MAX_CHUNK,
             UDP_FEC_STRIDE,
+            self.encryption_key.as_ref(),
             &mut self.packet_buf,
         )?;
 
         let total_pkts = packets.len();
-        // Smoothly spread large frames (>16 packets) across ~4-5ms (still < 1/3 of a 60Hz frame)
         let pace_budget_us: u64 = if total_pkts > 48 {
             5_000
         } else if total_pkts > 16 {
@@ -131,15 +137,36 @@ fn write_udp_header(
     out.extend_from_slice(&frag_count.to_be_bytes());
 }
 
-/// Builds all data + interleaved strided XOR FEC parity datagrams for a video frame.
-/// Header byte 3 (`fec_k`) carries `stride` (1..=4). Parity packet `g` covers all data
-/// fragments `i` where `i % stride == g` (for `g in 0..stride`).
+#[allow(dead_code)]
 pub fn build_interleaved_fec_packets(
     frame_id: u32,
     pts_us: u64,
     payload: &[u8],
     max_chunk: usize,
     max_stride: usize,
+    scratch_pkt: &mut Vec<u8>,
+) -> io::Result<Vec<Vec<u8>>> {
+    build_interleaved_fec_packets_encrypted(
+        frame_id,
+        pts_us,
+        payload,
+        max_chunk,
+        max_stride,
+        None,
+        scratch_pkt,
+    )
+}
+
+/// Builds all data + interleaved strided XOR FEC parity datagrams for a video frame.
+/// When `encryption_key` is `Some`, each datagram's body is authenticated & encrypted with
+/// ChaCha20-Poly1305 using the 20-byte header as AAD and a unique per-fragment nonce.
+pub fn build_interleaved_fec_packets_encrypted(
+    frame_id: u32,
+    pts_us: u64,
+    payload: &[u8],
+    max_chunk: usize,
+    max_stride: usize,
+    encryption_key: Option<&[u8; KEY_LEN]>,
     scratch_pkt: &mut Vec<u8>,
 ) -> io::Result<Vec<Vec<u8>>> {
     let frag_count = payload.len().div_ceil(max_chunk);
@@ -150,11 +177,6 @@ pub fn build_interleaved_fec_packets(
         ));
     }
 
-    // Divide very large keyframes into super-groups of at most 24 fragments (4 groups x 6 frags)
-    // OR keep stride-based interleaving cleanly bounded:
-    // Actually stride `s = min(max_stride, frag_count)` with 1 parity per group for frames <= 24 frags,
-    // and for larger frames use `s = (frag_count / 6).max(max_stride).min(32)` so every parity group
-    // covers at most ~6 fragments AND protects against up to `s` consecutive dropped packets!
     let stride = if frag_count <= 24 {
         max_stride.clamp(1, 32).min(frag_count)
     } else {
@@ -187,7 +209,18 @@ pub fn build_interleaved_fec_packets(
             frag_idx as u16,
             frag_count as u16,
         );
-        scratch_pkt.extend_from_slice(chunk);
+        if let Some(key) = encryption_key {
+            let nonce = StreamCipher::udp_nonce(
+                UDP_FLAG_DATA,
+                frame_id,
+                frag_idx as u16,
+                frag_count as u16,
+            );
+            let enc = chacha20_poly1305_encrypt(key, &nonce, &scratch_pkt[..UDP_HEADER_LEN], chunk);
+            scratch_pkt.extend_from_slice(&enc);
+        } else {
+            scratch_pkt.extend_from_slice(chunk);
+        }
         packets.push(scratch_pkt.clone());
     }
 
@@ -201,18 +234,29 @@ pub fn build_interleaved_fec_packets(
             g as u16,
             frag_count as u16,
         );
-        scratch_pkt.extend_from_slice(&xor_len.to_be_bytes());
-        scratch_pkt.extend_from_slice(&xor_buf);
+        if let Some(key) = encryption_key {
+            let mut plain = Vec::with_capacity(2 + xor_buf.len());
+            plain.extend_from_slice(&xor_len.to_be_bytes());
+            plain.extend_from_slice(&xor_buf);
+            let nonce =
+                StreamCipher::udp_nonce(UDP_FLAG_PARITY, frame_id, g as u16, frag_count as u16);
+            let enc = chacha20_poly1305_encrypt(key, &nonce, &scratch_pkt[..UDP_HEADER_LEN], &plain);
+            scratch_pkt.extend_from_slice(&enc);
+        } else {
+            scratch_pkt.extend_from_slice(&xor_len.to_be_bytes());
+            scratch_pkt.extend_from_slice(&xor_buf);
+        }
         packets.push(scratch_pkt.clone());
     }
 
     Ok(packets)
 }
 
-/// Reassembles UDP+FEC video frames with interleaved strided XOR recovery.
+/// Reassembles UDP+FEC video frames with interleaved strided XOR recovery and optional decryption.
 pub struct UdpFecReassembler {
     active: std::collections::BTreeMap<u32, FrameSlot>,
     last_delivered_id: u32,
+    encryption_key: Option<[u8; KEY_LEN]>,
 }
 
 struct FrameSlot {
@@ -225,10 +269,11 @@ struct FrameSlot {
 }
 
 impl UdpFecReassembler {
-    pub fn new() -> Self {
+    pub fn new(encryption_key: Option<[u8; KEY_LEN]>) -> Self {
         Self {
             active: std::collections::BTreeMap::new(),
             last_delivered_id: 0,
+            encryption_key,
         }
     }
 
@@ -265,6 +310,21 @@ impl UdpFecReassembler {
             return None;
         }
 
+        let decrypted_body: Vec<u8>;
+        let body: &[u8] = if let Some(ref key) = self.encryption_key {
+            let nonce =
+                StreamCipher::udp_nonce(flags, frame_id, frag_idx as u16, frag_count as u16);
+            decrypted_body = chacha20_poly1305_decrypt(
+                key,
+                &nonce,
+                &datagram[..UDP_HEADER_LEN],
+                &datagram[UDP_HEADER_LEN..],
+            )?;
+            &decrypted_body
+        } else {
+            &datagram[UDP_HEADER_LEN..]
+        };
+
         while self.active.len() >= 4 && !self.active.contains_key(&frame_id) {
             if let Some(&oldest) = self.active.keys().next() {
                 self.active.remove(&oldest);
@@ -285,7 +345,6 @@ impl UdpFecReassembler {
             return None;
         }
 
-        let body = &datagram[UDP_HEADER_LEN..];
         let group_idx = if flags == UDP_FLAG_DATA {
             if frag_idx >= frag_count {
                 return None;
@@ -307,7 +366,6 @@ impl UdpFecReassembler {
             return None;
         };
 
-        // Attempt instant XOR recovery on interleaved group `group_idx`
         if let Some(parity) = slot.parity.get(group_idx).and_then(|p| p.as_ref()) {
             let mut missing_idx = None;
             let mut missing_count = 0usize;
@@ -373,10 +431,10 @@ impl UdpFecReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::derive_session_key;
 
     #[test]
     fn interleaved_fec_recovers_four_consecutive_wifi_burst_drops() {
-        // 15 KB frame -> 13 data fragments, interleaved stride = 4
         let original: Vec<u8> = (0..15_123u32).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
         let mut scratch = Vec::new();
         let packets = build_interleaved_fec_packets(
@@ -389,8 +447,7 @@ mod tests {
         )
         .unwrap();
 
-        // Simulate a 4-packet CONSECUTIVE Wi-Fi burst drop (fragments 5, 6, 7, 8)!
-        let mut reassembler = UdpFecReassembler::new();
+        let mut reassembler = UdpFecReassembler::new(None);
         let mut result = None;
         for pkt in packets {
             let flags = pkt[2];
@@ -410,6 +467,40 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_udp_fec_recovers_drops_and_rejects_tampering() {
+        let key = derive_session_key("4321", b"clientnonce00001", b"servernonce00002");
+        let original: Vec<u8> = (0..8_000u32).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let mut scratch = Vec::new();
+        let packets = build_interleaved_fec_packets_encrypted(
+            9,
+            555_555,
+            &original,
+            UDP_MAX_CHUNK,
+            UDP_FEC_STRIDE,
+            Some(&key),
+            &mut scratch,
+        )
+        .unwrap();
+
+        let mut reassembler = UdpFecReassembler::new(Some(key));
+        let mut result = None;
+        for (i, mut pkt) in packets.into_iter().enumerate() {
+            if i == 2 {
+                // Corrupt packet 2 -> AEAD rejects it, FEC recovers it from parity!
+                pkt[25] ^= 0xFF;
+            }
+            if let Some(done) = reassembler.push_packet(&pkt) {
+                result = Some(done);
+            }
+        }
+
+        let (fid, pts, recovered) = result.expect("Encrypted FEC must recover corrupted packet");
+        assert_eq!(fid, 9);
+        assert_eq!(pts, 555_555);
+        assert_eq!(recovered, original);
+    }
+
+    #[test]
     fn handles_single_fragment_frame_with_parity_backup() {
         let original = b"tiny-p-frame-payload-0123456789".to_vec();
         let mut scratch = Vec::new();
@@ -418,7 +509,7 @@ mod tests {
                 .unwrap();
         assert_eq!(packets.len(), 2);
 
-        let mut reassembler = UdpFecReassembler::new();
+        let mut reassembler = UdpFecReassembler::new(None);
         let (fid, pts, recovered) = reassembler
             .push_packet(&packets[1])
             .expect("parity recovers 1-frag frame");

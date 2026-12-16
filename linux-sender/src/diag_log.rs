@@ -103,7 +103,23 @@ pub fn resolve_logs_dir() -> PathBuf {
             }
         }
     }
-    PathBuf::from("logs")
+    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
+        let trimmed = xdg_data.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return p.join("localcast").join("logs");
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("localcast")
+            .join("logs");
+    }
+    std::env::temp_dir().join("localcast-logs")
 }
 
 #[cfg(test)]

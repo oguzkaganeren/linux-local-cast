@@ -19,7 +19,8 @@ depends=(
   'libpulse'
 )
 optdepends=(
-  'android-tools: Install Android TV APK over network via ADB'
+  'android-tools: Install/update Android TV APK over network via ADB'
+  'gst-plugin-va: Hardware VA-API encoding on AMD/Intel GPUs'
 )
 source=("https://github.com/oguzkaganeren/linux-local-cast/releases/download/v${pkgver}/localcast-v${pkgver}-linux-x86_64.tar.gz")
 sha256sums=('60e6911fbd99ac977af26abcd183e871300c2cdf9e08762f884dfeaa4cf80683')

@@ -1,3 +1,4 @@
+use crate::crypto::{StreamCipher, TAG_LEN};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Read, Write};
 
@@ -16,12 +17,19 @@ pub const FRAME_TYPE_STATS: u8 = 0x06;
 pub const FRAME_TYPE_PONG: u8 = 0x07;
 pub const FRAME_TYPE_GAMEPAD: u8 = 0x08;
 pub const FRAME_TYPE_DIAG: u8 = 0x09;
+pub const FRAME_TYPE_INPUT: u8 = 0x0A;
+pub const FRAME_TYPE_RUMBLE: u8 = 0x0B;
+pub const FRAME_TYPE_BENCH: u8 = 0x0C;
+pub const FRAME_TYPE_BENCH_ACK: u8 = 0x0D;
 
 pub const STATS_PAYLOAD_LEN: usize = 12;
 pub const GAMEPAD_PAYLOAD_LEN: usize = 16;
+pub const INPUT_PAYLOAD_LEN: usize = 12;
+pub const RUMBLE_PAYLOAD_LEN: usize = 7;
+pub const BENCH_ACK_PAYLOAD_LEN: usize = 16;
 
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB safety cap
-pub const MAX_AUDIO_FRAME_SIZE: usize = 256 * 1024; // 256 KiB cap for PCM audio chunks
+pub const MAX_AUDIO_FRAME_SIZE: usize = 256 * 1024; // 256 KiB cap for PCM/Opus audio chunks
 pub const MAX_HANDSHAKE_LINE_SIZE: u64 = 16 * 1024; // 16 KiB cap for JSON handshake line
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +69,8 @@ pub struct ReceiverBeacon {
     pub audio_codecs: Vec<String>,
     #[serde(default)]
     pub pin_required: bool,
+    #[serde(default)]
+    pub app_version: String,
 }
 
 fn default_stream_port() -> u16 {
@@ -102,6 +112,14 @@ pub struct StartHandshake {
     pub feedback: bool,
     #[serde(default)]
     pub diag_log: bool,
+    #[serde(default)]
+    pub hdr: bool,
+    #[serde(default)]
+    pub encrypt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc_nonce: Option<String>,
+    #[serde(default)]
+    pub benchmark: bool,
     pub audio_enabled: bool,
     pub audio_sample_rate: u32,
     pub audio_channels: u32,
@@ -121,6 +139,10 @@ pub struct HandshakeReply {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_port: Option<u16>,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc_nonce: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -216,6 +238,135 @@ impl GamepadStatePacket {
     }
 }
 
+/// Rumble / force feedback packet forwarded from Linux `/dev/uinput` to Android TV Bluetooth gamepad.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RumblePacket {
+    pub pad_id: u8,
+    pub strong_magnitude: u16,
+    pub weak_magnitude: u16,
+    pub duration_ms: u16,
+}
+
+impl RumblePacket {
+    pub fn encode(&self) -> [u8; RUMBLE_PAYLOAD_LEN] {
+        let mut buf = [0u8; RUMBLE_PAYLOAD_LEN];
+        buf[0] = self.pad_id;
+        buf[1..3].copy_from_slice(&self.strong_magnitude.to_be_bytes());
+        buf[3..5].copy_from_slice(&self.weak_magnitude.to_be_bytes());
+        buf[5..7].copy_from_slice(&self.duration_ms.to_be_bytes());
+        buf
+    }
+
+    #[allow(dead_code)]
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() < RUMBLE_PAYLOAD_LEN {
+            return None;
+        }
+        Some(Self {
+            pad_id: data[0],
+            strong_magnitude: u16::from_be_bytes([data[1], data[2]]),
+            weak_magnitude: u16::from_be_bytes([data[3], data[4]]),
+            duration_ms: u16::from_be_bytes([data[5], data[6]]),
+        })
+    }
+}
+
+/// Remote mouse & keyboard input event forwarded from Android TV / tablet to Linux `/dev/uinput`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteInputEvent {
+    MouseMove { dx: i16, dy: i16 },
+    MouseButton { button: u8, pressed: bool }, // 1=left, 2=right, 3=middle
+    MouseScroll { dy: i16, dx: i16 },
+    Key { linux_keycode: u16, pressed: bool },
+}
+
+impl RemoteInputEvent {
+    #[allow(dead_code)]
+    pub fn encode(&self) -> [u8; INPUT_PAYLOAD_LEN] {
+        let mut buf = [0u8; INPUT_PAYLOAD_LEN];
+        match *self {
+            Self::MouseMove { dx, dy } => {
+                buf[0] = 1;
+                buf[2..4].copy_from_slice(&dx.to_be_bytes());
+                buf[4..6].copy_from_slice(&dy.to_be_bytes());
+            }
+            Self::MouseButton { button, pressed } => {
+                buf[0] = 2;
+                buf[1] = if pressed { 1 } else { 0 };
+                buf[2] = button;
+            }
+            Self::MouseScroll { dy, dx } => {
+                buf[0] = 3;
+                buf[2..4].copy_from_slice(&dy.to_be_bytes());
+                buf[4..6].copy_from_slice(&dx.to_be_bytes());
+            }
+            Self::Key {
+                linux_keycode,
+                pressed,
+            } => {
+                buf[0] = 4;
+                buf[1] = if pressed { 1 } else { 0 };
+                buf[2..4].copy_from_slice(&linux_keycode.to_be_bytes());
+            }
+        }
+        buf
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() < INPUT_PAYLOAD_LEN {
+            return None;
+        }
+        match data[0] {
+            1 => Some(Self::MouseMove {
+                dx: i16::from_be_bytes([data[2], data[3]]),
+                dy: i16::from_be_bytes([data[4], data[5]]),
+            }),
+            2 => Some(Self::MouseButton {
+                button: data[2],
+                pressed: data[1] != 0,
+            }),
+            3 => Some(Self::MouseScroll {
+                dy: i16::from_be_bytes([data[2], data[3]]),
+                dx: i16::from_be_bytes([data[4], data[5]]),
+            }),
+            4 => Some(Self::Key {
+                linux_keycode: u16::from_be_bytes([data[2], data[3]]),
+                pressed: data[1] != 0,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Summary echoed back by TV at the end of a LAN speed/jitter benchmark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BenchAckPacket {
+    pub bytes_received: u64,
+    pub duration_ms: u32,
+    pub jitter_us: u32,
+}
+
+impl BenchAckPacket {
+    pub fn encode(&self) -> [u8; BENCH_ACK_PAYLOAD_LEN] {
+        let mut buf = [0u8; BENCH_ACK_PAYLOAD_LEN];
+        buf[0..8].copy_from_slice(&self.bytes_received.to_be_bytes());
+        buf[8..12].copy_from_slice(&self.duration_ms.to_be_bytes());
+        buf[12..16].copy_from_slice(&self.jitter_us.to_be_bytes());
+        buf
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() < BENCH_ACK_PAYLOAD_LEN {
+            return None;
+        }
+        Some(Self {
+            bytes_received: u64::from_be_bytes(data[0..8].try_into().ok()?),
+            duration_ms: u32::from_be_bytes(data[8..12].try_into().ok()?),
+            jitter_us: u32::from_be_bytes(data[12..16].try_into().ok()?),
+        })
+    }
+}
+
 /// Read a single UTF-8 line capped at `max_bytes` to prevent unbounded memory allocation.
 pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: u64) -> io::Result<String> {
     let mut line = String::new();
@@ -236,23 +387,43 @@ pub fn write_frame<W: Write>(
     pts_us: u64,
     payload: &[u8],
 ) -> io::Result<()> {
+    write_frame_maybe_encrypted(writer, frame_type, pts_us, payload, None)
+}
+
+/// Write a framed packet, encrypting payload with ChaCha20-Poly1305 AEAD (using the 13-byte header as AAD)
+/// when `cipher` is `Some`.
+pub fn write_frame_maybe_encrypted<W: Write>(
+    writer: &mut W,
+    frame_type: u8,
+    pts_us: u64,
+    payload: &[u8],
+    cipher: Option<&mut StreamCipher>,
+) -> io::Result<()> {
     let max_size = if frame_type == FRAME_TYPE_AUDIO {
         MAX_AUDIO_FRAME_SIZE
     } else {
         MAX_FRAME_SIZE
     };
-    if payload.len() > max_size {
+    let wire_len = if cipher.is_some() {
+        payload.len() + TAG_LEN
+    } else {
+        payload.len()
+    };
+    if wire_len > max_size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Frame payload too large: {} bytes", payload.len()),
+            format!("Frame payload too large: {} bytes", wire_len),
         ));
     }
     let mut header = [0u8; 13];
     header[0] = frame_type;
     header[1..9].copy_from_slice(&pts_us.to_be_bytes());
-    header[9..13].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    header[9..13].copy_from_slice(&(wire_len as u32).to_be_bytes());
     writer.write_all(&header)?;
-    if !payload.is_empty() {
+    if let Some(c) = cipher {
+        let encrypted = c.encrypt_tcp_payload(&header, payload);
+        writer.write_all(&encrypted)?;
+    } else if !payload.is_empty() {
         writer.write_all(payload)?;
     }
     Ok(())
@@ -260,6 +431,14 @@ pub fn write_frame<W: Write>(
 
 /// Read a single framed packet. Returns (frame_type, pts_us, payload).
 pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(u8, u64, Vec<u8>)> {
+    read_frame_maybe_encrypted(reader, None)
+}
+
+/// Read a single framed packet, authenticating and decrypting when `cipher` is `Some`.
+pub fn read_frame_maybe_encrypted<R: Read>(
+    reader: &mut R,
+    cipher: Option<&mut StreamCipher>,
+) -> io::Result<(u8, u64, Vec<u8>)> {
     let mut header = [0u8; 13];
     reader.read_exact(&mut header)?;
     let frame_type = header[0];
@@ -280,12 +459,23 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(u8, u64, Vec<u8>)> {
     if len > 0 {
         reader.read_exact(&mut payload)?;
     }
-    Ok((frame_type, pts_us, payload))
+    if let Some(c) = cipher {
+        let pt = c.decrypt_tcp_payload(&header, &payload).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "AEAD frame authentication failed (wrong PIN or tampered packet)",
+            )
+        })?;
+        Ok((frame_type, pts_us, pt))
+    } else {
+        Ok((frame_type, pts_us, payload))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::derive_session_key;
     use std::io::Cursor;
 
     #[test]
@@ -313,6 +503,56 @@ mod tests {
         assert_eq!(t3, FRAME_TYPE_STOP);
         assert_eq!(p3, 0);
         assert!(d3.is_empty());
+    }
+
+    #[test]
+    fn encrypted_frame_roundtrip_and_tamper_rejection() {
+        let key = derive_session_key("5678", b"aaaaaaaaaaaaaaaa", b"bbbbbbbbbbbbbbbb");
+        let mut tx = StreamCipher::for_sender(key);
+        let mut rx = StreamCipher::for_receiver(key);
+
+        let mut buf = Vec::new();
+        write_frame_maybe_encrypted(&mut buf, FRAME_TYPE_VIDEO, 999, b"secret-frame", Some(&mut tx))
+            .unwrap();
+        write_frame_maybe_encrypted(&mut buf, FRAME_TYPE_PING, 1000, &[], Some(&mut tx)).unwrap();
+
+        let mut cur = Cursor::new(buf.clone());
+        let (t1, p1, d1) = read_frame_maybe_encrypted(&mut cur, Some(&mut rx)).unwrap();
+        assert_eq!((t1, p1, d1.as_slice()), (FRAME_TYPE_VIDEO, 999, b"secret-frame".as_slice()));
+        let (t2, p2, d2) = read_frame_maybe_encrypted(&mut cur, Some(&mut rx)).unwrap();
+        assert_eq!((t2, p2, d2.len()), (FRAME_TYPE_PING, 1000, 0));
+
+        // Flip a byte in the ciphertext and verify AEAD rejects it
+        buf[15] ^= 0x80;
+        let mut rx2 = StreamCipher::for_receiver(key);
+        let mut cur2 = Cursor::new(buf);
+        assert!(read_frame_maybe_encrypted(&mut cur2, Some(&mut rx2)).is_err());
+    }
+
+    #[test]
+    fn remote_input_and_rumble_packets_roundtrip() {
+        let evs = [
+            RemoteInputEvent::MouseMove { dx: -15, dy: 42 },
+            RemoteInputEvent::MouseButton {
+                button: 1,
+                pressed: true,
+            },
+            RemoteInputEvent::MouseScroll { dy: -3, dx: 1 },
+            RemoteInputEvent::Key {
+                linux_keycode: 28,
+                pressed: false,
+            },
+        ];
+        for ev in evs {
+            assert_eq!(RemoteInputEvent::decode(&ev.encode()).unwrap(), ev);
+        }
+        let rumble = RumblePacket {
+            pad_id: 2,
+            strong_magnitude: 45000,
+            weak_magnitude: 12000,
+            duration_ms: 250,
+        };
+        assert_eq!(RumblePacket::decode(&rumble.encode()).unwrap(), rumble);
     }
 
     #[test]

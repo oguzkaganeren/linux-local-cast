@@ -23,10 +23,12 @@ impl PortalScreenCast {
 
 /// Opens the native Wayland XDG Desktop Portal ScreenCast picker (KDE Plasma / GNOME / Hyprland)
 /// or silently restores the previously chosen screen when `remember_screen` and `restore_token`
-/// are provided.
+/// are provided. When `virtual_display` is true, requests a virtual Wayland output if supported
+/// by the compositor (KDE Plasma 6 / GNOME Mutter) and gracefully falls back to Monitor|Window.
 pub async fn request_screen_cast(
     restore_token: Option<&str>,
     remember_screen: bool,
+    virtual_display: bool,
 ) -> Result<PortalScreenCast, StreamError> {
     let proxy = Screencast::new()
         .await
@@ -44,17 +46,44 @@ pub async fn request_screen_cast(
     };
     let token_to_pass = if remember_screen { restore_token } else { None };
 
-    proxy
+    let sources = if virtual_display {
+        SourceType::Virtual | SourceType::Monitor | SourceType::Window
+    } else {
+        SourceType::Monitor | SourceType::Window
+    };
+
+    if let Err(first_err) = proxy
         .select_sources(
             &session,
             CursorMode::Embedded,
-            SourceType::Monitor | SourceType::Window,
+            sources,
             false,
             token_to_pass,
             persist_mode,
         )
         .await
-        .map_err(|e| StreamError::PortalSelectSourcesFailed(e.to_string()))?;
+    {
+        if virtual_display {
+            // Some portals reject SourceType::Virtual; retry cleanly with Monitor | Window
+            log::warn!(
+                "Portal rejected SourceType::Virtual ({}); retrying with Monitor | Window",
+                first_err
+            );
+            proxy
+                .select_sources(
+                    &session,
+                    CursorMode::Embedded,
+                    SourceType::Monitor | SourceType::Window,
+                    false,
+                    token_to_pass,
+                    persist_mode,
+                )
+                .await
+                .map_err(|e| StreamError::PortalSelectSourcesFailed(e.to_string()))?;
+        } else {
+            return Err(StreamError::PortalSelectSourcesFailed(first_err.to_string()));
+        }
+    }
 
     let response = proxy
         .start(&session, &WindowIdentifier::default())
