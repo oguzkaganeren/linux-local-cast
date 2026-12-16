@@ -3,7 +3,9 @@ use crate::adb_install::{
 };
 use crate::audio::list_audio_apps;
 use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
-use crate::benchmark::{start_lan_benchmark, BenchmarkState};
+use crate::benchmark::{
+    start_lan_benchmark, BenchmarkState, NetworkQuality, RecommendedSettings, TargetCapabilities,
+};
 use crate::discovery::DiscoveryManager;
 use crate::gamepad::check_uinput_access;
 use crate::i18n::{strings, Language, StreamError};
@@ -372,6 +374,125 @@ impl AppState {
         self.hdr10 = false;
         self.adaptive_bitrate = true;
         self.save_settings();
+    }
+
+    fn start_network_test_for(
+        &mut self,
+        ip: String,
+        port: u16,
+        name: String,
+        caps: TargetCapabilities,
+    ) {
+        if self.is_streaming() {
+            return;
+        }
+        let pin_opt = if self.pin_code.trim().is_empty() {
+            None
+        } else {
+            Some(self.pin_code.trim().to_string())
+        };
+        start_lan_benchmark(
+            ip,
+            port,
+            name,
+            caps,
+            self.client_id.clone(),
+            pin_opt,
+            self.bench_state.clone(),
+        );
+    }
+
+    fn start_network_test_manual(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        let ip = self.manual_ip.trim().to_string();
+        if ip.is_empty() {
+            return;
+        }
+        let devices = self.discovery.list_devices();
+        if let Some(dev) = devices.into_iter().find(|d| d.ip == ip) {
+            let caps = TargetCapabilities {
+                width: dev.width,
+                height: dev.height,
+                supports_av1: dev.supports_av1(),
+                supports_h265: dev.supports_h265(),
+                supports_h265_10bit: dev.supports_h265_10bit(),
+                supports_opus: dev.supports_opus(),
+            };
+            self.start_network_test_for(dev.ip, dev.stream_port, dev.name, caps);
+        } else {
+            self.start_network_test_for(
+                ip.clone(),
+                STREAM_PORT,
+                format!("TV ({})", ip),
+                TargetCapabilities::default(),
+            );
+        }
+    }
+
+    fn start_network_test_auto(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        let devices = self.discovery.list_devices();
+        if let Some(dev) = devices.into_iter().next() {
+            let caps = TargetCapabilities {
+                width: dev.width,
+                height: dev.height,
+                supports_av1: dev.supports_av1(),
+                supports_h265: dev.supports_h265(),
+                supports_h265_10bit: dev.supports_h265_10bit(),
+                supports_opus: dev.supports_opus(),
+            };
+            self.start_network_test_for(dev.ip, dev.stream_port, dev.name, caps);
+            return;
+        }
+        if !self.manual_ip.trim().is_empty() {
+            self.start_network_test_manual();
+            return;
+        }
+        let msg = strings(self.lang).network_test_no_target.to_string();
+        if let Ok(mut s) = self.bench_state.lock() {
+            if !s.running {
+                s.result = None;
+                s.applied = false;
+                s.error = Some(msg);
+            }
+        }
+    }
+
+    fn apply_benchmark_recommendation(&mut self, rec: RecommendedSettings) {
+        if self.is_streaming() {
+            return;
+        }
+        self.resolution = rec.resolution;
+        self.fps = rec.fps;
+        self.bitrate_mbps = rec.bitrate_mbps;
+        self.mode = rec.mode;
+        self.transport = rec.transport;
+        self.codec = rec.codec;
+        self.audio_codec = rec.audio_codec;
+        self.adaptive_bitrate = rec.adaptive_bitrate;
+        self.color_10bit = rec.color_10bit;
+        if !rec.color_10bit {
+            self.hdr10 = false;
+        }
+        self.save_settings();
+        if let Ok(mut s) = self.bench_state.lock() {
+            s.applied = true;
+        }
+    }
+
+    fn clear_benchmark_state(&mut self) {
+        if let Ok(mut s) = self.bench_state.lock() {
+            if !s.running {
+                s.result = None;
+                s.error = None;
+                s.applied = false;
+                s.target_label = None;
+            }
+        }
     }
 
     fn stop_cast(&mut self) {
@@ -1481,6 +1602,14 @@ impl Render for LocalCastView {
                 let supports_h265 = dev.supports_h265();
                 let supports_h265_10bit = dev.supports_h265_10bit();
                 let supports_opus = dev.supports_opus();
+                let dev_caps = TargetCapabilities {
+                    width: dev.width,
+                    height: dev.height,
+                    supports_av1,
+                    supports_h265,
+                    supports_h265_10bit,
+                    supports_opus,
+                };
                 let needs_update = dev.needs_update(local_ver);
                 let mut caps = Vec::new();
                 if supports_av1 {
@@ -1611,18 +1740,11 @@ impl Render for LocalCastView {
                                                     let ip_b = ip_bench.clone();
                                                     let name_b = name_bench.clone();
                                                     this.state.update(cx, |s, cx| {
-                                                        let pin_opt = if s.pin_code.trim().is_empty() {
-                                                            None
-                                                        } else {
-                                                            Some(s.pin_code.trim().to_string())
-                                                        };
-                                                        start_lan_benchmark(
+                                                        s.start_network_test_for(
                                                             ip_b,
                                                             port,
                                                             name_b,
-                                                            s.client_id.clone(),
-                                                            pin_opt,
-                                                            s.bench_state.clone(),
+                                                            dev_caps,
                                                         );
                                                         cx.notify();
                                                     });
@@ -1682,92 +1804,437 @@ impl Render for LocalCastView {
         }
 
         let bench_card = if bench_snap.running || bench_snap.result.is_some() || bench_snap.error.is_some() {
+            let border_col = if bench_snap.error.is_some() {
+                0x991B1B
+            } else if let Some(ref res) = bench_snap.result {
+                match res.quality {
+                    NetworkQuality::Excellent => 0x10B981,
+                    NetworkQuality::Good => ACCENT_TEAL,
+                    NetworkQuality::Fair => 0xCA8A04,
+                    NetworkQuality::Weak => 0xDC2626,
+                }
+            } else {
+                ACCENT_TEAL
+            };
+
             let mut card = div()
                 .w_full()
-                .p_3()
+                .min_w_0()
+                .overflow_hidden()
+                .p_4()
                 .rounded_lg()
                 .bg(rgb(BG_CARD))
                 .border_1()
-                .border_color(rgb(if bench_snap.error.is_some() {
-                    0x991B1B
-                } else {
-                    ACCENT_TEAL
-                }))
+                .border_color(rgb(border_col))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_2();
+                .flex_col()
+                .gap_3();
 
             if bench_snap.running {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(ACCENT_TEAL_LIGHT))
-                        .child(format!("{} {}", spinner, t.lan_testing)),
-                );
-            } else if let Some(ref res) = bench_snap.result {
-                let rec_br = res.recommended_bitrate_mbps;
-                let rec_tr = res.recommended_transport;
-                let tr_lbl = match rec_tr {
-                    TransportChoice::Udp => "UDP+FEC",
-                    TransportChoice::Tcp => "TCP",
-                };
+                let phase_lbl = bench_snap
+                    .phase
+                    .map(|p| p.localize(lang))
+                    .unwrap_or(t.lan_testing);
+                let target_hdr = bench_snap
+                    .target_label
+                    .clone()
+                    .unwrap_or_else(|| t.lan_test.to_string());
                 card = card
                     .child(
                         div()
+                            .w_full()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(format!("{} — {}", t.lan_test, target_hdr)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(rgb(ACCENT_TEAL_LIGHT))
+                            .child(format!("{} {}", spinner, phase_lbl)),
+                    );
+            } else if let Some(ref res) = bench_snap.result {
+                let rec = res.recommendation;
+                let applied = bench_snap.applied;
+                let retest_ip = res.target_ip.clone();
+                let retest_port = res.target_port;
+                let retest_name = res.target_name.clone();
+                let retest_caps = res.target_caps;
+
+                let (q_bg, q_border, q_text) = match res.quality {
+                    NetworkQuality::Excellent => (0x064E3B, 0x10B981, 0x6EE7B7),
+                    NetworkQuality::Good => (0x0E2F2C, ACCENT_TEAL, ACCENT_TEAL_LIGHT),
+                    NetworkQuality::Fair => (0x422006, 0xCA8A04, 0xFDE047),
+                    NetworkQuality::Weak => (0x331618, 0x991B1B, 0xFCA5A5),
+                };
+
+                let tr_lbl = match rec.transport {
+                    TransportChoice::Udp => "UDP+FEC",
+                    TransportChoice::Tcp => "TCP",
+                };
+                let mode_lbl = match rec.mode {
+                    StreamMode::Game => t.mode_game,
+                    StreamMode::Smooth => t.mode_smooth,
+                };
+                let codec_lbl = match rec.codec {
+                    CodecChoice::Auto => t.codec_auto,
+                    CodecChoice::Av1 => "AV1",
+                    CodecChoice::H265 => "H.265",
+                    CodecChoice::H264 => "H.264",
+                };
+                let audio_lbl = match rec.audio_codec {
+                    AudioCodecChoice::Auto => t.codec_auto,
+                    AudioCodecChoice::Opus => "Opus",
+                    AudioCodecChoice::Pcm => "PCM",
+                };
+
+                let mut rec_chips: Vec<String> = vec![
+                    format!("{} @ {} FPS", rec.resolution.short_label(), rec.fps),
+                    format!("{} Mbps", rec.bitrate_mbps),
+                    tr_lbl.to_string(),
+                    mode_lbl.to_string(),
+                    format!("{}: {}", t.codec, codec_lbl),
+                    format!("{}: {}", t.tab_audio, audio_lbl),
+                ];
+                if rec.adaptive_bitrate {
+                    rec_chips.push("ABR".to_string());
+                }
+                if rec.color_10bit {
+                    rec_chips.push("10-bit".to_string());
+                }
+
+                card = card
+                    // Header row 1: Quality badge (left) + Dismiss button (right)
+                    .child(
+                        div()
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(q_bg))
+                                    .border_1()
+                                    .border_color(rgb(q_border))
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child(format!(
-                                        "{} ({}) — {:.0} Mbps  •  RTT {:.1} ms  •  Jitter {:.1} ms",
-                                        res.target_name,
-                                        res.target_ip,
-                                        res.throughput_mbps,
-                                        res.rtt_ms,
-                                        res.jitter_ms
-                                    )),
+                                    .text_color(rgb(q_text))
+                                    .child(res.quality.localize(lang)),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
                                     .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.clear_benchmark_state();
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .child(t.dismiss),
+                            ),
+                    )
+                    // Header row 2: Target device name & IP (full width, clean word wrap)
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(format!("{}  •  {}", res.target_name, res.target_ip)),
+                    )
+                    // 3 Network Metric Tiles
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(100.0))
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(rgb(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child(t.metric_bandwidth),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(format!("{:.0} Mbps", res.throughput_mbps)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(110.0))
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(rgb(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child(t.metric_latency),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(format!("{:.1} / {:.1} ms", res.rtt_ms, res.rtt_p95_ms)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(90.0))
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(rgb(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child(t.metric_jitter),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(format!("{:.1} ms", res.jitter_ms)),
+                                    ),
+                            ),
+                    )
+                    // Diagnostic reasoning text
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(res.reason.localize(lang)),
+                    )
+                    // Recommended Settings Summary Box
+                    .child(
+                        div()
+                            .w_full()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(BG_APP))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(ACCENT_TEAL_LIGHT))
-                                    .child(format!("→ {} Mbps / {}", rec_br, tr_lbl)),
+                                    .child(t.recommended_settings),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(rec_chips.into_iter().map(|chip| {
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(rgb(BG_ELEVATED))
+                                            .border_1()
+                                            .border_color(rgb(BORDER_SUBTLE))
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(chip)
+                                    })),
+                            ),
+                    )
+                    // Actions: Apply Recommended + Re-test
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(if is_streaming {
+                                        BG_ELEVATED
+                                    } else if applied {
+                                        0x064E3B
+                                    } else {
+                                        ACCENT_TEAL
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if is_streaming {
+                                        BORDER_SUBTLE
+                                    } else if applied {
+                                        0x10B981
+                                    } else {
+                                        ACCENT_TEAL_LIGHT
+                                    }))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(if is_streaming {
+                                        TEXT_DIM
+                                    } else if applied {
+                                        0x6EE7B7
+                                    } else {
+                                        0x041210
+                                    }))
+                                    .when(!is_streaming, |el| {
+                                        el.cursor_pointer().on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.state.update(cx, |s, cx| {
+                                                    s.apply_benchmark_recommendation(rec);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                    })
+                                    .child(if applied {
+                                        t.recommendation_applied
+                                    } else {
+                                        t.apply_recommendation
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if is_streaming {
+                                        TEXT_DIM
+                                    } else {
+                                        TEXT_PRIMARY
+                                    }))
+                                    .when(!is_streaming, |el| {
+                                        el.cursor_pointer().on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let ip = retest_ip.clone();
+                                                let name = retest_name.clone();
+                                                this.state.update(cx, |s, cx| {
+                                                    s.start_network_test_for(
+                                                        ip,
+                                                        retest_port,
+                                                        name,
+                                                        retest_caps,
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                    })
+                                    .child(t.retest),
+                            ),
+                    );
+            } else if let Some(ref err) = bench_snap.error {
+                card = card
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFCA5A5))
+                                    .child(t.lan_test),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.clear_benchmark_state();
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .child(t.dismiss),
                             ),
                     )
                     .child(
                         div()
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(ACCENT_TEAL))
+                            .w_full()
                             .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x041210))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| {
-                                        s.set_bitrate_mbps(rec_br);
-                                        s.set_transport(rec_tr);
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child(t.apply_recommendation),
+                            .text_color(rgb(0xFCA5A5))
+                            .child(err.clone()),
                     );
-            } else if let Some(ref err) = bench_snap.error {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0xFCA5A5))
-                        .child(format!("LAN Test: {}", err)),
-                );
             }
             Some(card)
         } else {
@@ -1775,6 +2242,7 @@ impl Render for LocalCastView {
         };
 
         let can_manual_cast = !is_streaming && !manual_ip.trim().is_empty();
+        let can_manual_test = !is_streaming && !bench_snap.running && !manual_ip.trim().is_empty();
         let manual_card = div()
             .w_full()
             .min_w_0()
@@ -1795,15 +2263,58 @@ impl Render for LocalCastView {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap_2()
                     .child(self.render_text_input(
                         ActiveField::ManualIp,
                         &manual_ip,
                         t.ip_placeholder,
                         cx,
-                    ))
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if can_manual_test {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_DIM
+                            }))
+                            .when(can_manual_test, |el| {
+                                el.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            s.start_network_test_manual();
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .child(if bench_snap.running {
+                                t.lan_testing
+                            } else {
+                                t.lan_test
+                            }),
+                    )
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1889,10 +2400,57 @@ impl Render for LocalCastView {
             .gap_2()
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .child(t.presets_label),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(t.presets_label),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(if bench_snap.running {
+                                0x0E2F2C
+                            } else {
+                                BG_ELEVATED
+                            }))
+                            .border_1()
+                            .border_color(rgb(if bench_snap.running {
+                                ACCENT_TEAL
+                            } else {
+                                BORDER_SUBTLE
+                            }))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if is_streaming {
+                                TEXT_DIM
+                            } else {
+                                ACCENT_TEAL_LIGHT
+                            }))
+                            .when(!is_streaming && !bench_snap.running, |el| {
+                                el.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            s.start_network_test_auto();
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .child(if bench_snap.running {
+                                format!("{} {}", spinner, t.lan_testing)
+                            } else {
+                                t.lan_test.to_string()
+                            }),
+                    ),
             )
             .child(
                 div()

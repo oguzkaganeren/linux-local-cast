@@ -163,6 +163,10 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
 
         let mut bench_start: Option<Instant> = None;
         let mut bench_bytes = 0u64;
+        let mut prev_bench: Option<Instant> = None;
+        let mut prev_delta_us: Option<i64> = None;
+        let mut jitter_sum_us: u64 = 0;
+        let mut jitter_samples: u64 = 0;
         loop {
             match read_frame_maybe_encrypted(&mut reader, None) {
                 Ok((FRAME_TYPE_PING, pts_us, _)) => {
@@ -170,9 +174,19 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
                     let _ = writer.flush();
                 }
                 Ok((FRAME_TYPE_BENCH, _, payload)) => {
+                    let now = Instant::now();
                     if bench_start.is_none() {
-                        bench_start = Some(Instant::now());
+                        bench_start = Some(now);
                     }
+                    if let Some(prev) = prev_bench {
+                        let delta_us = now.duration_since(prev).as_micros() as i64;
+                        if let Some(prev_d) = prev_delta_us {
+                            jitter_sum_us += (delta_us - prev_d).unsigned_abs();
+                            jitter_samples += 1;
+                        }
+                        prev_delta_us = Some(delta_us);
+                    }
+                    prev_bench = Some(now);
                     bench_bytes += payload.len() as u64;
                 }
                 Ok((FRAME_TYPE_STOP, _, _)) => {
@@ -180,10 +194,15 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
                         .map(|t| t.elapsed().as_millis() as u32)
                         .unwrap_or(1)
                         .max(1);
+                    let avg_jitter_us = if jitter_samples > 0 {
+                        (jitter_sum_us / jitter_samples) as u32
+                    } else {
+                        0
+                    };
                     let ack = BenchAckPacket {
                         bytes_received: bench_bytes,
                         duration_ms: dur_ms,
-                        jitter_us: 0,
+                        jitter_us: avg_jitter_us,
                     };
                     let _ = write_frame_maybe_encrypted(
                         &mut writer,

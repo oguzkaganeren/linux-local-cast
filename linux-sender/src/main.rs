@@ -36,6 +36,7 @@ fn print_help() {
            --cast <IP_OR_NAME>    Automatically cast to the given TV IP or name\n\
            --stop                 Stop active cast on a running LocalCast instance\n\
            --quit                 Quit a running LocalCast instance\n\
+           --network-test <IP>    Run a LAN network test against a TV IP and print recommended settings\n\
            --test-receiver        Run local PC receiver simulator (add --no-play for counters only)\n\
            -v, --version          Print version\n\
            -h, --help             Print this help message",
@@ -58,6 +59,28 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--test-receiver") {
         let play_media = !args.iter().any(|a| a == "--no-play");
         return test_receiver::run_test_receiver(play_media);
+    }
+
+    let mut network_test_ip: Option<String> = None;
+    {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--network-test" {
+                if let Some(next) = args.get(i + 1) {
+                    network_test_ip = Some(next.clone());
+                    break;
+                }
+            } else if let Some(rest) = args[i].strip_prefix("--network-test=") {
+                if !rest.trim().is_empty() {
+                    network_test_ip = Some(rest.trim().to_string());
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    if let Some(ip) = network_test_ip {
+        return run_cli_network_test(&ip);
     }
 
     let start_minimized = args.iter().any(|a| a == "--minimized");
@@ -117,5 +140,99 @@ fn main() -> Result<()> {
         initial_cast_target: cast_target,
         instance_guard,
     });
+    Ok(())
+}
+
+fn run_cli_network_test(ip: &str) -> Result<()> {
+    let saved = settings::load();
+    let lang = saved.lang;
+    let t = i18n::strings(lang);
+    let sender_id = if saved.client_id.trim().is_empty() {
+        settings::generate_client_id()
+    } else {
+        saved.client_id
+    };
+
+    let (host, port) = if let Some((h, p)) = ip.rsplit_once(':') {
+        if let Ok(port_num) = p.parse::<u16>() {
+            (h, port_num)
+        } else {
+            (ip, protocol::STREAM_PORT)
+        }
+    } else {
+        (ip, protocol::STREAM_PORT)
+    };
+
+    println!("{} -> {}:{}", t.lan_test, host, port);
+    let res = benchmark::run_benchmark_blocking(
+        host,
+        port,
+        &format!("TV ({})", host),
+        benchmark::TargetCapabilities::default(),
+        &sender_id,
+        None,
+        |phase| println!("  ... {}", phase.localize(lang)),
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+
+    let rec = res.recommendation;
+    let tr = match rec.transport {
+        streamer::TransportChoice::Udp => "UDP+FEC",
+        streamer::TransportChoice::Tcp => "TCP",
+    };
+    let mode = match rec.mode {
+        streamer::StreamMode::Game => t.mode_game,
+        streamer::StreamMode::Smooth => t.mode_smooth,
+    };
+    let codec = match rec.codec {
+        streamer::CodecChoice::Auto => t.codec_auto,
+        streamer::CodecChoice::Av1 => "AV1",
+        streamer::CodecChoice::H265 => "H.265",
+        streamer::CodecChoice::H264 => "H.264",
+    };
+    let audio = match rec.audio_codec {
+        streamer::AudioCodecChoice::Auto => t.codec_auto,
+        streamer::AudioCodecChoice::Opus => "Opus",
+        streamer::AudioCodecChoice::Pcm => "PCM",
+    };
+
+    println!();
+    println!("{:<20}: {}", "Quality", res.quality.localize(lang));
+    println!(
+        "{:<20}: {:.1} Mbps",
+        t.metric_bandwidth, res.throughput_mbps
+    );
+    println!(
+        "{:<20}: avg {:.1} ms (min {:.1} ms / p95 {:.1} ms / max {:.1} ms)",
+        t.metric_latency, res.rtt_ms, res.rtt_min_ms, res.rtt_p95_ms, res.rtt_max_ms
+    );
+    println!(
+        "{:<20}: {:.1} ms (spikes: {})",
+        t.metric_jitter, res.jitter_ms, res.spike_count
+    );
+    println!("{:<20}: {}", "Note", res.reason.localize(lang));
+    println!();
+    println!("{}:", t.recommended_settings);
+    println!(
+        "  {:<14}: {} @ {} FPS",
+        t.resolution,
+        rec.resolution.short_label(),
+        rec.fps
+    );
+    println!("  {:<14}: {} Mbps", t.bitrate, rec.bitrate_mbps);
+    println!("  {:<14}: {}", t.transport, tr);
+    println!("  {:<14}: {}", t.stream_mode, mode);
+    println!("  {:<14}: {}", t.codec, codec);
+    println!("  {:<14}: {}", t.tab_audio, audio);
+    println!(
+        "  {:<14}: {}",
+        "ABR",
+        if rec.adaptive_bitrate { t.abr_on } else { t.abr_off }
+    );
+    println!(
+        "  {:<14}: {}",
+        "10-bit",
+        if rec.color_10bit { t.abr_on } else { t.abr_off }
+    );
     Ok(())
 }

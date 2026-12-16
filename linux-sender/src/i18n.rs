@@ -1,3 +1,4 @@
+use crate::benchmark::{BenchmarkPhase, NetworkQuality, RecommendationReason};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -92,6 +93,13 @@ pub struct Strings {
     pub lan_test: &'static str,
     pub lan_testing: &'static str,
     pub apply_recommendation: &'static str,
+    pub recommendation_applied: &'static str,
+    pub recommended_settings: &'static str,
+    pub retest: &'static str,
+    pub metric_bandwidth: &'static str,
+    pub metric_latency: &'static str,
+    pub metric_jitter: &'static str,
+    pub network_test_no_target: &'static str,
     pub update_tv: &'static str,
     pub diag_log: &'static str,
     pub pin_label: &'static str,
@@ -180,9 +188,16 @@ pub fn strings(lang: Language) -> Strings {
             preset_game: "Game 1080p60",
             preset_cinema: "Cinema 4K 10b",
             preset_low_bw: "Low Wi-Fi",
-            lan_test: "LAN Test",
+            lan_test: "Network Test",
             lan_testing: "Testing...",
-            apply_recommendation: "Apply",
+            apply_recommendation: "Apply Recommended",
+            recommendation_applied: "✓ Applied",
+            recommended_settings: "Recommended Settings",
+            retest: "Re-test",
+            metric_bandwidth: "Bandwidth",
+            metric_latency: "Latency (Avg/P95)",
+            metric_jitter: "Jitter",
+            network_test_no_target: "Discover a TV or enter a manual TV IP first to run the network test.",
             update_tv: "Update TV",
             diag_log: "Diagnostic Log (logs/)",
             pin_label: "TV Pairing PIN (Optional)",
@@ -270,7 +285,14 @@ pub fn strings(lang: Language) -> Strings {
             preset_low_bw: "Zayıf Wi-Fi",
             lan_test: "Ağ Testi",
             lan_testing: "Ölçülüyor...",
-            apply_recommendation: "Uygula",
+            apply_recommendation: "Önerilen Ayarları Uygula",
+            recommendation_applied: "✓ Uygulandı",
+            recommended_settings: "Önerilen Ayarlar",
+            retest: "Tekrar Test Et",
+            metric_bandwidth: "Bant Genişliği",
+            metric_latency: "Gecikme (Ort/P95)",
+            metric_jitter: "Dalgalanma (Jitter)",
+            network_test_no_target: "Ağ testi yapmak için önce bir TV bulun veya manuel IP girin.",
             update_tv: "TV Güncelle",
             diag_log: "Tanı Logu Kaydet (logs/)",
             pin_label: "TV Eşleştirme PIN (Opsiyonel)",
@@ -356,9 +378,16 @@ pub fn strings(lang: Language) -> Strings {
             preset_game: "Gaming 1080p60",
             preset_cinema: "Kino 4K 10-Bit",
             preset_low_bw: "Schwaches WLAN",
-            lan_test: "LAN-Test",
+            lan_test: "Netzwerktest",
             lan_testing: "Teste...",
-            apply_recommendation: "Anwenden",
+            apply_recommendation: "Empfohlene anwenden",
+            recommendation_applied: "✓ Angewendet",
+            recommended_settings: "Empfohlene Einstellungen",
+            retest: "Erneut testen",
+            metric_bandwidth: "Bandbreite",
+            metric_latency: "Latenz (Ø/P95)",
+            metric_jitter: "Jitter",
+            network_test_no_target: "Suchen Sie zuerst einen TV oder geben Sie eine TV-IP für den Netzwerktest ein.",
             update_tv: "TV-Update",
             diag_log: "Diagnose-Log (logs/)",
             pin_label: "TV-Kopplungs-PIN (Optional)",
@@ -843,6 +872,102 @@ impl AdbStatus {
             }
             (Language::De, AdbStatus::InstalledAndLaunched { tv_ip }) => {
                 format!("LocalCast TV wurde installiert und auf {} gestartet!", tv_ip)
+            }
+        }
+    }
+}
+
+impl BenchmarkPhase {
+    pub fn localize(&self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::En, BenchmarkPhase::Connecting) => "Connecting to TV...",
+            (Language::Tr, BenchmarkPhase::Connecting) => "TV'ye bağlanılıyor...",
+            (Language::De, BenchmarkPhase::Connecting) => "Verbinde mit TV...",
+
+            (Language::En, BenchmarkPhase::MeasuringLatency) => "Measuring latency & jitter...",
+            (Language::Tr, BenchmarkPhase::MeasuringLatency) => "Gecikme ve dalgalanma ölçülüyor...",
+            (Language::De, BenchmarkPhase::MeasuringLatency) => "Messe Latenz & Jitter...",
+
+            (Language::En, BenchmarkPhase::MeasuringBandwidth) => "Measuring bandwidth...",
+            (Language::Tr, BenchmarkPhase::MeasuringBandwidth) => "Bant genişliği ölçülüyor...",
+            (Language::De, BenchmarkPhase::MeasuringBandwidth) => "Messe Bandbreite...",
+        }
+    }
+}
+
+impl NetworkQuality {
+    pub fn localize(&self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::En, NetworkQuality::Excellent) => "Excellent",
+            (Language::Tr, NetworkQuality::Excellent) => "Mükemmel",
+            (Language::De, NetworkQuality::Excellent) => "Ausgezeichnet",
+
+            (Language::En, NetworkQuality::Good) => "Good",
+            (Language::Tr, NetworkQuality::Good) => "İyi",
+            (Language::De, NetworkQuality::Good) => "Gut",
+
+            (Language::En, NetworkQuality::Fair) => "Fair",
+            (Language::Tr, NetworkQuality::Fair) => "Orta",
+            (Language::De, NetworkQuality::Fair) => "Mittel",
+
+            (Language::En, NetworkQuality::Weak) => "Weak",
+            (Language::Tr, NetworkQuality::Weak) => "Zayıf",
+            (Language::De, NetworkQuality::Weak) => "Schwach",
+        }
+    }
+}
+
+impl RecommendationReason {
+    pub fn localize(&self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::En, RecommendationReason::ExcellentLink) => {
+                "Fast, low-latency link — ideal for high bitrate and UDP+FEC low-latency streaming."
+            }
+            (Language::Tr, RecommendationReason::ExcellentLink) => {
+                "Hızlı ve düşük gecikmeli bağlantı — yüksek bitrate ve UDP+FEC düşük gecikme için ideal."
+            }
+            (Language::De, RecommendationReason::ExcellentLink) => {
+                "Schnelle Verbindung mit geringer Latenz — ideal für hohe Bitrate und UDP+FEC."
+            }
+
+            (Language::En, RecommendationReason::GoodLink) => {
+                "Solid local network — smooth 60 FPS streaming with balanced bitrate works reliably."
+            }
+            (Language::Tr, RecommendationReason::GoodLink) => {
+                "Sağlam yerel ağ — dengeli bitrate ile akıcı 60 FPS yayın için uygun."
+            }
+            (Language::De, RecommendationReason::GoodLink) => {
+                "Stabiles lokales Netzwerk — flüssiges 60-FPS-Streaming mit ausgewogener Bitrate."
+            }
+
+            (Language::En, RecommendationReason::JitteryLink) => {
+                "Latency spikes/jitter detected — TCP + Smooth mode + ABR recommended to prevent stutters."
+            }
+            (Language::Tr, RecommendationReason::JitteryLink) => {
+                "Gecikme dalgalanması (jitter) tespit edildi — takılmayı önlemek için TCP + Akıcı mod + ABR önerilir."
+            }
+            (Language::De, RecommendationReason::JitteryLink) => {
+                "Latenzschwankungen (Jitter) erkannt — TCP + Flüssig-Modus + ABR gegen Ruckler empfohlen."
+            }
+
+            (Language::En, RecommendationReason::LimitedBandwidth) => {
+                "Moderate bandwidth — balanced resolution, bitrate, and efficient codec recommended."
+            }
+            (Language::Tr, RecommendationReason::LimitedBandwidth) => {
+                "Sınırlı bant genişliği — dengeli çözünürlük, bitrate ve verimli kodek önerilir."
+            }
+            (Language::De, RecommendationReason::LimitedBandwidth) => {
+                "Begrenzte Bandbreite — ausgewogene Auflösung, Bitrate und effizienter Codec empfohlen."
+            }
+
+            (Language::En, RecommendationReason::WeakLink) => {
+                "Weak or congested network — 720p over TCP with ABR recommended to avoid freezes."
+            }
+            (Language::Tr, RecommendationReason::WeakLink) => {
+                "Zayıf veya yoğun ağ — donmaları önlemek için TCP + ABR ile 720p yayın önerilir."
+            }
+            (Language::De, RecommendationReason::WeakLink) => {
+                "Schwaches oder ausgelastetes Netzwerk — 720p über TCP mit ABR gegen Aussetzer empfohlen."
             }
         }
     }

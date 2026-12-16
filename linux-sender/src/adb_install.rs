@@ -220,6 +220,176 @@ fn run_command_with_timeout(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdbTargetState {
+    Online,
+    Offline,
+    Unauthorized,
+    NotListed,
+}
+
+fn parse_adb_device_state(devices_output: &str, target: &str) -> AdbTargetState {
+    for line in devices_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("List of devices") {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(serial) = parts.next() else {
+            continue;
+        };
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        if serial == target {
+            return match state {
+                "device" => AdbTargetState::Online,
+                "offline" => AdbTargetState::Offline,
+                "unauthorized" => AdbTargetState::Unauthorized,
+                _ => AdbTargetState::Offline,
+            };
+        }
+    }
+    AdbTargetState::NotListed
+}
+
+fn is_transient_offline_error(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("device offline")
+        || lower.contains("device '") && lower.contains("not found")
+        || lower.contains("error: closed")
+        || lower.contains("protocol fault")
+}
+
+fn query_adb_target_state(adb_bin: &str, target: &str) -> AdbTargetState {
+    match run_command_with_timeout(adb_bin, &["devices"], Duration::from_secs(5)) {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            parse_adb_device_state(&text, target)
+        }
+        Err(_) => AdbTargetState::NotListed,
+    }
+}
+
+fn adb_connect_once(adb_bin: &str, target: &str) -> Result<String, AdbStatus> {
+    let conn = run_command_with_timeout(adb_bin, &["connect", target], Duration::from_secs(12))
+        .map_err(|e| AdbStatus::ConnectError {
+            detail: e.to_string(),
+        })?;
+    let conn_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&conn.stdout),
+        String::from_utf8_lossy(&conn.stderr)
+    );
+    if !conn.status.success()
+        || (!conn_out.contains("connected to") && !conn_out.contains("already connected"))
+    {
+        return Err(AdbStatus::ConnectFailed {
+            target: target.to_string(),
+            detail: conn_out.trim().to_string(),
+        });
+    }
+    Ok(conn_out)
+}
+
+/// Ensures the ADB target is cleanly connected and in the `device` (online) state.
+/// Automatically flushes stale `offline` transports (a common ADB TCP/IP quirk where
+/// `adb connect` says "already connected" while the transport is stuck offline) and
+/// waits for the TV's USB/Network debugging authorization prompt if `unauthorized`.
+fn ensure_adb_online(
+    adb_bin: &str,
+    target: &str,
+    force_reconnect: bool,
+) -> Result<(), AdbStatus> {
+    let initial_state = query_adb_target_state(adb_bin, target);
+    if !force_reconnect && initial_state == AdbTargetState::Online {
+        return Ok(());
+    }
+
+    if force_reconnect || initial_state == AdbTargetState::Offline {
+        let _ = run_command_with_timeout(adb_bin, &["disconnect", target], Duration::from_secs(4));
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    // Attempt connection (with one retry after flushing stale state if needed)
+    let mut last_err: Option<AdbStatus> = None;
+    for attempt in 0..2 {
+        match adb_connect_once(adb_bin, target) {
+            Ok(out) => {
+                // If adb claimed "already connected" but transport is actually offline, force a clean cycle
+                if out.contains("already connected")
+                    && query_adb_target_state(adb_bin, target) == AdbTargetState::Offline
+                {
+                    let _ = run_command_with_timeout(
+                        adb_bin,
+                        &["disconnect", target],
+                        Duration::from_secs(4),
+                    );
+                    thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt == 0 {
+                    let _ = run_command_with_timeout(
+                        adb_bin,
+                        &["disconnect", target],
+                        Duration::from_secs(4),
+                    );
+                    thread::sleep(Duration::from_millis(350));
+                }
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        return Err(err);
+    }
+
+    // Wait for target to transition from offline/unauthorized -> online (`device`)
+    let wait_start = Instant::now();
+    let mut offline_since: Option<Instant> = None;
+    let mut reconnect_attempts = 0u32;
+
+    loop {
+        match query_adb_target_state(adb_bin, target) {
+            AdbTargetState::Online => return Ok(()),
+            AdbTargetState::Unauthorized => {
+                offline_since = None;
+                if wait_start.elapsed() >= Duration::from_secs(20) {
+                    return Err(AdbStatus::ConnectFailed {
+                        target: target.to_string(),
+                        detail: "Device unauthorized — accept the ADB debugging prompt on your TV"
+                            .to_string(),
+                    });
+                }
+            }
+            AdbTargetState::Offline | AdbTargetState::NotListed => {
+                let since = *offline_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(1500) && reconnect_attempts < 2 {
+                    reconnect_attempts += 1;
+                    let _ = run_command_with_timeout(
+                        adb_bin,
+                        &["disconnect", target],
+                        Duration::from_secs(4),
+                    );
+                    thread::sleep(Duration::from_millis(300));
+                    let _ = adb_connect_once(adb_bin, target);
+                    offline_since = Some(Instant::now());
+                } else if wait_start.elapsed() >= Duration::from_secs(10) {
+                    return Err(AdbStatus::ConnectFailed {
+                        target: target.to_string(),
+                        detail: "Device remained offline after reconnect".to_string(),
+                    });
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
 fn run_adb_flow(
     tv_ip: &str,
     apk_path: &str,
@@ -254,23 +424,7 @@ fn run_adb_flow(
         },
     );
 
-    let conn = run_command_with_timeout(&adb_bin, &["connect", &target], Duration::from_secs(15))
-        .map_err(|e| AdbStatus::ConnectError {
-            detail: e.to_string(),
-        })?;
-    let conn_out = format!(
-        "{}{}",
-        String::from_utf8_lossy(&conn.stdout),
-        String::from_utf8_lossy(&conn.stderr)
-    );
-    if !conn.status.success()
-        || (!conn_out.contains("connected to") && !conn_out.contains("already connected"))
-    {
-        return Err(AdbStatus::ConnectFailed {
-            target,
-            detail: conn_out.trim().to_string(),
-        });
-    }
+    ensure_adb_online(&adb_bin, &target, false)?;
 
     update_status(
         state,
@@ -279,22 +433,52 @@ fn run_adb_flow(
         },
     );
 
-    let install = run_command_with_timeout(
-        &adb_bin,
-        &["-s", &target, "install", "-r", &safe_apk_path],
-        Duration::from_secs(60),
-    )
-    .map_err(|e| AdbStatus::InstallError {
-        detail: e.to_string(),
-    })?;
-    let inst_out = format!(
-        "{}{}",
-        String::from_utf8_lossy(&install.stdout),
-        String::from_utf8_lossy(&install.stderr)
-    );
-    if !install.status.success() || !inst_out.contains("Success") {
+    let mut install_out = String::new();
+    let mut installed = false;
+    for attempt in 0..2 {
+        let install = run_command_with_timeout(
+            &adb_bin,
+            &["-s", &target, "install", "-r", &safe_apk_path],
+            Duration::from_secs(60),
+        )
+        .map_err(|e| AdbStatus::InstallError {
+            detail: e.to_string(),
+        })?;
+        install_out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&install.stdout),
+            String::from_utf8_lossy(&install.stderr)
+        );
+        if install.status.success() && install_out.contains("Success") {
+            installed = true;
+            break;
+        }
+        if attempt == 0 && is_transient_offline_error(&install_out) {
+            log::warn!(
+                "ADB install hit transient offline state on {}; reconnecting and retrying once",
+                target
+            );
+            update_status(
+                state,
+                AdbStatus::WaitingForTvApproval {
+                    target: target.clone(),
+                },
+            );
+            ensure_adb_online(&adb_bin, &target, true)?;
+            update_status(
+                state,
+                AdbStatus::InstallingApk {
+                    apk_path: safe_apk_path.clone(),
+                },
+            );
+            continue;
+        }
+        break;
+    }
+
+    if !installed {
         return Err(AdbStatus::InstallFailed {
-            detail: inst_out.trim().to_string(),
+            detail: install_out.trim().to_string(),
         });
     }
 
@@ -331,5 +515,36 @@ mod tests {
         assert!(parse_adb_target("-H 1.2.3.4").is_err());
         assert!(parse_adb_target("--help").is_err());
         assert!(parse_adb_target("192.168.1.50;id").is_err());
+    }
+
+    #[test]
+    fn parses_adb_device_states_and_offline_errors() {
+        let sample = "\
+List of devices attached
+192.168.1.50:5555\toffline
+192.168.1.51:5555\tdevice
+192.168.1.52:5555\tunauthorized
+";
+        assert_eq!(
+            parse_adb_device_state(sample, "192.168.1.50:5555"),
+            AdbTargetState::Offline
+        );
+        assert_eq!(
+            parse_adb_device_state(sample, "192.168.1.51:5555"),
+            AdbTargetState::Online
+        );
+        assert_eq!(
+            parse_adb_device_state(sample, "192.168.1.52:5555"),
+            AdbTargetState::Unauthorized
+        );
+        assert_eq!(
+            parse_adb_device_state(sample, "192.168.1.99:5555"),
+            AdbTargetState::NotListed
+        );
+
+        assert!(is_transient_offline_error("adb: device offline"));
+        assert!(is_transient_offline_error("error: device '192.168.1.50:5555' not found"));
+        assert!(is_transient_offline_error("adb: error: closed"));
+        assert!(!is_transient_offline_error("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]"));
     }
 }
