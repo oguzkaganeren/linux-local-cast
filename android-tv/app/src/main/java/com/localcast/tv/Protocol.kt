@@ -2,11 +2,13 @@ package com.localcast.tv
 
 import org.json.JSONObject
 import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.IOException
 
 object Protocol {
     const val DISCOVERY_PORT = 53318
     const val STREAM_PORT = 53320
+    const val UDP_VIDEO_PORT = 53321
     const val MULTICAST_ADDR = "224.0.0.167"
     const val PROTOCOL_VERSION = 1
 
@@ -14,9 +16,17 @@ object Protocol {
     const val FRAME_TYPE_AUDIO: Byte = 0x02
     const val FRAME_TYPE_PING: Byte = 0x03
     const val FRAME_TYPE_STOP: Byte = 0x04
+    const val FRAME_TYPE_KEYFRAME_REQ: Byte = 0x05
+    const val FRAME_TYPE_STATS: Byte = 0x06
+    const val FRAME_TYPE_PONG: Byte = 0x07
+
+    const val UDP_MAGIC: Int = 0x4C43
+    const val UDP_FLAG_DATA: Byte = 0x00
+    const val UDP_FLAG_PARITY: Byte = 0x01
+    const val UDP_HEADER_LEN: Int = 20
 
     const val MAX_FRAME_SIZE = 16 * 1024 * 1024 // 16 MiB
-    const val MAX_AUDIO_FRAME_SIZE = 256 * 1024 // 256 KiB cap for PCM audio chunks
+    const val MAX_AUDIO_FRAME_SIZE = 256 * 1024 // 256 KiB cap for PCM/Opus audio chunks
 }
 
 data class StartHandshake(
@@ -25,14 +35,23 @@ data class StartHandshake(
     val fps: Int,
     val videoCodec: String,
     val lowLatency: Boolean,
+    val transport: String,
+    val feedback: Boolean,
     val audioEnabled: Boolean,
     val audioSampleRate: Int,
     val audioChannels: Int,
+    val audioFormat: String,
     val senderName: String
 ) {
     val isHevc: Boolean
         get() = videoCodec.equals("h265", ignoreCase = true) ||
             videoCodec.equals("hevc", ignoreCase = true)
+
+    val isUdpTransport: Boolean
+        get() = transport.equals("udp", ignoreCase = true)
+
+    val isOpusAudio: Boolean
+        get() = audioFormat.equals("opus", ignoreCase = true)
 
     companion object {
         fun fromJson(line: String): StartHandshake {
@@ -50,9 +69,18 @@ data class StartHandshake(
                 else -> throw IOException("Unsupported video codec: $rawCodec")
             }
             val lowLatency = obj.optBoolean("low_latency", true)
+            val rawTransport = obj.optString("transport", "tcp").trim().lowercase()
+            val transport = if (rawTransport == "udp") "udp" else "tcp"
+            val feedback = obj.optBoolean("feedback", false)
             val audioEnabled = obj.optBoolean("audio_enabled", false)
             val audioSampleRate = obj.optInt("audio_sample_rate", 48000)
             val audioChannels = obj.optInt("audio_channels", 2)
+            val rawAudioFmt = obj.optString("audio_format", "pcm_s16le").trim().lowercase()
+            val audioFormat = when (rawAudioFmt) {
+                "", "pcm_s16le" -> "pcm_s16le"
+                "opus" -> "opus"
+                else -> throw IOException("Unsupported audio format: $rawAudioFmt")
+            }
             val senderName = obj.optString("sender_name", "Linux PC").trim().take(128).ifEmpty { "Linux PC" }
 
             if (width !in 160..7680 || height !in 120..4320) {
@@ -76,13 +104,59 @@ data class StartHandshake(
                 fps = fps,
                 videoCodec = videoCodec,
                 lowLatency = lowLatency,
+                transport = transport,
+                feedback = feedback,
                 audioEnabled = audioEnabled,
                 audioSampleRate = audioSampleRate,
                 audioChannels = audioChannels,
+                audioFormat = audioFormat,
                 senderName = senderName
             )
         }
     }
+}
+
+@Throws(IOException::class)
+fun writeControlFrame(
+    out: DataOutputStream,
+    frameType: Byte,
+    ptsUs: Long,
+    payload: ByteArray = ByteArray(0)
+) {
+    out.writeByte(frameType.toInt())
+    out.writeLong(ptsUs)
+    out.writeInt(payload.size)
+    if (payload.isNotEmpty()) {
+        out.write(payload)
+    }
+    out.flush()
+}
+
+fun encodeTelemetryPayload(
+    renderFpsX10: Int,
+    decodeUsAvg: Int,
+    droppedFrames: Int,
+    queueDepth: Int
+): ByteArray {
+    val buf = ByteArray(12)
+    val fpsClamped = renderFpsX10.coerceIn(0, 0xFFFF)
+    val decClamped = decodeUsAvg.coerceAtLeast(0)
+    val dropClamped = droppedFrames.coerceAtLeast(0)
+    val qClamped = queueDepth.coerceIn(0, 0xFFFF)
+
+    buf[0] = ((fpsClamped ushr 8) and 0xFF).toByte()
+    buf[1] = (fpsClamped and 0xFF).toByte()
+    buf[2] = ((decClamped ushr 24) and 0xFF).toByte()
+    buf[3] = ((decClamped ushr 16) and 0xFF).toByte()
+    buf[4] = ((decClamped ushr 8) and 0xFF).toByte()
+    buf[5] = (decClamped and 0xFF).toByte()
+    buf[6] = ((dropClamped ushr 24) and 0xFF).toByte()
+    buf[7] = ((dropClamped ushr 16) and 0xFF).toByte()
+    buf[8] = ((dropClamped ushr 8) and 0xFF).toByte()
+    buf[9] = (dropClamped and 0xFF).toByte()
+    buf[10] = ((qClamped ushr 8) and 0xFF).toByte()
+    buf[11] = (qClamped and 0xFF).toByte()
+    return buf
 }
 
 class ReusableMediaFrame(initialCapacity: Int = 256 * 1024) {

@@ -1,6 +1,6 @@
 use crate::i18n::{strings, Language};
 use crate::settings::ResolutionPreset;
-use crate::streamer::{CodecChoice, EncoderChoice, StreamMode};
+use crate::streamer::{AudioCodecChoice, CodecChoice, EncoderChoice, StreamMode, TransportChoice};
 use ksni::blocking::TrayMethods;
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 use std::sync::mpsc;
@@ -11,6 +11,8 @@ pub struct CastTarget {
     pub port: u16,
     pub name: String,
     pub supports_h265: bool,
+    pub supports_h265_10bit: bool,
+    pub supports_opus: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +29,9 @@ pub struct TraySnapshot {
     pub encoder: EncoderChoice,
     pub codec: CodecChoice,
     pub mode: StreamMode,
+    pub transport: TransportChoice,
+    pub audio_codec: AudioCodecChoice,
+    pub color_10bit: bool,
     pub adaptive_bitrate: bool,
     pub audio_enabled: bool,
 }
@@ -45,6 +50,9 @@ pub enum TrayCommand {
     SetEncoder(EncoderChoice),
     SetCodec(CodecChoice),
     SetMode(StreamMode),
+    SetTransport(TransportChoice),
+    SetAudioCodec(AudioCodecChoice),
+    ToggleColor10Bit,
     ToggleAdaptiveBitrate,
     ToggleAudio,
     Quit,
@@ -260,6 +268,7 @@ impl Tray for LocalCastTray {
 
         // Pre-cast settings (disabled while streaming, matching GUI behavior)
         let resolutions = [
+            ResolutionPreset::Native,
             ResolutionPreset::Hd720,
             ResolutionPreset::Fhd1080,
             ResolutionPreset::Qhd1440,
@@ -438,6 +447,96 @@ impl Tray for LocalCastTray {
                         .collect(),
                 }
                 .into()],
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        let transports = [
+            (TransportChoice::Udp, t.transport_udp),
+            (TransportChoice::Tcp, t.transport_tcp),
+        ];
+        let tr_selected = transports
+            .iter()
+            .position(|&(tr, _)| tr == self.state.transport)
+            .unwrap_or(0);
+        let tr_label = transports
+            .get(tr_selected)
+            .map(|(_, l)| *l)
+            .unwrap_or(t.transport_udp);
+        items.push(
+            SubMenu {
+                label: format!("{} ({})", t.transport, tr_label),
+                enabled: !is_streaming,
+                submenu: vec![RadioGroup {
+                    selected: tr_selected,
+                    select: Box::new(move |this: &mut Self, idx| {
+                        if let Some(&(tr, _)) = transports.get(idx) {
+                            this.send(TrayCommand::SetTransport(tr));
+                        }
+                    }),
+                    options: transports
+                        .iter()
+                        .map(|(_, lbl)| RadioItem {
+                            label: (*lbl).into(),
+                            enabled: !is_streaming,
+                            ..Default::default()
+                        })
+                        .collect(),
+                }
+                .into()],
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        let audio_codecs = [
+            (AudioCodecChoice::Auto, t.codec_auto),
+            (AudioCodecChoice::Opus, "Opus"),
+            (AudioCodecChoice::Pcm, "PCM"),
+        ];
+        let ac_selected = audio_codecs
+            .iter()
+            .position(|&(ac, _)| ac == self.state.audio_codec)
+            .unwrap_or(0);
+        let ac_label = audio_codecs
+            .get(ac_selected)
+            .map(|(_, l)| *l)
+            .unwrap_or(t.codec_auto);
+        items.push(
+            SubMenu {
+                label: format!("{} ({})", t.audio_codec, ac_label),
+                enabled: !is_streaming,
+                submenu: vec![RadioGroup {
+                    selected: ac_selected,
+                    select: Box::new(move |this: &mut Self, idx| {
+                        if let Some(&(ac, _)) = audio_codecs.get(idx) {
+                            this.send(TrayCommand::SetAudioCodec(ac));
+                        }
+                    }),
+                    options: audio_codecs
+                        .iter()
+                        .map(|(_, lbl)| RadioItem {
+                            label: (*lbl).into(),
+                            enabled: !is_streaming,
+                            ..Default::default()
+                        })
+                        .collect(),
+                }
+                .into()],
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            CheckmarkItem {
+                label: t.color_10bit.into(),
+                checked: self.state.color_10bit,
+                enabled: !is_streaming,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleColor10Bit);
+                }),
                 ..Default::default()
             }
             .into(),

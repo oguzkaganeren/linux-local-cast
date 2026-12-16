@@ -1,6 +1,7 @@
 package com.localcast.tv
 
 import android.content.Context
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.net.wifi.WifiManager
@@ -40,34 +41,59 @@ class DiscoveryService(
         return created
     }
 
-    private fun detectSupportedCodecs(): List<String> {
-        val supported = mutableListOf("h264")
+    private fun detectSupportedCodecs(): Pair<List<String>, List<String>> {
+        val videoCodecs = mutableListOf("h264")
+        val audioCodecs = mutableListOf("pcm_s16le")
         try {
             val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            val hasHwHevc = codecs.any { info ->
-                if (info.isEncoder) return@any false
-                if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }) {
-                    return@any false
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var hasHwHevc = false
+            var hasHwHevc10Bit = false
+            var hasOpus = false
+
+            for (info in codecs) {
+                if (info.isEncoder) continue
+                val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     info.isHardwareAccelerated
                 } else {
                     val name = info.name.lowercase()
                     !name.startsWith("omx.google.") && !name.startsWith("c2.android.") && !name.contains("sw")
                 }
+
+                if (isHw && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }) {
+                    hasHwHevc = true
+                    try {
+                        val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                        if (caps.profileLevels.any {
+                                it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                                    it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                            }
+                        ) {
+                            hasHwHevc10Bit = true
+                        }
+                    } catch (_: Exception) {}
+                }
+
+                if (info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_AUDIO_OPUS, ignoreCase = true) }) {
+                    hasOpus = true
+                }
             }
-            if (hasHwHevc) {
-                supported.add("h265")
-            }
+
+            if (hasHwHevc) videoCodecs.add("h265")
+            if (hasHwHevc10Bit) videoCodecs.add("h265_10bit")
+            if (hasOpus) audioCodecs.add("opus")
         } catch (e: Exception) {
             Log.w(TAG, "Codec probe warning: ${e.message}")
         }
-        return supported
+        return Pair(videoCodecs, audioCodecs)
     }
 
     private fun buildBeaconBytes(): ByteArray {
+        val (videoCodecs, audioCodecs) = detectSupportedCodecs()
         val codecsArray = JSONArray().apply {
-            for (c in detectSupportedCodecs()) put(c)
+            for (c in videoCodecs) put(c)
+        }
+        val audioCodecsArray = JSONArray().apply {
+            for (c in audioCodecs) put(c)
         }
         val json = JSONObject().apply {
             put("type", "localcast_receiver")
@@ -79,6 +105,7 @@ class DiscoveryService(
             put("width", screenWidth)
             put("height", screenHeight)
             put("codecs", codecsArray)
+            put("audio_codecs", audioCodecsArray)
         }
         return json.toString().toByteArray(Charsets.UTF_8)
     }

@@ -1,5 +1,5 @@
 use crate::i18n::Language;
-use crate::streamer::{CodecChoice, EncoderChoice, StreamMode};
+use crate::streamer::{AudioCodecChoice, CodecChoice, EncoderChoice, StreamMode, TransportChoice};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionPreset {
+    #[serde(rename = "native")]
+    Native,
     #[serde(rename = "720p")]
     Hd720,
     #[serde(rename = "1080p")]
@@ -18,17 +20,20 @@ pub enum ResolutionPreset {
 }
 
 impl ResolutionPreset {
-    pub fn dims(&self) -> (u32, u32) {
+    /// Returns `None` for `Native` (resolved dynamically from the Wayland portal stream size).
+    pub fn dims(&self) -> Option<(u32, u32)> {
         match self {
-            Self::Hd720 => (1280, 720),
-            Self::Fhd1080 => (1920, 1080),
-            Self::Qhd1440 => (2560, 1440),
-            Self::Uhd4k => (3840, 2160),
+            Self::Native => None,
+            Self::Hd720 => Some((1280, 720)),
+            Self::Fhd1080 => Some((1920, 1080)),
+            Self::Qhd1440 => Some((2560, 1440)),
+            Self::Uhd4k => Some((3840, 2160)),
         }
     }
 
     pub fn short_label(&self) -> &'static str {
         match self {
+            Self::Native => "Native",
             Self::Hd720 => "720p",
             Self::Fhd1080 => "1080p",
             Self::Qhd1440 => "1440p",
@@ -73,6 +78,18 @@ fn default_adaptive_bitrate() -> bool {
     true
 }
 
+fn default_transport() -> TransportChoice {
+    TransportChoice::Udp
+}
+
+fn default_audio_codec() -> AudioCodecChoice {
+    AudioCodecChoice::Auto
+}
+
+fn default_color_10bit() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -92,6 +109,12 @@ pub struct AppSettings {
     pub codec: CodecChoice,
     #[serde(default = "default_mode")]
     pub mode: StreamMode,
+    #[serde(default = "default_transport")]
+    pub transport: TransportChoice,
+    #[serde(default = "default_audio_codec")]
+    pub audio_codec: AudioCodecChoice,
+    #[serde(default = "default_color_10bit")]
+    pub color_10bit: bool,
     #[serde(default = "default_adaptive_bitrate")]
     pub adaptive_bitrate: bool,
     #[serde(default)]
@@ -113,6 +136,9 @@ impl Default for AppSettings {
             encoder: default_encoder(),
             codec: default_codec(),
             mode: default_mode(),
+            transport: default_transport(),
+            audio_codec: default_audio_codec(),
+            color_10bit: default_color_10bit(),
             adaptive_bitrate: default_adaptive_bitrate(),
             manual_ip: String::new(),
             adb_tv_ip: String::new(),
@@ -251,6 +277,9 @@ mod tests {
             encoder: EncoderChoice::Nvenc,
             codec: CodecChoice::H265,
             mode: StreamMode::Smooth,
+            transport: TransportChoice::Tcp,
+            audio_codec: AudioCodecChoice::Opus,
+            color_10bit: true,
             adaptive_bitrate: false,
             manual_ip: "192.168.1.42".to_string(),
             adb_tv_ip: "192.168.1.50".to_string(),

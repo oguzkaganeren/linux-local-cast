@@ -17,10 +17,11 @@ LocalCast uses UDP broadcast (`255.255.255.255:53318`) and IPv4 multicast (`224.
   "stream_port": 53320,
   "width": 1920,
   "height": 1080,
-  "codecs": ["h264", "h265"]
+  "codecs": ["h264", "h265", "h265_10bit"],
+  "audio_codecs": ["pcm_s16le", "opus"]
 }
 ```
-*(Older receivers omit `codecs`; senders default to `["h264"]`.)*
+*(Older receivers omit `codecs`/`audio_codecs`; senders default to `["h264"]` and `["pcm_s16le"]`.)*
 
 ### Sender Probe (PC -> LAN, on startup and manual refresh)
 ```json
@@ -42,14 +43,15 @@ TCP with `TCP_NODELAY` prevents H.264 P-frame corruption from dropped UDP packet
 
 1. **Sender -> Receiver**:
 ```json
-{"type":"start","version":1,"width":1920,"height":1080,"fps":60,"video_codec":"h265","low_latency":true,"audio_enabled":true,"audio_sample_rate":48000,"audio_channels":2,"audio_format":"pcm_s16le","sender_name":"cachyos-pc"}
+{"type":"start","version":1,"width":1920,"height":1080,"fps":60,"video_codec":"h265","low_latency":true,"transport":"udp","feedback":true,"audio_enabled":true,"audio_sample_rate":48000,"audio_channels":2,"audio_format":"opus","sender_name":"cachyos-pc"}
 ```
-*(Supported `video_codec` values: `"h264"` (default) and `"h265"`. `low_latency` defaults to `true` for Game mode; `false` enables smooth VSync jitter buffering.)*
+*(Supported `video_codec`: `"h264"`, `"h265"`. `audio_format`: `"pcm_s16le"` or `"opus"` (48 kHz stereo, 10 ms frames). `transport`: `"tcp"` (default) or `"udp"` (hybrid UDP+FEC video + TCP control/audio). `feedback`: `true` enables TV->PC reverse control/telemetry frames.)*
 
 2. **Receiver -> Sender**:
 ```json
-{"type":"ok"}
+{"type":"ok","udp_port":53321}
 ```
+*(`udp_port` is returned only when `transport: "udp"` was requested and bound; otherwise `{"type":"ok"}` and video runs over TCP.)*
 or on error/busy:
 ```json
 {"type":"error","reason":"Already receiving from another device"}
@@ -61,12 +63,30 @@ Immediately after `{"type":"ok"}\n`, the sender writes a continuous sequence of 
 
 | Offset | Size | Type | Field | Description |
 |--------|------|------|-------|-------------|
-| 0 | 1 | `u8` | `frame_type` | `0x01` = H.264 Annex-B AU, `0x02` = PCM S16LE Audio, `0x03` = Keepalive/Ping, `0x04` = Stop |
-| 1 | 8 | `u64` BE | `pts_us` | Presentation timestamp in microseconds |
+| 0 | 1 | `u8` | `frame_type` | `0x01` = Video AU, `0x02` = Audio (PCM/Opus), `0x03` = Ping, `0x04` = Stop, `0x05` = Keyframe Req (TV->PC), `0x06` = Stats (TV->PC), `0x07` = Pong (TV->PC) |
+| 1 | 8 | `u64` BE | `pts_us` | Presentation timestamp (or Ping/Pong monotonic timestamp) in microseconds |
 | 9 | 4 | `u32` BE | `payload_len` | Payload size in bytes (max 16 MiB) |
 | 13 | `payload_len` | `[u8]` | `payload` | Raw frame payload |
 
-- **Video (`0x01`)**: H.264 or H.265/HEVC Annex-B byte-stream (`00 00 00 01` start codes), aligned to Access Units (1 frame per packet), with VPS/SPS/PPS repeated on every IDR keyframe (`config-interval=-1`).
-- **Audio (`0x02`)**: Raw interleaved 16-bit signed little-endian PCM (`pcm_s16le`), 48000 Hz, 2 channels (stereo). Zero encoding/decoding latency.
-- **Keepalive (`0x03`)**: Empty payload (`payload_len = 0`), sent periodically if video is idle.
+- **Video (`0x01`)**: H.264 or H.265/HEVC (8-bit Main or 10-bit Main10) Annex-B byte-stream (`00 00 00 01` start codes), aligned to Access Units (1 frame per packet), with VPS/SPS/PPS repeated on every IDR keyframe (`config-interval=-1`).
+- **Audio (`0x02`)**: Either raw interleaved 16-bit signed little-endian PCM (`pcm_s16le`, 48000 Hz stereo) or raw 10 ms Opus packets (`opus`, 48000 Hz stereo, ~160 kbps).
+- **Ping (`0x03`) / Pong (`0x07`)**: Empty payload; `pts_us` carries sender's monotonic microsecond timestamp for LAN RTT measurement.
 - **Stop (`0x04`)**: Empty payload (`payload_len = 0`), graceful disconnect.
+- **Keyframe Request (`0x05`, TV -> PC)**: Empty payload; triggers immediate `GstForceKeyUnit` IDR frame on the sender (~16 ms recovery).
+- **Stats (`0x06`, TV -> PC)**: 12-byte big-endian binary telemetry: `[render_fps_x10: u16][decode_us_avg: u32][dropped_frames: u32][queue_depth: u16]`.
+
+### Phase C: Optional Hybrid UDP + XOR-FEC Video Transport
+
+When `"transport": "udp"` is negotiated, video Access Units are fragmented into MTU-safe datagrams (max 1200 B payload) with a 20-byte big-endian header:
+
+| Offset | Size | Type | Field | Description |
+|--------|------|------|-------|-------------|
+| 0 | 2 | `u16` BE | `magic` | `0x4C43` (`"LC"`) |
+| 2 | 1 | `u8` | `flags` | `0x00` = Data fragment, `0x01` = XOR FEC parity packet |
+| 3 | 1 | `u8` | `fec_k` | Data fragments per FEC block (e.g. `6`, `0` = no FEC) |
+| 4 | 4 | `u32` BE | `frame_id` | Monotonic video frame counter |
+| 8 | 8 | `u64` BE | `pts_us` | Presentation timestamp in microseconds |
+| 16 | 2 | `u16` BE | `frag_idx` | Data fragment index (`0..frag_count-1`) or parity block index |
+| 18 | 2 | `u16` BE | `frag_count` | Total data fragments in this frame |
+
+Each parity packet carries `[xor_len: u16 BE][xor_bytes]` computed over the `fec_k` data fragments in that block, allowing instant single-packet loss recovery with zero retransmission delay.

@@ -16,12 +16,19 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.OutputStreamWriter
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 interface StreamCallbacks {
     fun onStreamStarted(senderName: String, width: Int, height: Int)
@@ -32,6 +39,7 @@ interface StreamCallbacks {
 private class PooledPacket(initialCapacity: Int) {
     var ptsUs: Long = 0L
     var length: Int = 0
+    var needsKeyframeResync: Boolean = false
     var data: ByteArray = ByteArray(initialCapacity)
 
     fun ensureCapacity(required: Int) {
@@ -43,8 +51,40 @@ private class PooledPacket(initialCapacity: Int) {
 }
 
 /**
- * Listens on TCP 53320, performs LocalCast handshake, decodes H.264/H.265 Annex-B frames
- * directly to the Android TV Surface via hardware MediaCodec, and plays 48kHz PCM via AudioTrack.
+ * Lock-free fixed ring tracking PTS -> MediaCodec enqueue timestamp for zero-GC decode latency measurement.
+ */
+private class DecodeTimestampTracker {
+    private val size = 32
+    private val mask = size - 1
+    private val ptsRing = LongArray(size)
+    private val nsRing = LongArray(size)
+    private var writePos = 0
+
+    @Synchronized
+    fun recordEnqueue(ptsUs: Long, nowNs: Long) {
+        val idx = writePos and mask
+        ptsRing[idx] = ptsUs
+        nsRing[idx] = nowNs
+        writePos++
+    }
+
+    @Synchronized
+    fun measureDecodeUs(ptsUs: Long, nowNs: Long): Long {
+        for (i in 0 until size) {
+            if (ptsRing[i] == ptsUs && nsRing[i] > 0L) {
+                val deltaUs = (nowNs - nsRing[i]) / 1000L
+                nsRing[i] = 0L
+                return if (deltaUs in 0L..500_000L) deltaUs else -1L
+            }
+        }
+        return -1L
+    }
+}
+
+/**
+ * Listens on TCP 53320 (plus optional UDP+FEC video port 53321), performs LocalCast handshake,
+ * decodes H.264/H.265 (8-bit & 10-bit Main10) directly to the Android TV Surface via hardware
+ * MediaCodec, decodes Opus/PCM audio via AudioTrack, and sends real-time feedback/telemetry to PC.
  */
 class StreamReceiver(
     private val context: Context,
@@ -56,6 +96,8 @@ class StreamReceiver(
     private var serverSocket: ServerSocket? = null
     @Volatile
     private var activeClientSocket: Socket? = null
+    @Volatile
+    private var activeUdpSocket: DatagramSocket? = null
     private var serverThread: Thread? = null
 
     fun start() {
@@ -70,6 +112,9 @@ class StreamReceiver(
 
     fun stopCurrentSession() {
         sessionActive.set(false)
+        try {
+            activeUdpSocket?.close()
+        } catch (_: Exception) {}
         try {
             activeClientSocket?.close()
         } catch (_: Exception) {}
@@ -123,7 +168,6 @@ class StreamReceiver(
                 }
 
                 if (!sessionActive.compareAndSet(false, true)) {
-                    // Reject concurrent sender immediately as documented in PROTOCOL.md
                     Thread({
                         try {
                             client.soTimeout = 2_000
@@ -161,10 +205,18 @@ class StreamReceiver(
         }
     }
 
-    private fun sendJsonReply(socket: Socket, type: String, reason: String? = null) {
+    private fun sendJsonReply(
+        socket: Socket,
+        type: String,
+        reason: String? = null,
+        udpPort: Int? = null
+    ) {
         val obj = JSONObject().put("type", type)
         if (reason != null) {
             obj.put("reason", reason)
+        }
+        if (udpPort != null && udpPort > 0) {
+            obj.put("udp_port", udpPort)
         }
         val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
         writer.write(obj.toString() + "\n")
@@ -193,7 +245,7 @@ class StreamReceiver(
         }
     }
 
-    private fun createAndStartDecoder(hs: StartHandshake, surface: Surface): MediaCodec {
+    private fun createAndStartVideoDecoder(hs: StartHandshake, surface: Surface): MediaCodec {
         val mimeType = if (hs.isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val preferredHwName = findPreferredHardwareDecoderName(mimeType)
 
@@ -202,12 +254,10 @@ class StreamReceiver(
                 MediaFormat.createVideoFormat(mimeType, hs.width, hs.height).apply {
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    // Hint VPU clock governor to run at max decode rate (minimizes per-frame decode time)
                     setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
-                    // Safe vendor low-latency extensions (ignored or rejected cleanly by fallback)
                     setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                     setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
                     setInteger("vendor.low-latency.enable", 1)
@@ -253,13 +303,13 @@ class StreamReceiver(
                     candidate.start()
                     Log.i(
                         TAG,
-                        "MediaCodec started: codec=$codecLabel profile=$profileLabel " +
+                        "Video MediaCodec started: codec=$codecLabel profile=$profileLabel " +
                             "(${hs.videoCodec} ${hs.width}x${hs.height}@${hs.fps} lowLatency=${hs.lowLatency})"
                     )
                     return candidate
                 } catch (e: Exception) {
                     lastError = e
-                    Log.w(TAG, "MediaCodec codec=$codecLabel profile=$profileLabel failed: ${e.message}")
+                    Log.w(TAG, "Video MediaCodec codec=$codecLabel profile=$profileLabel failed: ${e.message}")
                     try {
                         candidate?.release()
                     } catch (_: Exception) {}
@@ -267,6 +317,47 @@ class StreamReceiver(
             }
         }
         throw lastError ?: IllegalStateException("Failed to initialize ${hs.videoCodec} MediaCodec")
+    }
+
+    /**
+     * Configures Android's built-in Opus MediaCodec decoder with standard RFC 7845 OpusHead CSD
+     * for 48kHz stereo low-latency streaming.
+     */
+    private fun createAndStartOpusDecoder(sampleRate: Int, channels: Int): MediaCodec {
+        val opusHead = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("OpusHead".toByteArray(Charsets.US_ASCII))
+            put(1.toByte()) // Version
+            put(channels.toByte()) // Channel count
+            putShort(312.toShort()) // Pre-skip samples
+            putInt(sampleRate) // Input sample rate (48000)
+            putShort(0.toShort()) // Output gain
+            put(0.toByte()) // Channel mapping family 0
+            flip()
+        }
+        val codecDelayNs = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(6_500_000L).apply { flip() }
+        val seekPreRollNs = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(80_000_000L).apply { flip() }
+
+        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sampleRate, channels).apply {
+            setByteBuffer("csd-0", opusHead)
+            setByteBuffer("csd-1", codecDelayNs)
+            setByteBuffer("csd-2", seekPreRollNs)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8192)
+        }
+
+        val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+        try {
+            decoder.configure(format, null, null, 0)
+            decoder.start()
+            Log.i(TAG, "Opus MediaCodec decoder started (${sampleRate}Hz, ${channels}ch)")
+            return decoder
+        } catch (e: Exception) {
+            try {
+                decoder.release()
+            } catch (_: Exception) {}
+            throw e
+        }
     }
 
     private fun readUtf8Line(input: BufferedInputStream): String {
@@ -282,8 +373,11 @@ class StreamReceiver(
     }
 
     private fun handleClient(socket: Socket) {
-        var codec: MediaCodec? = null
+        var videoCodec: MediaCodec? = null
+        var opusCodec: MediaCodec? = null
         var audioTrack: AudioTrack? = null
+        var udpSocket: DatagramSocket? = null
+        var udpThread: Thread? = null
         var feedThread: Thread? = null
         var drainThread: Thread? = null
         var audioThread: Thread? = null
@@ -296,7 +390,6 @@ class StreamReceiver(
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
             } catch (_: Exception) {}
 
-            // Prevent Slowloris / stalled handshake from holding the session indefinitely
             socket.soTimeout = HANDSHAKE_TIMEOUT_MS
 
             val bufferedIn = BufferedInputStream(socket.getInputStream(), 512 * 1024)
@@ -317,11 +410,11 @@ class StreamReceiver(
             Log.i(
                 TAG,
                 "Handshake from ${hs.senderName}: ${hs.width}x${hs.height}@${hs.fps} " +
-                    "codec=${hs.videoCodec} lowLatency=${hs.lowLatency} audio=${hs.audioEnabled}"
+                    "codec=${hs.videoCodec} transport=${hs.transport} lowLatency=${hs.lowLatency} " +
+                    "audio=${hs.audioEnabled}(${hs.audioFormat}) feedback=${hs.feedback}"
             )
 
-            // Switch UI to SurfaceView and prepare hardware decoder BEFORE replying OK,
-            // so initialization failures (e.g. unsupported H.265) return a clean JSON error to the sender.
+            // Switch UI to SurfaceView and prepare hardware decoders BEFORE replying OK
             callbacks.onStreamStarted(hs.senderName, hs.width, hs.height)
             streamStartedNotified = true
             var surface: Surface? = null
@@ -338,7 +431,7 @@ class StreamReceiver(
                 return
             }
 
-            // Lock TV display cadence to stream FPS on Android 11+ (prevents 59.94/50Hz judder)
+            // Lock TV display cadence to stream FPS on Android 11+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 try {
                     surface.setFrameRate(
@@ -350,9 +443,9 @@ class StreamReceiver(
                 }
             }
 
-            // Initialize hardware H.264/H.265 MediaCodec with progressive compatibility fallbacks
-            codec = try {
-                createAndStartDecoder(hs, surface)
+            // Initialize hardware video MediaCodec
+            videoCodec = try {
+                createAndStartVideoDecoder(hs, surface)
             } catch (e: Exception) {
                 stopReason = "Failed to initialize ${hs.videoCodec} decoder: ${e.message}"
                 try {
@@ -361,21 +454,138 @@ class StreamReceiver(
                 return
             }
 
+            // Initialize Opus audio decoder if requested (errors cleanly so sender falls back to PCM)
+            if (hs.audioEnabled && hs.isOpusAudio) {
+                opusCodec = try {
+                    createAndStartOpusDecoder(hs.audioSampleRate, hs.audioChannels)
+                } catch (e: Exception) {
+                    stopReason = "Failed to initialize audio Opus decoder: ${e.message}"
+                    try {
+                        sendJsonReply(socket, "error", stopReason)
+                    } catch (_: Exception) {}
+                    return
+                }
+            }
+
+            // Bind optional UDP+FEC video socket if sender requested UDP transport
+            var boundUdpPort: Int? = null
+            if (hs.isUdpTransport) {
+                val sock = try {
+                    DatagramSocket(Protocol.UDP_VIDEO_PORT)
+                } catch (_: Exception) {
+                    try {
+                        DatagramSocket(0)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "UDP socket bind failed (${e.message}); falling back to TCP")
+                        null
+                    }
+                }
+                if (sock != null) {
+                    try {
+                        sock.receiveBufferSize = 2 * 1024 * 1024
+                    } catch (_: Exception) {}
+                    try {
+                        sock.trafficClass = 0xB8
+                    } catch (_: Exception) {}
+                    sock.soTimeout = 250
+                    udpSocket = sock
+                    activeUdpSocket = sock
+                    boundUdpPort = sock.localPort
+                    Log.i(TAG, "UDP+FEC video receiver bound on port $boundUdpPort")
+                }
+            }
+
             // Keep Android TV Wi-Fi radio out of 802.11 Power Save Mode during active streaming
             wifiLock = acquireLowLatencyWifiLock()
 
-            // Reply OK once surface and decoder are ready, then switch to active stream timeout
-            sendJsonReply(socket, "ok")
+            // Reply OK (with optional udp_port) and switch socket to active stream timeout
+            sendJsonReply(socket, "ok", udpPort = boundUdpPort)
             socket.soTimeout = STREAM_TIMEOUT_MS
 
-            val activeCodec = codec
+            // Bidirectional control/telemetry writer (TV -> PC on same TCP socket when enabled)
+            val controlWriteLock = Any()
+            val controlOut = if (hs.feedback) DataOutputStream(socket.getOutputStream()) else null
+            val lastKeyframeReqNs = AtomicLong(0L)
+            val sendKeyframeRequest = {
+                if (controlOut != null && sessionActive.get()) {
+                    val now = System.nanoTime()
+                    val prev = lastKeyframeReqNs.get()
+                    if (now - prev >= 200_000_000L && lastKeyframeReqNs.compareAndSet(prev, now)) {
+                        try {
+                            synchronized(controlWriteLock) {
+                                writeControlFrame(controlOut, Protocol.FRAME_TYPE_KEYFRAME_REQ, 0L)
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
 
-            // Zero-GC packet pool + bounded queue decoupling TCP reading from MediaCodec input.
-            // This ensures TCP drains immediately and audio packets behind video never stall.
+            val activeVideoCodec = videoCodec
+            val decodeTracker = DecodeTimestampTracker()
+            val droppedFramesCounter = AtomicLong(0L)
+
+            // Zero-GC packet pool + bounded queue decoupling network receive from MediaCodec input
             val videoQueue = ArrayBlockingQueue<PooledPacket>(6)
             val videoPool = ArrayBlockingQueue<PooledPacket>(8)
             repeat(8) { videoPool.offer(PooledPacket(256 * 1024)) }
 
+            // Optional UDP+FEC video receiver thread
+            val activeUdp = udpSocket
+            if (activeUdp != null) {
+                udpThread = Thread({
+                    try {
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                    } catch (_: Exception) {}
+                    val reassembler = UdpFecReassembler()
+                    val rxBuf = ByteArray(2048)
+                    val dgram = DatagramPacket(rxBuf, rxBuf.size)
+                    var prevUnrecoverable = 0L
+
+                    while (sessionActive.get() && running.get()) {
+                        try {
+                            dgram.length = rxBuf.size
+                            activeUdp.receive(dgram)
+                            val completed = reassembler.pushDatagram(dgram.data, dgram.length)
+                            val curUnrecoverable = reassembler.unrecoverableDroppedFrames
+                            if (curUnrecoverable > prevUnrecoverable) {
+                                droppedFramesCounter.addAndGet(curUnrecoverable - prevUnrecoverable)
+                                prevUnrecoverable = curUnrecoverable
+                            }
+                            if (completed != null) {
+                                if (completed.hadUnrecoverableGap) {
+                                    sendKeyframeRequest()
+                                }
+                                val pkt = videoPool.poll() ?: PooledPacket(maxOf(completed.length, 256 * 1024))
+                                pkt.ensureCapacity(completed.length)
+                                System.arraycopy(completed.data, 0, pkt.data, 0, completed.length)
+                                pkt.ptsUs = completed.ptsUs
+                                pkt.length = completed.length
+                                pkt.needsKeyframeResync = completed.hadUnrecoverableGap
+
+                                var queued = false
+                                while (sessionActive.get() && running.get() && !queued) {
+                                    queued = videoQueue.offer(pkt, 50, TimeUnit.MILLISECONDS)
+                                }
+                                if (!queued) {
+                                    videoPool.offer(pkt)
+                                }
+                            }
+                        } catch (_: SocketTimeoutException) {
+                            // Normal poll timeout
+                        } catch (e: Exception) {
+                            if (sessionActive.get() && running.get()) {
+                                Log.w(TAG, "UDP video receive warning: ${e.message}")
+                            }
+                            break
+                        }
+                    }
+                }, "LocalCast-UdpVideo").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+
+            // Video decoder feeder thread
             feedThread = Thread({
                 try {
                     Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
@@ -391,31 +601,35 @@ class StreamReceiver(
 
                     try {
                         if (pkt.length <= 0) continue
+                        if (pkt.needsKeyframeResync) {
+                            awaitingKeyframe = true
+                        }
                         if (awaitingKeyframe) {
                             if (!isVideoKeyframe(pkt.data, pkt.length, hs.isHevc)) {
+                                sendKeyframeRequest()
                                 continue
                             }
                             awaitingKeyframe = false
                         }
 
-                        // Wait for an available decoder input buffer instead of dropping P-frames
-                        // (dropping any encoded P-frame corrupts the picture until the next IDR).
                         var inIdx = -1
                         while (sessionActive.get() && running.get() && inIdx < 0) {
-                            inIdx = activeCodec.dequeueInputBuffer(10_000)
+                            inIdx = activeVideoCodec.dequeueInputBuffer(10_000)
                         }
                         if (inIdx >= 0) {
-                            val inputBuf = activeCodec.getInputBuffer(inIdx)
+                            val inputBuf = activeVideoCodec.getInputBuffer(inIdx)
                             if (inputBuf != null && inputBuf.capacity() >= pkt.length) {
                                 inputBuf.clear()
                                 inputBuf.put(pkt.data, 0, pkt.length)
-                                activeCodec.queueInputBuffer(inIdx, 0, pkt.length, pkt.ptsUs, 0)
+                                decodeTracker.recordEnqueue(pkt.ptsUs, System.nanoTime())
+                                activeVideoCodec.queueInputBuffer(inIdx, 0, pkt.length, pkt.ptsUs, 0)
                             } else {
-                                activeCodec.queueInputBuffer(inIdx, 0, 0, 0, 0)
+                                activeVideoCodec.queueInputBuffer(inIdx, 0, 0, 0, 0)
                                 awaitingKeyframe = true
+                                sendKeyframeRequest()
                                 Log.w(
                                     TAG,
-                                    "Video frame (${pkt.length} B) exceeded codec input capacity; awaiting keyframe"
+                                    "Video frame (${pkt.length} B) exceeded codec input capacity; requested keyframe"
                                 )
                             }
                         }
@@ -427,6 +641,7 @@ class StreamReceiver(
                         sessionActive.set(false)
                         break
                     } finally {
+                        pkt.needsKeyframeResync = false
                         videoPool.offer(pkt)
                     }
                 }
@@ -435,35 +650,65 @@ class StreamReceiver(
                 start()
             }
 
-            // Drain decoded frames to Surface on a dedicated high-priority thread.
-            // Crucially: drains all immediately ready frames and drops older queued decoded
-            // frames on burst catch-up so SurfaceFlinger never starves MediaCodec's buffer pool
-            // and visual latency stays locked to real-time during games.
+            // Drain decoded frames to Surface + send 1Hz TV telemetry back to PC
             drainThread = Thread({
                 try {
                     Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
                 } catch (_: Exception) {}
                 val bufInfo = MediaCodec.BufferInfo()
                 val nextInfo = MediaCodec.BufferInfo()
-                val targetJitterNs = 12_000_000L // Tight 12ms jitter absorption in Smooth mode
+                val targetJitterNs = 12_000_000L
                 val maxAheadNs = 65_000_000L
                 val maxBehindNs = -10_000_000L
                 var baseOffsetNs = Long.MIN_VALUE
                 var lastPtsNs = Long.MIN_VALUE
 
+                var statsWindowStartNs = System.nanoTime()
+                var renderedInWindow = 0
+                var decodeUsSum = 0L
+                var decodeUsSamples = 0
+
                 while (sessionActive.get()) {
                     try {
-                        var outIdx = activeCodec.dequeueOutputBuffer(bufInfo, 10_000)
+                        var outIdx = activeVideoCodec.dequeueOutputBuffer(bufInfo, 10_000)
+                        val nowLoopNs = System.nanoTime()
+
+                        // Periodically report TV render FPS, hardware decode latency, drops, & queue depth
+                        if (controlOut != null && nowLoopNs - statsWindowStartNs >= 1_000_000_000L) {
+                            val elapsedSec = (nowLoopNs - statsWindowStartNs) / 1_000_000_000.0
+                            val fpsX10 = ((renderedInWindow / elapsedSec) * 10.0).toInt()
+                            val avgDecodeUs = if (decodeUsSamples > 0) {
+                                (decodeUsSum / decodeUsSamples).toInt()
+                            } else {
+                                0
+                            }
+                            val payload = encodeTelemetryPayload(
+                                renderFpsX10 = fpsX10,
+                                decodeUsAvg = avgDecodeUs,
+                                droppedFrames = droppedFramesCounter.get().toInt(),
+                                queueDepth = videoQueue.size
+                            )
+                            try {
+                                synchronized(controlWriteLock) {
+                                    writeControlFrame(controlOut, Protocol.FRAME_TYPE_STATS, 0L, payload)
+                                }
+                            } catch (_: Exception) {}
+                            statsWindowStartNs = nowLoopNs
+                            renderedInWindow = 0
+                            decodeUsSum = 0L
+                            decodeUsSamples = 0
+                        }
+
                         if (outIdx < 0) continue
 
                         var latestPtsUs = bufInfo.presentationTimeUs
 
-                        // If multiple decoded frames are already ready simultaneously (e.g., after a
-                        // brief Wi-Fi burst), drop stale older frames and render only the freshest one.
+                        // Drop older already-decoded frames on burst catch-up so latency snaps to real-time
                         while (sessionActive.get()) {
-                            val newerIdx = activeCodec.dequeueOutputBuffer(nextInfo, 0)
+                            val newerIdx = activeVideoCodec.dequeueOutputBuffer(nextInfo, 0)
                             if (newerIdx >= 0) {
-                                activeCodec.releaseOutputBuffer(outIdx, false)
+                                activeVideoCodec.releaseOutputBuffer(outIdx, false)
+                                droppedFramesCounter.incrementAndGet()
                                 outIdx = newerIdx
                                 latestPtsUs = nextInfo.presentationTimeUs
                             } else {
@@ -471,37 +716,41 @@ class StreamReceiver(
                             }
                         }
 
-                        if (hs.lowLatency) {
-                            // Game mode: present immediately on next VSync with zero extra delay
-                            activeCodec.releaseOutputBuffer(outIdx, true)
-                        } else {
-                            // Smooth mode: gentle VSync timestamp pacing to absorb Wi-Fi jitter
-                            val nowNs = System.nanoTime()
-                            val ptsNs = latestPtsUs * 1000L
+                        val readyNs = System.nanoTime()
+                        val decUs = decodeTracker.measureDecodeUs(latestPtsUs, readyNs)
+                        if (decUs >= 0L) {
+                            decodeUsSum += decUs
+                            decodeUsSamples++
+                        }
+                        renderedInWindow++
 
+                        if (hs.lowLatency) {
+                            activeVideoCodec.releaseOutputBuffer(outIdx, true)
+                        } else {
+                            val ptsNs = latestPtsUs * 1000L
                             if (ptsNs <= 0L) {
-                                activeCodec.releaseOutputBuffer(outIdx, true)
+                                activeVideoCodec.releaseOutputBuffer(outIdx, true)
                                 continue
                             }
 
                             if (baseOffsetNs == Long.MIN_VALUE || (lastPtsNs != Long.MIN_VALUE && ptsNs < lastPtsNs)) {
-                                baseOffsetNs = (nowNs + targetJitterNs) - ptsNs
+                                baseOffsetNs = (readyNs + targetJitterNs) - ptsNs
                             }
                             lastPtsNs = ptsNs
 
                             var renderTimeNs = ptsNs + baseOffsetNs
-                            val leadNs = renderTimeNs - nowNs
+                            val leadNs = renderTimeNs - readyNs
 
                             if (leadNs < maxBehindNs || leadNs > maxAheadNs) {
-                                baseOffsetNs = (nowNs + targetJitterNs) - ptsNs
-                                renderTimeNs = nowNs + targetJitterNs
+                                baseOffsetNs = (readyNs + targetJitterNs) - ptsNs
+                                renderTimeNs = readyNs + targetJitterNs
                             } else {
-                                val desiredOffsetNs = (nowNs + targetJitterNs) - ptsNs
+                                val desiredOffsetNs = (readyNs + targetJitterNs) - ptsNs
                                 baseOffsetNs += (desiredOffsetNs - baseOffsetNs) / 100L
                                 renderTimeNs = ptsNs + baseOffsetNs
                             }
 
-                            activeCodec.releaseOutputBuffer(outIdx, renderTimeNs)
+                            activeVideoCodec.releaseOutputBuffer(outIdx, renderTimeNs)
                         }
                     } catch (_: IllegalStateException) {
                         break
@@ -515,7 +764,7 @@ class StreamReceiver(
                 start()
             }
 
-            // Initialize low-latency PCM AudioTrack on its own thread with a zero-GC buffer pool.
+            // Initialize low-latency AudioTrack (+ optional Opus MediaCodec) with zero-GC buffer pool
             val audioQueue: ArrayBlockingQueue<PooledPacket>?
             val audioPool: ArrayBlockingQueue<PooledPacket>?
             if (hs.audioEnabled) {
@@ -563,6 +812,7 @@ class StreamReceiver(
 
                 val track = builder.build().apply { play() }
                 audioTrack = track
+                val activeOpus = opusCodec
                 val queue = ArrayBlockingQueue<PooledPacket>(6)
                 val pool = ArrayBlockingQueue<PooledPacket>(8)
                 repeat(8) { pool.offer(PooledPacket(8 * 1024)) }
@@ -573,6 +823,9 @@ class StreamReceiver(
                     try {
                         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                     } catch (_: Exception) {}
+                    val outInfo = MediaCodec.BufferInfo()
+                    var pcmScratch = ByteArray(8192)
+
                     while (sessionActive.get() && running.get()) {
                         val pkt = try {
                             queue.poll(50, TimeUnit.MILLISECONDS)
@@ -580,7 +833,36 @@ class StreamReceiver(
                             break
                         } ?: continue
                         try {
-                            track.write(pkt.data, 0, pkt.length)
+                            if (activeOpus != null) {
+                                val inIdx = activeOpus.dequeueInputBuffer(10_000)
+                                if (inIdx >= 0) {
+                                    val inBuf = activeOpus.getInputBuffer(inIdx)
+                                    if (inBuf != null && inBuf.capacity() >= pkt.length) {
+                                        inBuf.clear()
+                                        inBuf.put(pkt.data, 0, pkt.length)
+                                        activeOpus.queueInputBuffer(inIdx, 0, pkt.length, pkt.ptsUs, 0)
+                                    } else {
+                                        activeOpus.queueInputBuffer(inIdx, 0, 0, 0, 0)
+                                    }
+                                }
+                                var outIdx = activeOpus.dequeueOutputBuffer(outInfo, 5_000)
+                                while (outIdx >= 0) {
+                                    val outBuf = activeOpus.getOutputBuffer(outIdx)
+                                    if (outBuf != null && outInfo.size > 0) {
+                                        if (outInfo.size > pcmScratch.size) {
+                                            pcmScratch = ByteArray(outInfo.size)
+                                        }
+                                        outBuf.position(outInfo.offset)
+                                        outBuf.limit(outInfo.offset + outInfo.size)
+                                        outBuf.get(pcmScratch, 0, outInfo.size)
+                                        track.write(pcmScratch, 0, outInfo.size)
+                                    }
+                                    activeOpus.releaseOutputBuffer(outIdx, false)
+                                    outIdx = activeOpus.dequeueOutputBuffer(outInfo, 0)
+                                }
+                            } else {
+                                track.write(pkt.data, 0, pkt.length)
+                            }
                         } catch (e: Exception) {
                             Log.w(TAG, "Audio playback warning: ${e.message}")
                             break
@@ -597,7 +879,7 @@ class StreamReceiver(
                 audioPool = null
             }
 
-            // Read binary frames directly into zero-GC pooled packets
+            // Read TCP stream frames (audio, PING/PONG, STOP, and video when in TCP mode)
             val dataIn = DataInputStream(bufferedIn)
             var scratchSkipBuf = ByteArray(16 * 1024)
 
@@ -622,6 +904,7 @@ class StreamReceiver(
                         dataIn.readFully(pkt.data, 0, length)
                         pkt.ptsUs = ptsUs
                         pkt.length = length
+                        pkt.needsKeyframeResync = false
                         var queued = false
                         while (sessionActive.get() && running.get() && !queued) {
                             queued = videoQueue.offer(pkt, 50, TimeUnit.MILLISECONDS)
@@ -638,7 +921,6 @@ class StreamReceiver(
                             pkt.ptsUs = ptsUs
                             pkt.length = length
                             if (!audioQueue.offer(pkt)) {
-                                // Drop oldest stale audio chunk rather than blocking video or building audio lag
                                 val stale = audioQueue.poll()
                                 if (stale != null) audioPool.offer(stale)
                                 if (!audioQueue.offer(pkt)) {
@@ -652,6 +934,20 @@ class StreamReceiver(
                             dataIn.readFully(scratchSkipBuf, 0, length)
                         }
                     }
+                    Protocol.FRAME_TYPE_PING -> {
+                        if (length > 0) {
+                            if (length > scratchSkipBuf.size) scratchSkipBuf = ByteArray(length)
+                            dataIn.readFully(scratchSkipBuf, 0, length)
+                        }
+                        // Immediately echo PONG with sender's timestamp for exact LAN RTT measurement
+                        if (controlOut != null) {
+                            try {
+                                synchronized(controlWriteLock) {
+                                    writeControlFrame(controlOut, Protocol.FRAME_TYPE_PONG, ptsUs)
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
                     Protocol.FRAME_TYPE_STOP -> {
                         if (length > 0) {
                             if (length > scratchSkipBuf.size) scratchSkipBuf = ByteArray(length)
@@ -659,12 +955,6 @@ class StreamReceiver(
                         }
                         stopReason = "Sender stopped the stream"
                         break
-                    }
-                    Protocol.FRAME_TYPE_PING -> {
-                        if (length > 0) {
-                            if (length > scratchSkipBuf.size) scratchSkipBuf = ByteArray(length)
-                            dataIn.readFully(scratchSkipBuf, 0, length)
-                        }
                     }
                     else -> {
                         if (length > 0) {
@@ -680,8 +970,16 @@ class StreamReceiver(
         } finally {
             sessionActive.set(false)
             activeClientSocket = null
+            activeUdpSocket = null
+            try {
+                udpSocket?.close()
+            } catch (_: Exception) {}
             try {
                 wifiLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {}
+            try {
+                udpThread?.interrupt()
+                udpThread?.join(500)
             } catch (_: Exception) {}
             try {
                 feedThread?.interrupt()
@@ -696,8 +994,12 @@ class StreamReceiver(
                 audioThread?.join(500)
             } catch (_: Exception) {}
             try {
-                codec?.stop()
-                codec?.release()
+                videoCodec?.stop()
+                videoCodec?.release()
+            } catch (_: Exception) {}
+            try {
+                opusCodec?.stop()
+                opusCodec?.release()
             } catch (_: Exception) {}
             try {
                 audioTrack?.stop()

@@ -9,6 +9,7 @@ mod settings;
 mod streamer;
 mod test_receiver;
 mod tray;
+mod udp_transport;
 
 use anyhow::Result;
 

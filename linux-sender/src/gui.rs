@@ -5,7 +5,10 @@ use crate::discovery::DiscoveryManager;
 use crate::i18n::{strings, Language};
 use crate::protocol::STREAM_PORT;
 use crate::settings::{self, AppSettings, ResolutionPreset};
-use crate::streamer::{start_streaming, ActiveStream, CodecChoice, EncoderChoice, StreamConfig, StreamMode};
+use crate::streamer::{
+    start_streaming, ActiveStream, AudioCodecChoice, CodecChoice, EncoderChoice, StreamConfig,
+    StreamMode, TransportChoice,
+};
 use crate::tray::{CastTarget, TrayCommand, TrayController, TraySnapshot};
 use gpui::{
     div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Entity, FocusHandle,
@@ -56,6 +59,9 @@ struct AppState {
     encoder: EncoderChoice,
     codec: CodecChoice,
     mode: StreamMode,
+    transport: TransportChoice,
+    audio_codec: AudioCodecChoice,
+    color_10bit: bool,
     adaptive_bitrate: bool,
 
     // Text inputs & ADB state
@@ -92,6 +98,9 @@ impl AppState {
             encoder: saved.encoder,
             codec: saved.codec,
             mode: saved.mode,
+            transport: saved.transport,
+            audio_codec: saved.audio_codec,
+            color_10bit: saved.color_10bit,
             adaptive_bitrate: saved.adaptive_bitrate,
             manual_ip: saved.manual_ip,
             adb_tv_ip: saved.adb_tv_ip,
@@ -111,6 +120,9 @@ impl AppState {
             encoder: self.encoder,
             codec: self.codec,
             mode: self.mode,
+            transport: self.transport,
+            audio_codec: self.audio_codec,
+            color_10bit: self.color_10bit,
             adaptive_bitrate: self.adaptive_bitrate,
             manual_ip: self.manual_ip.clone(),
             adb_tv_ip: self.adb_tv_ip.clone(),
@@ -125,7 +137,15 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    fn start_cast_to(&mut self, ip: String, port: u16, name: String, supports_h265: bool) {
+    fn start_cast_to(
+        &mut self,
+        ip: String,
+        port: u16,
+        name: String,
+        supports_h265: bool,
+        supports_h265_10bit: bool,
+        supports_opus: bool,
+    ) {
         if self.is_streaming() {
             return;
         }
@@ -134,21 +154,26 @@ impl AppState {
             port,
             name: name.clone(),
             supports_h265,
+            supports_h265_10bit,
+            supports_opus,
         });
-        let (width, height) = self.resolution.dims();
         let cfg = StreamConfig {
             target_ip: ip,
             target_port: port,
             target_name: name,
             target_supports_h265: supports_h265,
-            width,
-            height,
+            target_supports_h265_10bit: supports_h265_10bit,
+            target_supports_opus: supports_opus,
+            target_dims: self.resolution.dims(),
             fps: self.fps,
             bitrate_kbps: self.bitrate_mbps * 1000,
             audio_enabled: self.audio_enabled,
             encoder: self.encoder,
             codec: self.codec,
             mode: self.mode,
+            transport: self.transport,
+            audio_codec: self.audio_codec,
+            color_10bit: self.color_10bit,
             adaptive_bitrate: self.adaptive_bitrate,
         };
         self.active_stream = Some(start_streaming(cfg));
@@ -208,6 +233,30 @@ impl AppState {
         self.save_settings();
     }
 
+    fn set_transport(&mut self, transport: TransportChoice) {
+        if self.is_streaming() {
+            return;
+        }
+        self.transport = transport;
+        self.save_settings();
+    }
+
+    fn set_audio_codec(&mut self, audio_codec: AudioCodecChoice) {
+        if self.is_streaming() {
+            return;
+        }
+        self.audio_codec = audio_codec;
+        self.save_settings();
+    }
+
+    fn toggle_color_10bit(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.color_10bit = !self.color_10bit;
+        self.save_settings();
+    }
+
     fn toggle_adaptive_bitrate(&mut self) {
         self.adaptive_bitrate = !self.adaptive_bitrate;
         if let Some(ref active) = self.active_stream {
@@ -247,6 +296,8 @@ impl AppState {
             .into_iter()
             .map(|d| CastTarget {
                 supports_h265: d.supports_h265(),
+                supports_h265_10bit: d.supports_h265_10bit(),
+                supports_opus: d.supports_opus(),
                 ip: d.ip,
                 port: d.stream_port,
                 name: d.name,
@@ -260,6 +311,8 @@ impl AppState {
                 port: STREAM_PORT,
                 name: format!("TV ({})", manual),
                 supports_h265: false,
+                supports_h265_10bit: false,
+                supports_opus: false,
             });
         }
 
@@ -276,6 +329,9 @@ impl AppState {
             encoder: self.encoder,
             codec: self.codec,
             mode: self.mode,
+            transport: self.transport,
+            audio_codec: self.audio_codec,
+            color_10bit: self.color_10bit,
             adaptive_bitrate: self.adaptive_bitrate,
             audio_enabled: self.audio_enabled,
         }
@@ -399,7 +455,14 @@ impl LocalCastView {
                     self.state.update(cx, |s, cx| {
                         let ip = s.manual_ip.trim().to_string();
                         if !ip.is_empty() {
-                            s.start_cast_to(ip.clone(), STREAM_PORT, format!("TV ({})", ip), false);
+                            s.start_cast_to(
+                                ip.clone(),
+                                STREAM_PORT,
+                                format!("TV ({})", ip),
+                                false,
+                                false,
+                                false,
+                            );
                             cx.notify();
                         }
                     });
@@ -530,6 +593,9 @@ impl Render for LocalCastView {
             encoder,
             codec,
             mode,
+            transport,
+            audio_codec,
+            color_10bit,
             adaptive_bitrate,
             manual_ip,
             adb_tv_ip,
@@ -561,6 +627,9 @@ impl Render for LocalCastView {
                 s.encoder,
                 s.codec,
                 s.mode,
+                s.transport,
+                s.audio_codec,
+                s.color_10bit,
                 s.adaptive_bitrate,
                 s.manual_ip.clone(),
                 s.adb_tv_ip.clone(),
@@ -747,24 +816,67 @@ impl Render for LocalCastView {
                             } else {
                                 format!(" {}", stats.active_codec)
                             };
+                            let res_tag = if stats.active_width > 0 && stats.active_height > 0 {
+                                format!(" • {}x{}", stats.active_width, stats.active_height)
+                            } else {
+                                String::new()
+                            };
+                            let transport_tag = if stats.active_transport.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" • {}", stats.active_transport)
+                            };
+                            let audio_tag = if stats.active_audio_codec.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" • {}", stats.active_audio_codec)
+                            };
+
+                            let mut fb_parts: Vec<String> = Vec::new();
+                            if let Some(tv_fps) = stats.tv_render_fps {
+                                fb_parts.push(format!("TV: {:.1} FPS", tv_fps));
+                            }
+                            if let Some(dec_ms) = stats.tv_decode_ms {
+                                fb_parts.push(format!("Decode: {:.1} ms", dec_ms));
+                            }
+                            if let Some(rtt_ms) = stats.lan_rtt_ms {
+                                fb_parts.push(format!("RTT: {:.1} ms", rtt_ms));
+                            }
+                            if stats.tv_render_fps.is_some() {
+                                fb_parts.push(format!("Drop: {}", stats.tv_dropped_frames));
+                            }
+                            let feedback_line = if fb_parts.is_empty() {
+                                None
+                            } else {
+                                Some(fb_parts.join("   •   "))
+                            };
+
                             el.child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0xCBD5E1))
                                     .child(format!(
-                                        "{}: {:.1} Mbps{}   •   {:.0} FPS   •   {}: {}   •   {}: {}{}{}",
+                                        "{}: {:.1} Mbps{}   •   {:.0} FPS{}   •   {}{}{}{}{}",
                                         t.stats_speed,
                                         stats.current_mbps,
                                         abr_suffix,
                                         stats.current_fps,
-                                        t.stats_frames,
-                                        stats.video_frames,
-                                        t.stats_encoder,
+                                        res_tag,
                                         stats.active_encoder,
                                         codec_tag,
+                                        transport_tag,
+                                        audio_tag,
                                         gpu_tag
                                     )),
                             )
+                            .when_some(feedback_line, |el2, line| {
+                                el2.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(ACCENT_TEAL_LIGHT))
+                                        .child(line),
+                                )
+                            })
                         })
                         .when_some(stats.last_error.as_ref(), |el, err| {
                             el.child(
@@ -852,7 +964,22 @@ impl Render for LocalCastView {
                 let port = dev.stream_port;
                 let name = dev.name.clone();
                 let supports_h265 = dev.supports_h265();
-                let codec_badge = if supports_h265 { "  •  H.265" } else { "" };
+                let supports_h265_10bit = dev.supports_h265_10bit();
+                let supports_opus = dev.supports_opus();
+                let mut caps = Vec::new();
+                if supports_h265_10bit {
+                    caps.push("H.265 10b");
+                } else if supports_h265 {
+                    caps.push("H.265");
+                }
+                if supports_opus {
+                    caps.push("Opus");
+                }
+                let codec_badge = if caps.is_empty() {
+                    String::new()
+                } else {
+                    format!("  •  {}", caps.join(" / "))
+                };
                 tv_list_container = tv_list_container.child(
                     div()
                         .p_4()
@@ -910,7 +1037,14 @@ impl Render for LocalCastView {
                                             let ip = ip.clone();
                                             let name = name.clone();
                                             this.state.update(cx, |s, cx| {
-                                                s.start_cast_to(ip, port, name, supports_h265);
+                                                s.start_cast_to(
+                                                    ip,
+                                                    port,
+                                                    name,
+                                                    supports_h265,
+                                                    supports_h265_10bit,
+                                                    supports_opus,
+                                                );
                                                 cx.notify();
                                             });
                                         }),
@@ -977,6 +1111,8 @@ impl Render for LocalCastView {
                                                     ip.clone(),
                                                     STREAM_PORT,
                                                     format!("TV ({})", ip),
+                                                    false,
+                                                    false,
                                                     false,
                                                 );
                                                 cx.notify();
@@ -1068,15 +1204,16 @@ impl Render for LocalCastView {
                         }),
                     )),
             )
-            // Resolution
+            // Resolution (includes Native 1:1 monitor resolution)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.resolution))
-                    .child(div().flex().gap_2().children(
+                    .child(div().flex().flex_wrap().gap_1().children(
                         [
+                            ResolutionPreset::Native,
                             ResolutionPreset::Hd720,
                             ResolutionPreset::Fhd1080,
                             ResolutionPreset::Qhd1440,
@@ -1228,6 +1365,106 @@ impl Render for LocalCastView {
                             )
                         }),
                     )),
+            )
+            // Transport (UDP+FEC vs TCP) + Audio Codec (Auto / Opus / PCM)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.transport))
+                            .child(div().flex().gap_1().children(
+                                [
+                                    (TransportChoice::Udp, t.transport_udp),
+                                    (TransportChoice::Tcp, t.transport_tcp),
+                                ]
+                                .into_iter()
+                                .map(|(tr, lbl)| {
+                                    Self::render_pill(lbl, transport == tr, is_streaming).when(
+                                        !is_streaming,
+                                        |el| {
+                                            el.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.set_transport(tr);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                        },
+                                    )
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.audio_codec))
+                            .child(div().flex().gap_1().children(
+                                [
+                                    (AudioCodecChoice::Auto, t.codec_auto),
+                                    (AudioCodecChoice::Opus, "Opus"),
+                                    (AudioCodecChoice::Pcm, "PCM"),
+                                ]
+                                .into_iter()
+                                .map(|(ac, lbl)| {
+                                    Self::render_pill(lbl, audio_codec == ac, is_streaming).when(
+                                        !is_streaming,
+                                        |el| {
+                                            el.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.set_audio_codec(ac);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                        },
+                                    )
+                                }),
+                            )),
+                    ),
+            )
+            // 10-bit Color (HEVC Main10) toggle
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(t.color_10bit),
+                    )
+                    .child(
+                        Self::render_pill(
+                            if color_10bit { t.abr_on } else { t.abr_off },
+                            color_10bit,
+                            is_streaming,
+                        )
+                        .when(!is_streaming, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_color_10bit();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        }),
+                    ),
             )
             // Adaptive Bitrate toggle (live-toggleable!)
             .child(
@@ -1725,6 +1962,8 @@ pub fn run_gui() {
                                         target.port,
                                         target.name,
                                         target.supports_h265,
+                                        target.supports_h265_10bit,
+                                        target.supports_opus,
                                     );
                                     cx.notify();
                                 });
@@ -1774,6 +2013,24 @@ pub fn run_gui() {
                             TrayCommand::SetMode(mode) => {
                                 state.update(cx, |s, cx| {
                                     s.set_mode(mode);
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::SetTransport(tr) => {
+                                state.update(cx, |s, cx| {
+                                    s.set_transport(tr);
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::SetAudioCodec(ac) => {
+                                state.update(cx, |s, cx| {
+                                    s.set_audio_codec(ac);
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::ToggleColor10Bit => {
+                                state.update(cx, |s, cx| {
+                                    s.toggle_color_10bit();
                                     cx.notify();
                                 });
                             }

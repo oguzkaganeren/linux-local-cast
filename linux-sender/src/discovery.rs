@@ -18,6 +18,7 @@ pub struct DiscoveredDevice {
     pub width: u32,
     pub height: u32,
     pub codecs: Vec<String>,
+    pub audio_codecs: Vec<String>,
     pub last_seen: Instant,
 }
 
@@ -26,6 +27,18 @@ impl DiscoveredDevice {
         self.codecs
             .iter()
             .any(|c| c.eq_ignore_ascii_case("h265") || c.eq_ignore_ascii_case("hevc"))
+    }
+
+    pub fn supports_h265_10bit(&self) -> bool {
+        self.codecs
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("h265_10bit"))
+    }
+
+    pub fn supports_opus(&self) -> bool {
+        self.audio_codecs
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("opus"))
     }
 }
 
@@ -164,6 +177,7 @@ fn spawn_receiver_loop(
                                     width: beacon.width,
                                     height: beacon.height,
                                     codecs: beacon.codecs,
+                                    audio_codecs: beacon.audio_codecs,
                                     last_seen: Instant::now(),
                                 };
                                 if let Ok(mut map) = devices.lock() {
@@ -301,7 +315,8 @@ mod tests {
                 stream_port: STREAM_PORT,
                 width: 1920,
                 height: 1080,
-                codecs: vec!["h264".to_string(), "h265".to_string()],
+                codecs: vec!["h264".to_string(), "h265".to_string(), "h265_10bit".to_string()],
+                audio_codecs: vec!["pcm_s16le".to_string(), "opus".to_string()],
             };
             let reply = serde_json::to_vec(&beacon).unwrap();
             if let Ok((len, src)) = rx_sock.recv_from(&mut buf) {

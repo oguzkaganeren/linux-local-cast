@@ -3,6 +3,7 @@ use std::io::{self, BufRead, Read, Write};
 
 pub const DISCOVERY_PORT: u16 = 53318;
 pub const STREAM_PORT: u16 = 53320;
+pub const UDP_VIDEO_PORT: u16 = 53321;
 pub const MULTICAST_ADDR: &str = "224.0.0.167";
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -10,6 +11,11 @@ pub const FRAME_TYPE_VIDEO: u8 = 0x01;
 pub const FRAME_TYPE_AUDIO: u8 = 0x02;
 pub const FRAME_TYPE_PING: u8 = 0x03;
 pub const FRAME_TYPE_STOP: u8 = 0x04;
+pub const FRAME_TYPE_KEYFRAME_REQ: u8 = 0x05;
+pub const FRAME_TYPE_STATS: u8 = 0x06;
+pub const FRAME_TYPE_PONG: u8 = 0x07;
+
+pub const STATS_PAYLOAD_LEN: usize = 12;
 
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB safety cap
 pub const MAX_AUDIO_FRAME_SIZE: usize = 256 * 1024; // 256 KiB cap for PCM audio chunks
@@ -48,6 +54,8 @@ pub struct ReceiverBeacon {
     pub height: u32,
     #[serde(default = "default_codecs")]
     pub codecs: Vec<String>,
+    #[serde(default = "default_audio_codecs")]
+    pub audio_codecs: Vec<String>,
 }
 
 fn default_stream_port() -> u16 {
@@ -62,8 +70,14 @@ fn default_height() -> u32 {
 fn default_codecs() -> Vec<String> {
     vec!["h264".to_string()]
 }
+fn default_audio_codecs() -> Vec<String> {
+    vec!["pcm_s16le".to_string()]
+}
 fn default_low_latency() -> bool {
     true
+}
+fn default_transport() -> String {
+    "tcp".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +91,10 @@ pub struct StartHandshake {
     pub video_codec: String,
     #[serde(default = "default_low_latency")]
     pub low_latency: bool,
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub feedback: bool,
     pub audio_enabled: bool,
     pub audio_sample_rate: u32,
     pub audio_channels: u32,
@@ -90,6 +108,39 @@ pub struct HandshakeReply {
     pub msg_type: String,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReceiverTelemetry {
+    pub render_fps_x10: u16,
+    pub decode_us_avg: u32,
+    pub dropped_frames: u32,
+    pub queue_depth: u16,
+}
+
+impl ReceiverTelemetry {
+    pub fn encode(&self) -> [u8; STATS_PAYLOAD_LEN] {
+        let mut buf = [0u8; STATS_PAYLOAD_LEN];
+        buf[0..2].copy_from_slice(&self.render_fps_x10.to_be_bytes());
+        buf[2..6].copy_from_slice(&self.decode_us_avg.to_be_bytes());
+        buf[6..10].copy_from_slice(&self.dropped_frames.to_be_bytes());
+        buf[10..12].copy_from_slice(&self.queue_depth.to_be_bytes());
+        buf
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() < STATS_PAYLOAD_LEN {
+            return None;
+        }
+        Some(Self {
+            render_fps_x10: u16::from_be_bytes([data[0], data[1]]),
+            decode_us_avg: u32::from_be_bytes([data[2], data[3], data[4], data[5]]),
+            dropped_frames: u32::from_be_bytes([data[6], data[7], data[8], data[9]]),
+            queue_depth: u16::from_be_bytes([data[10], data[11]]),
+        })
+    }
 }
 
 /// Read a single UTF-8 line capped at `max_bytes` to prevent unbounded memory allocation.
