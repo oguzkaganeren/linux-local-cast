@@ -69,7 +69,17 @@ pub struct Strings {
     pub transport_udp: &'static str,
     pub transport_tcp: &'static str,
     pub audio_codec: &'static str,
+    pub audio_source: &'static str,
+    pub audio_all_system: &'static str,
+    pub audio_refresh: &'static str,
+    pub mute_pc_audio: &'static str,
     pub color_10bit: &'static str,
+    pub remember_screen: &'static str,
+    pub reset_screen: &'static str,
+    pub auto_reconnect: &'static str,
+    pub gamepad_forward: &'static str,
+    pub pin_label: &'static str,
+    pub pin_placeholder: &'static str,
     pub adaptive_bitrate: &'static str,
     pub abr_on: &'static str,
     pub abr_off: &'static str,
@@ -130,7 +140,17 @@ pub fn strings(lang: Language) -> Strings {
             transport_udp: "UDP+FEC (Game)",
             transport_tcp: "TCP",
             audio_codec: "Audio Codec",
+            audio_source: "Audio Source",
+            audio_all_system: "All System",
+            audio_refresh: "Refresh",
+            mute_pc_audio: "Mute PC Speakers While Casting",
             color_10bit: "10-bit Color (HEVC Main10)",
+            remember_screen: "Remember Screen (1-Click Cast)",
+            reset_screen: "Reset",
+            auto_reconnect: "Auto-Reconnect",
+            gamepad_forward: "TV Bluetooth Gamepad → PC",
+            pin_label: "TV Pairing PIN (Optional)",
+            pin_placeholder: "4-digit PIN (if enabled on TV)",
             adaptive_bitrate: "Auto Anti-Freeze (ABR)",
             abr_on: "On",
             abr_off: "Off",
@@ -188,7 +208,17 @@ pub fn strings(lang: Language) -> Strings {
             transport_udp: "UDP+FEC (Oyun)",
             transport_tcp: "TCP",
             audio_codec: "Ses Kodeği",
+            audio_source: "Ses Kaynağı",
+            audio_all_system: "Tüm Sistem",
+            audio_refresh: "Yenile",
+            mute_pc_audio: "Yansıtırken PC Hoparlörünü Sustur",
             color_10bit: "10-bit Renk (HEVC Main10)",
+            remember_screen: "Ekranı Hatırla (Tek Tık Yayın)",
+            reset_screen: "Sıfırla",
+            auto_reconnect: "Otomatik Yeniden Bağlan",
+            gamepad_forward: "TV Bluetooth Gamepad → PC",
+            pin_label: "TV Eşleştirme PIN (Opsiyonel)",
+            pin_placeholder: "4 haneli PIN (TV'de açıksa)",
             adaptive_bitrate: "Otomatik Donma Önleme (ABR)",
             abr_on: "Açık",
             abr_off: "Kapalı",
@@ -246,7 +276,17 @@ pub fn strings(lang: Language) -> Strings {
             transport_udp: "UDP+FEC (Gaming)",
             transport_tcp: "TCP",
             audio_codec: "Audio-Codec",
+            audio_source: "Audioquelle",
+            audio_all_system: "Gesamtes System",
+            audio_refresh: "Aktualisieren",
+            mute_pc_audio: "PC-Lautsprecher stummschalten",
             color_10bit: "10-Bit Farbe (HEVC Main10)",
+            remember_screen: "Bildschirm merken (1-Klick)",
+            reset_screen: "Zurücksetzen",
+            auto_reconnect: "Auto-Reconnect",
+            gamepad_forward: "TV-Bluetooth-Gamepad → PC",
+            pin_label: "TV-Kopplungs-PIN (Optional)",
+            pin_placeholder: "4-stellige PIN (falls am TV aktiv)",
             adaptive_bitrate: "Auto-Bitrate (ABR)",
             abr_on: "Aktiv",
             abr_off: "Aus",
@@ -287,6 +327,11 @@ pub enum StreamState {
     Streaming {
         target_name: String,
         encoder: String,
+    },
+    Reconnecting {
+        addr: String,
+        attempt: u32,
+        max_attempts: u32,
     },
     Stopping,
     Stopped,
@@ -340,6 +385,37 @@ impl StreamState {
                 },
             ) => format!("Spiegeln -> {} ({})", target_name, encoder),
 
+            (
+                Language::En,
+                StreamState::Reconnecting {
+                    addr,
+                    attempt,
+                    max_attempts,
+                },
+            ) => format!("Reconnecting to TV ({}) [{}/{}]...", addr, attempt, max_attempts),
+            (
+                Language::Tr,
+                StreamState::Reconnecting {
+                    addr,
+                    attempt,
+                    max_attempts,
+                },
+            ) => format!(
+                "TV'ye yeniden bağlanılıyor ({}) [{}/{}]...",
+                addr, attempt, max_attempts
+            ),
+            (
+                Language::De,
+                StreamState::Reconnecting {
+                    addr,
+                    attempt,
+                    max_attempts,
+                },
+            ) => format!(
+                "Verbinde erneut mit TV ({}) [{}/{}]...",
+                addr, attempt, max_attempts
+            ),
+
             (Language::En, StreamState::Stopping) => "Stopping...".to_string(),
             (Language::Tr, StreamState::Stopping) => "Durduruluyor...".to_string(),
             (Language::De, StreamState::Stopping) => "Wird gestoppt...".to_string(),
@@ -369,6 +445,7 @@ pub enum StreamError {
     ConnectFailed { addr: String, detail: String },
     TvNoResponse(String),
     TvInvalidResponse(String),
+    PinRequired(Option<String>),
     TvRejected(Option<String>),
     PipelineCreateFailed(String),
     PipelineStartFailed(String),
@@ -497,6 +574,25 @@ impl StreamError {
             (Language::De, StreamError::TvInvalidResponse(d)) => {
                 format!("TV hat eine ungültige Antwort gesendet: {}", d)
             }
+
+            (Language::En, StreamError::PinRequired(reason)) => format!(
+                "TV requires pairing PIN: {}",
+                reason
+                    .as_deref()
+                    .unwrap_or("Enter the 4-digit PIN displayed on your TV")
+            ),
+            (Language::Tr, StreamError::PinRequired(reason)) => format!(
+                "TV eşleştirme PIN kodu istiyor: {}",
+                reason
+                    .as_deref()
+                    .unwrap_or("TV ekranındaki 4 haneli PIN kodunu girin")
+            ),
+            (Language::De, StreamError::PinRequired(reason)) => format!(
+                "TV erfordert Kopplungs-PIN: {}",
+                reason
+                    .as_deref()
+                    .unwrap_or("4-stellige PIN vom TV-Bildschirm eingeben")
+            ),
 
             (Language::En, StreamError::TvRejected(reason)) => format!(
                 "TV rejected the connection: {}",

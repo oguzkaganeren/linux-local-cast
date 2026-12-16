@@ -25,7 +25,8 @@ class DiscoveryService(
     private val context: Context,
     private val deviceName: String,
     private val screenWidth: Int,
-    private val screenHeight: Int
+    private val screenHeight: Int,
+    private val isPinRequiredProvider: () -> Boolean = { false }
 ) {
     private val running = AtomicBoolean(false)
     private var workerThread: Thread? = null
@@ -87,8 +88,10 @@ class DiscoveryService(
         return Pair(videoCodecs, audioCodecs)
     }
 
+    private val cachedCodecs: Pair<List<String>, List<String>> by lazy { detectSupportedCodecs() }
+
     private fun buildBeaconBytes(): ByteArray {
-        val (videoCodecs, audioCodecs) = detectSupportedCodecs()
+        val (videoCodecs, audioCodecs) = cachedCodecs
         val codecsArray = JSONArray().apply {
             for (c in videoCodecs) put(c)
         }
@@ -106,6 +109,7 @@ class DiscoveryService(
             put("height", screenHeight)
             put("codecs", codecsArray)
             put("audio_codecs", audioCodecsArray)
+            put("pin_required", isPinRequiredProvider())
         }
         return json.toString().toByteArray(Charsets.UTF_8)
     }
@@ -142,7 +146,6 @@ class DiscoveryService(
     }
 
     private fun runLoop() {
-        val beaconBytes = buildBeaconBytes()
         var socket: MulticastSocket? = null
         try {
             socket = MulticastSocket(null).apply {
@@ -166,6 +169,7 @@ class DiscoveryService(
                 val now = System.currentTimeMillis()
                 if (now - lastBeaconMs >= 1500L) {
                     lastBeaconMs = now
+                    val beaconBytes = buildBeaconBytes()
                     try {
                         socket.send(DatagramPacket(beaconBytes, beaconBytes.size, broadcastAddr, Protocol.DISCOVERY_PORT))
                         socket.send(DatagramPacket(beaconBytes, beaconBytes.size, multicastGroup, Protocol.DISCOVERY_PORT))
@@ -181,6 +185,7 @@ class DiscoveryService(
                     val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
                     val obj = JSONObject(text)
                     if (obj.optString("type") == "localcast_discover") {
+                        val beaconBytes = buildBeaconBytes()
                         val reply = DatagramPacket(beaconBytes, beaconBytes.size, packet.address, packet.port)
                         socket.send(reply)
                     }

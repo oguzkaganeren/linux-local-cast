@@ -19,6 +19,7 @@ pub struct DiscoveredDevice {
     pub height: u32,
     pub codecs: Vec<String>,
     pub audio_codecs: Vec<String>,
+    pub pin_required: bool,
     pub last_seen: Instant,
 }
 
@@ -178,6 +179,7 @@ fn spawn_receiver_loop(
                                     height: beacon.height,
                                     codecs: beacon.codecs,
                                     audio_codecs: beacon.audio_codecs,
+                                    pin_required: beacon.pin_required,
                                     last_seen: Instant::now(),
                                 };
                                 if let Ok(mut map) = devices.lock() {
@@ -317,6 +319,7 @@ mod tests {
                 height: 1080,
                 codecs: vec!["h264".to_string(), "h265".to_string(), "h265_10bit".to_string()],
                 audio_codecs: vec!["pcm_s16le".to_string(), "opus".to_string()],
+                pin_required: false,
             };
             let reply = serde_json::to_vec(&beacon).unwrap();
             if let Ok((len, src)) = rx_sock.recv_from(&mut buf) {

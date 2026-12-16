@@ -2,8 +2,12 @@
     <string name="app_name">LocalCast TV</string>
     <string name="waiting_title">Ready to Cast</string>
     <string name="waiting_subtitle">Open LocalCast on your PC and select this TV.</string>
-    <string name="hint_back">Press BACK on your remote during casting to stop.</string>
+    <string name="hint_back">Press BACK to stop • OK/INFO for stats HUD.</string>
     <string name="no_network">No network</string>
+    <string name="pin_toggle_off">PIN Pairing: OFF</string>
+    <string name="pin_toggle_on">PIN Pairing: ON</string>
+    <string name="pin_clear_trusted">Reset Trusted</string>
+    <string name="pin_code_format">PIN: %1$s</string>
     <string name="download_pc_title">Get PC App</string>
     <string name="download_pc_hint">Scan QR code to download LocalCast for Linux</string>
     <string name="download_pc_qr_desc">QR code for LocalCast Linux releases download page</string>

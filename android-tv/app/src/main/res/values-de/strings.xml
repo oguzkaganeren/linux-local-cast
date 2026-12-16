@@ -2,8 +2,12 @@
     <string name="app_name">LocalCast TV</string>
     <string name="waiting_title">Bereit zum Spiegeln</string>
     <string name="waiting_subtitle">Öffnen Sie LocalCast auf Ihrem PC und wählen Sie diesen TV aus.</string>
-    <string name="hint_back">Drücken Sie während der Übertragung ZURÜCK auf der Fernbedienung zum Beenden.</string>
+    <string name="hint_back">ZURÜCK zum Beenden • OK/INFO für Leistungs-HUD.</string>
     <string name="no_network">Kein Netzwerk</string>
+    <string name="pin_toggle_off">PIN-Schutz: AUS</string>
+    <string name="pin_toggle_on">PIN-Schutz: EIN</string>
+    <string name="pin_clear_trusted">Geräte zurücksetzen</string>
+    <string name="pin_code_format">PIN: %1$s</string>
     <string name="download_pc_title">PC-App herunterladen</string>
     <string name="download_pc_hint">QR-Code scannen, um LocalCast für Linux herunterzuladen</string>
     <string name="download_pc_qr_desc">QR-Code für die LocalCast Linux-Downloadseite</string>

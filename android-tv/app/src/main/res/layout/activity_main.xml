@@ -12,6 +12,40 @@
         android:layout_height="match_parent"
         android:visibility="invisible" />
 
+    <!-- Toggleable Live Performance HUD (press OK / INFO / MENU during casting) -->
+    <LinearLayout
+        android:id="@+id/hudOverlay"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_margin="20dp"
+        android:background="#B80B0F17"
+        android:orientation="vertical"
+        android:paddingHorizontal="16dp"
+        android:paddingVertical="10dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/hudPrimaryText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="60.0 FPS  •  1920x1080  •  H.265  •  UDP+FEC"
+            android:textColor="#2DD4BF"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            android:typeface="monospace" />
+
+        <TextView
+            android:id="@+id/hudSecondaryText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="Decode: 1.5 ms  •  Drop: 0  •  Opus"
+            android:textColor="#E2E8F0"
+            android:textSize="12sp"
+            android:typeface="monospace" />
+    </LinearLayout>
+
     <!-- Waiting / LocalSend-style Idle Overlay -->
     <LinearLayout
         android:id="@+id/idleOverlay"
@@ -94,6 +128,53 @@
                     android:textColor="#2DD4BF"
                     android:textSize="21sp"
                     android:typeface="monospace" />
+
+                <TextView
+                    android:id="@+id/pinCodeText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="PIN: 0000"
+                    android:textColor="#FACC15"
+                    android:textSize="22sp"
+                    android:textStyle="bold"
+                    android:typeface="monospace"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <!-- Optional PIN Pairing Controls (OFF by default, D-Pad focusable) -->
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:gravity="center"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/pinToggleBtn"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:focusable="true"
+                    android:focusableInTouchMode="true"
+                    android:paddingHorizontal="18dp"
+                    android:paddingVertical="8dp"
+                    android:text="@string/pin_toggle_off"
+                    android:textAllCaps="false"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/pinClearTrustedBtn"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:focusable="true"
+                    android:focusableInTouchMode="true"
+                    android:paddingHorizontal="14dp"
+                    android:paddingVertical="8dp"
+                    android:text="@string/pin_clear_trusted"
+                    android:textAllCaps="false"
+                    android:textSize="13sp"
+                    android:visibility="gone" />
             </LinearLayout>
 
             <TextView

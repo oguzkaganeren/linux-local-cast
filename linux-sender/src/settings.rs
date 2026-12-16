@@ -90,6 +90,30 @@ fn default_color_10bit() -> bool {
     false
 }
 
+fn default_remember_screen() -> bool {
+    true
+}
+
+fn default_auto_reconnect() -> bool {
+    true
+}
+
+fn default_mute_pc_while_casting() -> bool {
+    false
+}
+
+fn default_gamepad_enabled() -> bool {
+    true
+}
+
+pub fn generate_client_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("lc-{:x}-{:x}", nanos, std::process::id())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -117,6 +141,20 @@ pub struct AppSettings {
     pub color_10bit: bool,
     #[serde(default = "default_adaptive_bitrate")]
     pub adaptive_bitrate: bool,
+    #[serde(default = "default_remember_screen")]
+    pub remember_screen: bool,
+    #[serde(default)]
+    pub portal_restore_token: Option<String>,
+    #[serde(default = "default_auto_reconnect")]
+    pub auto_reconnect: bool,
+    #[serde(default = "default_mute_pc_while_casting")]
+    pub mute_pc_while_casting: bool,
+    #[serde(default)]
+    pub audio_app_filter: String,
+    #[serde(default = "default_gamepad_enabled")]
+    pub gamepad_enabled: bool,
+    #[serde(default)]
+    pub client_id: String,
     #[serde(default)]
     pub manual_ip: String,
     #[serde(default)]
@@ -140,6 +178,13 @@ impl Default for AppSettings {
             audio_codec: default_audio_codec(),
             color_10bit: default_color_10bit(),
             adaptive_bitrate: default_adaptive_bitrate(),
+            remember_screen: default_remember_screen(),
+            portal_restore_token: None,
+            auto_reconnect: default_auto_reconnect(),
+            mute_pc_while_casting: default_mute_pc_while_casting(),
+            audio_app_filter: String::new(),
+            gamepad_enabled: default_gamepad_enabled(),
+            client_id: String::new(),
             manual_ip: String::new(),
             adb_tv_ip: String::new(),
             adb_apk_path: String::new(),
@@ -281,6 +326,13 @@ mod tests {
             audio_codec: AudioCodecChoice::Opus,
             color_10bit: true,
             adaptive_bitrate: false,
+            remember_screen: true,
+            portal_restore_token: Some("tok-123".to_string()),
+            auto_reconnect: false,
+            mute_pc_while_casting: true,
+            audio_app_filter: "Counter-Strike 2".to_string(),
+            gamepad_enabled: false,
+            client_id: "lc-test-id".to_string(),
             manual_ip: "192.168.1.42".to_string(),
             adb_tv_ip: "192.168.1.50".to_string(),
             adb_apk_path: "/tmp/localcast-tv.apk".to_string(),

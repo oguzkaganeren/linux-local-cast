@@ -19,6 +19,24 @@ object Protocol {
     const val FRAME_TYPE_KEYFRAME_REQ: Byte = 0x05
     const val FRAME_TYPE_STATS: Byte = 0x06
     const val FRAME_TYPE_PONG: Byte = 0x07
+    const val FRAME_TYPE_GAMEPAD: Byte = 0x08
+
+    // Gamepad button bitmask shared with Linux virtual Xbox 360 controller
+    const val GP_BTN_A = 1 shl 0
+    const val GP_BTN_B = 1 shl 1
+    const val GP_BTN_X = 1 shl 2
+    const val GP_BTN_Y = 1 shl 3
+    const val GP_BTN_LB = 1 shl 4
+    const val GP_BTN_RB = 1 shl 5
+    const val GP_BTN_BACK = 1 shl 6
+    const val GP_BTN_START = 1 shl 7
+    const val GP_BTN_GUIDE = 1 shl 8
+    const val GP_BTN_LS = 1 shl 9
+    const val GP_BTN_RS = 1 shl 10
+    const val GP_DPAD_UP = 1 shl 11
+    const val GP_DPAD_DOWN = 1 shl 12
+    const val GP_DPAD_LEFT = 1 shl 13
+    const val GP_DPAD_RIGHT = 1 shl 14
 
     const val UDP_MAGIC: Int = 0x4C43
     const val UDP_FLAG_DATA: Byte = 0x00
@@ -41,7 +59,9 @@ data class StartHandshake(
     val audioSampleRate: Int,
     val audioChannels: Int,
     val audioFormat: String,
-    val senderName: String
+    val senderName: String,
+    val senderId: String,
+    val pin: String
 ) {
     val isHevc: Boolean
         get() = videoCodec.equals("h265", ignoreCase = true) ||
@@ -82,6 +102,8 @@ data class StartHandshake(
                 else -> throw IOException("Unsupported audio format: $rawAudioFmt")
             }
             val senderName = obj.optString("sender_name", "Linux PC").trim().take(128).ifEmpty { "Linux PC" }
+            val senderId = obj.optString("sender_id", "").trim().take(128)
+            val pin = obj.optString("pin", "").trim().take(16)
 
             if (width !in 160..7680 || height !in 120..4320) {
                 throw IOException("Unsupported video dimensions: ${width}x${height}")
@@ -110,7 +132,9 @@ data class StartHandshake(
                 audioSampleRate = audioSampleRate,
                 audioChannels = audioChannels,
                 audioFormat = audioFormat,
-                senderName = senderName
+                senderName = senderName,
+                senderId = senderId,
+                pin = pin
             )
         }
     }
@@ -156,6 +180,38 @@ fun encodeTelemetryPayload(
     buf[9] = (dropClamped and 0xFF).toByte()
     buf[10] = ((qClamped ushr 8) and 0xFF).toByte()
     buf[11] = (qClamped and 0xFF).toByte()
+    return buf
+}
+
+fun encodeGamepadPayload(
+    buttons: Int,
+    lx: Int,
+    ly: Int,
+    rx: Int,
+    ry: Int,
+    lt: Int,
+    rt: Int,
+    padId: Int = 0
+): ByteArray {
+    val buf = ByteArray(16)
+    val b = buttons and 0xFFFF
+    val lxC = lx.coerceIn(-32768, 32767)
+    val lyC = ly.coerceIn(-32768, 32767)
+    val rxC = rx.coerceIn(-32768, 32767)
+    val ryC = ry.coerceIn(-32768, 32767)
+    buf[0] = ((b ushr 8) and 0xFF).toByte()
+    buf[1] = (b and 0xFF).toByte()
+    buf[2] = ((lxC ushr 8) and 0xFF).toByte()
+    buf[3] = (lxC and 0xFF).toByte()
+    buf[4] = ((lyC ushr 8) and 0xFF).toByte()
+    buf[5] = (lyC and 0xFF).toByte()
+    buf[6] = ((rxC ushr 8) and 0xFF).toByte()
+    buf[7] = (rxC and 0xFF).toByte()
+    buf[8] = ((ryC ushr 8) and 0xFF).toByte()
+    buf[9] = (ryC and 0xFF).toByte()
+    buf[10] = lt.coerceIn(0, 255).toByte()
+    buf[11] = rt.coerceIn(0, 255).toByte()
+    buf[12] = (padId and 0xFF).toByte()
     return buf
 }
 

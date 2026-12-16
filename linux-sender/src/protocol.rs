@@ -14,8 +14,10 @@ pub const FRAME_TYPE_STOP: u8 = 0x04;
 pub const FRAME_TYPE_KEYFRAME_REQ: u8 = 0x05;
 pub const FRAME_TYPE_STATS: u8 = 0x06;
 pub const FRAME_TYPE_PONG: u8 = 0x07;
+pub const FRAME_TYPE_GAMEPAD: u8 = 0x08;
 
 pub const STATS_PAYLOAD_LEN: usize = 12;
+pub const GAMEPAD_PAYLOAD_LEN: usize = 16;
 
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB safety cap
 pub const MAX_AUDIO_FRAME_SIZE: usize = 256 * 1024; // 256 KiB cap for PCM audio chunks
@@ -56,6 +58,8 @@ pub struct ReceiverBeacon {
     pub codecs: Vec<String>,
     #[serde(default = "default_audio_codecs")]
     pub audio_codecs: Vec<String>,
+    #[serde(default)]
+    pub pin_required: bool,
 }
 
 fn default_stream_port() -> u16 {
@@ -100,6 +104,10 @@ pub struct StartHandshake {
     pub audio_channels: u32,
     pub audio_format: String,
     pub sender_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sender_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +147,68 @@ impl ReceiverTelemetry {
             decode_us_avg: u32::from_be_bytes([data[2], data[3], data[4], data[5]]),
             dropped_frames: u32::from_be_bytes([data[6], data[7], data[8], data[9]]),
             queue_depth: u16::from_be_bytes([data[10], data[11]]),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GamepadStatePacket {
+    pub buttons: u16,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+    pub lt: u8,
+    pub rt: u8,
+    pub pad_id: u8,
+}
+
+// Bitmask constants shared between Android TV and Linux virtual Xbox 360 gamepad
+pub const GP_BTN_A: u16 = 1 << 0;
+pub const GP_BTN_B: u16 = 1 << 1;
+pub const GP_BTN_X: u16 = 1 << 2;
+pub const GP_BTN_Y: u16 = 1 << 3;
+pub const GP_BTN_LB: u16 = 1 << 4;
+pub const GP_BTN_RB: u16 = 1 << 5;
+pub const GP_BTN_BACK: u16 = 1 << 6;
+pub const GP_BTN_START: u16 = 1 << 7;
+pub const GP_BTN_GUIDE: u16 = 1 << 8;
+pub const GP_BTN_LS: u16 = 1 << 9;
+pub const GP_BTN_RS: u16 = 1 << 10;
+pub const GP_DPAD_UP: u16 = 1 << 11;
+pub const GP_DPAD_DOWN: u16 = 1 << 12;
+pub const GP_DPAD_LEFT: u16 = 1 << 13;
+pub const GP_DPAD_RIGHT: u16 = 1 << 14;
+
+impl GamepadStatePacket {
+    #[allow(dead_code)]
+    pub fn encode(&self) -> [u8; GAMEPAD_PAYLOAD_LEN] {
+        let mut buf = [0u8; GAMEPAD_PAYLOAD_LEN];
+        buf[0..2].copy_from_slice(&self.buttons.to_be_bytes());
+        buf[2..4].copy_from_slice(&self.lx.to_be_bytes());
+        buf[4..6].copy_from_slice(&self.ly.to_be_bytes());
+        buf[6..8].copy_from_slice(&self.rx.to_be_bytes());
+        buf[8..10].copy_from_slice(&self.ry.to_be_bytes());
+        buf[10] = self.lt;
+        buf[11] = self.rt;
+        buf[12] = self.pad_id;
+        buf[13..16].fill(0);
+        buf
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() < GAMEPAD_PAYLOAD_LEN {
+            return None;
+        }
+        Some(Self {
+            buttons: u16::from_be_bytes([data[0], data[1]]),
+            lx: i16::from_be_bytes([data[2], data[3]]),
+            ly: i16::from_be_bytes([data[4], data[5]]),
+            rx: i16::from_be_bytes([data[6], data[7]]),
+            ry: i16::from_be_bytes([data[8], data[9]]),
+            lt: data[10],
+            rt: data[11],
+            pad_id: data[12],
         })
     }
 }

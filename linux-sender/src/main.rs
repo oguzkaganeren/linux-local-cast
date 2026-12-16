@@ -1,6 +1,7 @@
 mod adb_install;
 mod audio;
 mod discovery;
+mod gamepad;
 mod gui;
 mod i18n;
 mod portal;

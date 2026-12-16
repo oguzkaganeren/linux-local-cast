@@ -90,6 +90,7 @@ fn run_udp_beacon() -> Result<()> {
             "h265_10bit".to_string(),
         ],
         audio_codecs: vec!["pcm_s16le".to_string(), "opus".to_string()],
+        pin_required: false,
     };
     let beacon_bytes = serde_json::to_vec(&beacon)?;
     let bcast = SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT);

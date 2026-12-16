@@ -1,10 +1,12 @@
-use crate::audio::get_default_audio_monitor;
+use crate::audio::AudioCaptureGuard;
+use crate::gamepad::VirtualGamepad;
 use crate::i18n::{StreamError, StreamState};
 use crate::portal::request_screen_cast;
 use crate::protocol::{
-    read_bounded_line, read_frame, write_frame, HandshakeReply, ReceiverTelemetry, StartHandshake,
-    FRAME_TYPE_AUDIO, FRAME_TYPE_KEYFRAME_REQ, FRAME_TYPE_PING, FRAME_TYPE_PONG, FRAME_TYPE_STATS,
-    FRAME_TYPE_STOP, FRAME_TYPE_VIDEO, MAX_HANDSHAKE_LINE_SIZE, PROTOCOL_VERSION,
+    read_bounded_line, read_frame, write_frame, GamepadStatePacket, HandshakeReply,
+    ReceiverTelemetry, StartHandshake, FRAME_TYPE_AUDIO, FRAME_TYPE_GAMEPAD,
+    FRAME_TYPE_KEYFRAME_REQ, FRAME_TYPE_PING, FRAME_TYPE_PONG, FRAME_TYPE_STATS, FRAME_TYPE_STOP,
+    FRAME_TYPE_VIDEO, MAX_HANDSHAKE_LINE_SIZE, PROTOCOL_VERSION,
 };
 use crate::udp_transport::UdpFecSender;
 use gstreamer as gst;
@@ -18,6 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
 /// Single shared Tokio runtime for the entire process lifetime.
 /// `ashpd` caches its `zbus::Connection` in a process-wide `OnceLock`; if a per-session
@@ -93,6 +97,14 @@ pub struct StreamConfig {
     pub audio_codec: AudioCodecChoice,
     pub color_10bit: bool,
     pub adaptive_bitrate: bool,
+    pub remember_screen: bool,
+    pub portal_restore_token: Option<String>,
+    pub auto_reconnect: bool,
+    pub mute_pc_while_casting: bool,
+    pub audio_app_filter: Option<String>,
+    pub gamepad_enabled: bool,
+    pub sender_id: String,
+    pub pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -106,6 +118,8 @@ pub struct StreamStats {
     pub active_height: u32,
     pub color_10bit: bool,
     pub gpu_zero_copy: bool,
+    pub gamepad_active: bool,
+    pub new_restore_token: Option<String>,
     pub bytes_sent: u64,
     pub video_frames: u64,
     pub audio_chunks: u64,
@@ -149,6 +163,13 @@ impl ActiveStream {
 
     pub fn set_adaptive_bitrate(&self, enabled: bool) {
         self.live_abr_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn take_new_restore_token(&self) -> Option<String> {
+        self.stats
+            .lock()
+            .ok()
+            .and_then(|mut s| s.new_restore_token.take())
     }
 
     pub fn is_running(&self) -> bool {
@@ -269,15 +290,12 @@ fn build_encoder_pipeline_snippet(
     fps: u32,
     mode: StreamMode,
 ) -> String {
-    // 3-second GOP over TCP/UDP+KEYFRAME_REQ eliminates 1-second keyframe quality pumping and Wi-Fi spikes
     let gop = (fps.max(1) * 3).min(300);
     let vbv_kbps = compute_vbv_kbps(encoder, bitrate_kbps, mode);
     let high_res = width * height > 1920 * 1080;
 
     match encoder {
         "nvh264enc" | "nvh265enc" => {
-            // Game mode: disable spatial-aq so 0% of GPU 3D/CUDA shader cores compete with games,
-            // use fast p1/p2 presets, and enforce strict-gop + tight VBV to stop keyframe spikes.
             let (preset, spatial_aq, strict_gop) = match mode {
                 StreamMode::Game => (if high_res { "p1" } else { "p2" }, "false", "true"),
                 StreamMode::Smooth => (if high_res { "p3" } else { "p4" }, "true", "false"),
@@ -346,7 +364,6 @@ fn build_video_preprocess_snippet(
         }
         if matches!(encoder, "nvh264enc" | "nvh265enc") && has_gl_preprocess() {
             if use_10bit && encoder == "nvh265enc" {
-                // Zero-copy 10-bit GPU path: DMA-BUF -> OpenGL scale (RGBA) -> RGB10A2_LE -> NVENC Main10
                 return format!(
                     "videorate drop-only=true max-rate={} ! \
                      glupload ! glcolorconvert ! glcolorscale ! \
@@ -356,7 +373,6 @@ fn build_video_preprocess_snippet(
                     fps, width, height, fps
                 );
             }
-            // Zero-copy 8-bit GPU path: PipeWire DMA-BUF -> OpenGL texture -> GPU scale -> CUDA-GL NVENC.
             return format!(
                 "videorate drop-only=true max-rate={} ! \
                  glupload ! glcolorconvert ! glcolorscale ! \
@@ -367,7 +383,6 @@ fn build_video_preprocess_snippet(
     }
 
     if matches!(encoder, "nvh264enc" | "nvh265enc") {
-        // Fallback system-memory NVENC path: passthrough RGB formats directly to NVENC
         format!(
             "videorate drop-only=true max-rate={} ! \
              videoconvert n-threads=4 ! videoscale n-threads=4 method=1 ! \
@@ -375,7 +390,6 @@ fn build_video_preprocess_snippet(
             fps, width, height, fps
         )
     } else {
-        // Multithreaded CPU conversion/scaling (4 threads avoids starving game threads)
         format!(
             "videorate drop-only=true max-rate={} ! \
              videoconvert n-threads=4 ! videoscale n-threads=4 method=1 ! \
@@ -432,8 +446,6 @@ fn build_pipeline_description(
     );
     let parser_snippet = build_parser_snippet(wire_codec, actual_10bit);
 
-    // IMPORTANT: `max-size-bytes=0 max-size-time=0` disables GStreamer's 10MB default queue byte cap!
-    // Without it, 1440p (14.7MB) and 4K (33MB) raw RGBA frames exceed the 10MB byte cap on every frame.
     let (q1_bufs, q2_bufs) = match config.mode {
         StreamMode::Game => (2, 1),
         StreamMode::Smooth => (3, 2),
@@ -452,7 +464,6 @@ fn build_pipeline_description(
 
     if with_audio {
         if wire_audio_format == "opus" {
-            // Ultra-low-latency Opus CELT restricted-lowdelay (10ms frames, 160 kbps — ~10x less bandwidth than PCM!)
             format!(
                 "{}  pulsesrc name=audio_src buffer-time=20000 latency-time=10000 ! \
                  queue max-size-buffers=6 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
@@ -477,10 +488,6 @@ fn build_pipeline_description(
     }
 }
 
-/// Applies low-latency gaming socket options:
-/// - `TCP_NODELAY`: send frames immediately without Nagle coalescing delay
-/// - `IP_TOS = 0xB8` (DSCP EF): prioritizes stream packets in Wi-Fi WMM Video/Voice queues
-/// - Bounded `SO_SNDBUF` (256 KiB) + `TCP_NOTSENT_LOWAT` (64 KiB): prevents kernel bufferbloat
 fn tune_tcp_socket_for_gaming(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -490,7 +497,6 @@ fn tune_tcp_socket_for_gaming(stream: &TcpStream) {
     unsafe {
         let fd = stream.as_raw_fd();
 
-        // DSCP EF (46 << 2 = 0xB8) for Wi-Fi 802.11e WMM low-latency priority
         let tos: libc::c_int = 0xB8;
         let _ = libc::setsockopt(
             fd,
@@ -500,7 +506,6 @@ fn tune_tcp_socket_for_gaming(stream: &TcpStream) {
             std::mem::size_of_val(&tos) as libc::socklen_t,
         );
 
-        // Cap kernel send buffer to prevent multi-second stale frame accumulation on Wi-Fi dips
         let sndbuf: libc::c_int = 256 * 1024;
         let _ = libc::setsockopt(
             fd,
@@ -510,7 +515,6 @@ fn tune_tcp_socket_for_gaming(stream: &TcpStream) {
             std::mem::size_of_val(&sndbuf) as libc::socklen_t,
         );
 
-        // Keep unsent bytes in the kernel TCP queue low (~64 KiB) for immediate congestion visibility
         const TCP_NOTSENT_LOWAT: libc::c_int = 25;
         let lowat: libc::c_int = 64 * 1024;
         let _ = libc::setsockopt(
@@ -523,7 +527,6 @@ fn tune_tcp_socket_for_gaming(stream: &TcpStream) {
     }
 }
 
-/// Queries the number of unsent/unacked bytes currently queued in the Linux kernel TCP send buffer.
 fn query_tcp_outq_bytes(fd: i32) -> u32 {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -552,8 +555,6 @@ fn apply_encoder_bitrate(
     }
 }
 
-/// Forces the hardware/software video encoder to emit an IDR keyframe with inline
-/// VPS/SPS/PPS headers on the very next frame (~16ms recovery on TV feedback request).
 fn send_force_key_unit(enc: &gst::Element) {
     let structure = gst::Structure::builder("GstForceKeyUnit")
         .field("all-headers", true)
@@ -603,7 +604,6 @@ pub fn start_streaming(config: StreamConfig) -> ActiveStream {
         } else if let Ok(mut s) = stats_clone.lock() {
             s.state = StreamState::Stopped;
         }
-        // Mark finished ONLY after pipeline & portal session are completely closed
         finished_clone.store(true, Ordering::SeqCst);
     });
 
@@ -623,7 +623,6 @@ fn set_state(stats: &Arc<Mutex<StreamStats>>, state: StreamState) {
     }
 }
 
-/// Extracts the exact GStreamer error message from the pipeline bus if available.
 fn drain_bus_error(pipeline: &gst::Pipeline) -> Option<String> {
     let bus = pipeline.bus()?;
     while let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(50)) {
@@ -675,6 +674,13 @@ fn connect_and_handshake(
         TransportChoice::Tcp => "tcp",
     };
 
+    let pin_opt = config
+        .pin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     let handshake = StartHandshake {
         msg_type: "start".to_string(),
         version: PROTOCOL_VERSION,
@@ -690,6 +696,8 @@ fn connect_and_handshake(
         audio_channels: 2,
         audio_format: wire_audio_format.to_string(),
         sender_name: sender_name.to_string(),
+        sender_id: config.sender_id.clone(),
+        pin: pin_opt,
     };
 
     let mut writer_stream = stream
@@ -710,6 +718,9 @@ fn connect_and_handshake(
         .map_err(|e| StreamError::TvNoResponse(e.to_string()))?;
     let reply: HandshakeReply = serde_json::from_str(reply_line.trim())
         .map_err(|e| StreamError::TvInvalidResponse(e.to_string()))?;
+    if reply.msg_type == "pin_required" {
+        return Err(StreamError::PinRequired(reply.reason));
+    }
     if reply.msg_type != "ok" {
         return Err(StreamError::TvRejected(reply.reason));
     }
@@ -741,7 +752,7 @@ fn launch_and_probe_pipeline(
     config: &StreamConfig,
     use_gpu_preprocess: bool,
     use_10bit: bool,
-    stop_flag: &Arc<AtomicBool>,
+    conn_stop: &Arc<AtomicBool>,
 ) -> Result<LaunchedPipeline, StreamError> {
     let actual_10bit = use_10bit
         && use_gpu_preprocess
@@ -805,13 +816,10 @@ fn launch_and_probe_pipeline(
         return Err(StreamError::PipelineStartFailed(detail));
     }
 
-    // For live PipeWire sources, caps negotiation (especially DMA-BUF -> GLMemory -> CUDA/Main10)
-    // occurs asynchronously on the first pushed frame. Probe briefly for the first encoded sample
-    // or an immediate bus error so we can transparently fall back if needed.
     if use_gpu_preprocess {
         let bus = pipeline.bus();
         let probe_deadline = Instant::now() + Duration::from_millis(2500);
-        while !stop_flag.load(Ordering::SeqCst) && Instant::now() < probe_deadline {
+        while !conn_stop.load(Ordering::SeqCst) && Instant::now() < probe_deadline {
             if let Some(sample) = video_sink.try_pull_sample(gst::ClockTime::from_mseconds(50)) {
                 return Ok(LaunchedPipeline {
                     pipeline,
@@ -861,6 +869,9 @@ enum OutboundPacket {
 #[derive(Default)]
 struct FeedbackState {
     keyframe_requested: AtomicBool,
+    tv_stopped_cleanly: AtomicBool,
+    connection_lost: AtomicBool,
+    gamepad_active: AtomicBool,
     tv_render_fps_x10: AtomicU32,
     tv_decode_us_avg: AtomicU32,
     tv_dropped_frames: AtomicU32,
@@ -868,6 +879,23 @@ struct FeedbackState {
     has_tv_stats: AtomicBool,
     rtt_us_ema: AtomicU64,
     has_rtt: AtomicBool,
+}
+
+enum ConnectionExit {
+    CleanStop,
+    Disconnected(StreamError),
+    Fatal(StreamError),
+}
+
+fn sleep_interruptible(duration: Duration, stop_flag: &Arc<AtomicBool>) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if stop_flag.load(Ordering::SeqCst) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    stop_flag.load(Ordering::SeqCst)
 }
 
 fn run_stream_session(
@@ -880,35 +908,95 @@ fn run_stream_session(
 ) -> Result<(), StreamError> {
     let rt = shared_tokio_rt();
 
-    let portal_cast = rt.block_on(request_screen_cast())?;
-    let session_result = run_with_portal_cast(
-        config,
-        stop_flag,
-        live_bitrate_kbps,
-        live_audio_enabled,
-        live_abr_enabled,
-        stats,
-        &portal_cast,
+    let portal_cast = rt.block_on(request_screen_cast(
+        config.portal_restore_token.as_deref(),
+        config.remember_screen,
+    ))?;
+
+    // Publish Wayland restore_token so the GUI can persist it for 1-click future casts
+    if config.remember_screen {
+        if let Some(ref tok) = portal_cast.restore_token {
+            if let Ok(mut s) = stats.lock() {
+                s.new_restore_token = Some(tok.clone());
+            }
+        }
+    }
+
+    // Prepare PipeWire/PulseAudio routing once for the session (RAII Drop always restores PC audio!)
+    let audio_guard = AudioCaptureGuard::prepare(
+        config.mute_pc_while_casting,
+        config.audio_app_filter.as_deref(),
     );
-    // Explicitly close the XDG Desktop Portal session so the next cast opens a fresh picker!
+
+    let mut attempt = 0u32;
+    let session_result = loop {
+        if stop_flag.load(Ordering::SeqCst) {
+            break Ok(());
+        }
+        match run_single_connection(
+            &config,
+            &stop_flag,
+            &live_bitrate_kbps,
+            &live_audio_enabled,
+            &live_abr_enabled,
+            &stats,
+            &portal_cast,
+            &audio_guard.monitor_source,
+            attempt > 0,
+        ) {
+            ConnectionExit::CleanStop => break Ok(()),
+            ConnectionExit::Fatal(err) => break Err(err),
+            ConnectionExit::Disconnected(err) => {
+                if !config.auto_reconnect || stop_flag.load(Ordering::SeqCst) {
+                    break Err(err);
+                }
+                attempt += 1;
+                if attempt > MAX_RECONNECT_ATTEMPTS {
+                    break Err(err);
+                }
+                let addr = format!("{}:{}", config.target_ip, config.target_port);
+                log::warn!(
+                    "Connection dropped ({}); auto-reconnecting ({}/{})",
+                    err,
+                    attempt,
+                    MAX_RECONNECT_ATTEMPTS
+                );
+                set_state(
+                    &stats,
+                    StreamState::Reconnecting {
+                        addr,
+                        attempt,
+                        max_attempts: MAX_RECONNECT_ATTEMPTS,
+                    },
+                );
+                if sleep_interruptible(Duration::from_secs(2), &stop_flag) {
+                    break Ok(());
+                }
+            }
+        }
+    };
+
+    drop(audio_guard);
     rt.block_on(portal_cast.close());
     session_result
 }
 
-fn run_with_portal_cast(
-    config: StreamConfig,
-    stop_flag: Arc<AtomicBool>,
-    live_bitrate_kbps: Arc<AtomicU32>,
-    live_audio_enabled: Arc<AtomicBool>,
-    live_abr_enabled: Arc<AtomicBool>,
-    stats: Arc<Mutex<StreamStats>>,
+#[allow(clippy::too_many_arguments)]
+fn run_single_connection(
+    config: &StreamConfig,
+    session_stop: &Arc<AtomicBool>,
+    live_bitrate_kbps: &Arc<AtomicU32>,
+    live_audio_enabled: &Arc<AtomicBool>,
+    live_abr_enabled: &Arc<AtomicBool>,
+    stats: &Arc<Mutex<StreamStats>>,
     portal_cast: &crate::portal::PortalScreenCast,
-) -> Result<(), StreamError> {
-    if stop_flag.load(Ordering::SeqCst) {
-        return Ok(());
+    audio_monitor: &Option<String>,
+    is_reconnect: bool,
+) -> ConnectionExit {
+    if session_stop.load(Ordering::SeqCst) {
+        return ConnectionExit::CleanStop;
     }
 
-    // 1. Resolve final dimensions (Native monitor size or preset), video codec, and audio codec
     let (width, height) =
         resolve_stream_dimensions(config.target_dims, (portal_cast.width, portal_cast.height));
     let (mut encoder_name, mut wire_codec) =
@@ -916,22 +1004,22 @@ fn run_with_portal_cast(
     let mut wire_audio_format =
         resolve_audio_format(config.audio_codec, config.target_supports_opus);
 
-    // 2. Connect to Android TV Receiver over TCP (with automatic H.264 / PCM fallbacks if TV rejects)
     let addr = format!("{}:{}", config.target_ip, config.target_port);
-    set_state(&stats, StreamState::Connecting { addr });
+    if !is_reconnect {
+        set_state(stats, StreamState::Connecting { addr });
+    }
 
     let sender_name = hostname::get()
         .ok()
         .and_then(|h| h.into_string().ok())
         .unwrap_or_else(|| "Linux".to_string());
 
-    let audio_monitor = get_default_audio_monitor();
     let actual_audio_enabled = audio_monitor.is_some();
 
     let mut session = None;
     for _attempt in 0..3 {
         match connect_and_handshake(
-            &config,
+            config,
             width,
             height,
             wire_codec,
@@ -942,6 +1030,12 @@ fn run_with_portal_cast(
             Ok(s) => {
                 session = Some(s);
                 break;
+            }
+            Err(StreamError::PinRequired(reason)) => {
+                return ConnectionExit::Fatal(StreamError::PinRequired(reason));
+            }
+            Err(StreamError::InvalidAddress(e)) => {
+                return ConnectionExit::Fatal(StreamError::InvalidAddress(e));
             }
             Err(StreamError::TvRejected(ref reason)) => {
                 let reason_lower = reason.as_deref().unwrap_or("").to_lowercase();
@@ -963,18 +1057,27 @@ fn run_with_portal_cast(
                     wire_audio_format = "pcm_s16le";
                     continue;
                 }
-                return Err(StreamError::TvRejected(reason.clone()));
+                return ConnectionExit::Fatal(StreamError::TvRejected(reason.clone()));
             }
-            Err(e) => return Err(e),
+            Err(e) => return ConnectionExit::Disconnected(e),
         }
     }
     let ConnectedSession {
         mut writer_stream,
         reader,
         udp_port,
-    } = session.ok_or_else(|| StreamError::Internal("Handshake failed".to_string()))?;
+    } = match session {
+        Some(s) => s,
+        None => {
+            return ConnectionExit::Disconnected(StreamError::Internal(
+                "Handshake failed".to_string(),
+            ))
+        }
+    };
 
-    // Initialize UDP+FEC sender if TV negotiated a UDP video port
+    // Per-connection stop flag (distinct from session_stop so auto-reconnect can restart cleanly!)
+    let conn_stop = Arc::new(AtomicBool::new(false));
+
     let mut udp_sender: Option<UdpFecSender> = None;
     if let Some(port) = udp_port {
         if let Ok(ip) = config.target_ip.parse::<IpAddr>() {
@@ -991,8 +1094,7 @@ fn run_with_portal_cast(
     }
     let active_transport = if udp_sender.is_some() { "UDP+FEC" } else { "TCP" };
 
-    // 3. Build & start GStreamer Pipeline with progressive fallbacks:
-    //    GPU 10-bit (if requested & supported) -> GPU 8-bit -> System-memory 8-bit
+    // Build & start GStreamer Pipeline with progressive fallbacks
     let want_10bit = config.color_10bit
         && wire_codec == "h265"
         && matches!(encoder_name, "nvh265enc" | "vah265enc")
@@ -1013,16 +1115,16 @@ fn run_with_portal_cast(
     for (use_gpu, use_10bit) in attempts {
         match launch_and_probe_pipeline(
             portal_cast,
-            &audio_monitor,
+            audio_monitor,
             encoder_name,
             wire_codec,
             wire_audio_format,
             width,
             height,
-            &config,
+            config,
             use_gpu,
             use_10bit,
-            &stop_flag,
+            &conn_stop,
         ) {
             Ok(lp) => {
                 launched_opt = Some(lp);
@@ -1052,7 +1154,7 @@ fn run_with_portal_cast(
         None => {
             let _ = write_frame(&mut writer_stream, FRAME_TYPE_STOP, 0, &[]);
             let _ = writer_stream.flush();
-            return Err(last_err.unwrap_or_else(|| {
+            return ConnectionExit::Fatal(last_err.unwrap_or_else(|| {
                 StreamError::Internal("Failed to start GStreamer pipeline".to_string())
             }));
         }
@@ -1079,7 +1181,7 @@ fn run_with_portal_cast(
         s.active_height = height;
         s.color_10bit = color_10bit;
         s.gpu_zero_copy = gpu_zero_copy;
-        s.effective_bitrate_kbps = config.bitrate_kbps;
+        s.effective_bitrate_kbps = live_bitrate_kbps.load(Ordering::Relaxed);
         s.abr_throttled = false;
         s.state = StreamState::Streaming {
             target_name: config.target_name.clone(),
@@ -1087,17 +1189,22 @@ fn run_with_portal_cast(
         };
     }
 
-    // 4. Reverse Feedback Reader Thread (TV -> PC: instant KEYFRAME_REQ, TV STATS, PONG RTT)
+    // Reverse Feedback & Gamepad Reader Thread (TV -> PC)
     let start_instant = Instant::now();
     let feedback = Arc::new(FeedbackState::default());
-    let fb_stop = stop_flag.clone();
+    let fb_conn_stop = conn_stop.clone();
+    let fb_sess_stop = session_stop.clone();
     let fb_state = feedback.clone();
+    let gamepad_enabled = config.gamepad_enabled;
     let fb_handle = thread::spawn(move || {
         let _ = reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(250)));
         let mut reader = reader;
-        while !fb_stop.load(Ordering::SeqCst) {
+        let mut virtual_pad: Option<VirtualGamepad> = None;
+        let mut pad_init_failed = false;
+
+        while !fb_conn_stop.load(Ordering::SeqCst) && !fb_sess_stop.load(Ordering::SeqCst) {
             match read_frame(&mut reader) {
                 Ok((ftype, pts_us, payload)) => match ftype {
                     FRAME_TYPE_KEYFRAME_REQ => {
@@ -1136,8 +1243,35 @@ fn run_with_portal_cast(
                             }
                         }
                     }
+                    FRAME_TYPE_GAMEPAD => {
+                        if gamepad_enabled {
+                            if let Some(gp) = GamepadStatePacket::decode(&payload) {
+                                if virtual_pad.is_none() && !pad_init_failed {
+                                    match VirtualGamepad::create() {
+                                        Ok(pad) => {
+                                            virtual_pad = Some(pad);
+                                            fb_state.gamepad_active.store(true, Ordering::Relaxed);
+                                        }
+                                        Err(e) => {
+                                            pad_init_failed = true;
+                                            log::warn!(
+                                                "Virtual gamepad (/dev/uinput) unavailable: {} (try: sudo usermod -aG input $USER)",
+                                                e
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut pad) = virtual_pad {
+                                    if let Err(e) = pad.apply_state(gp) {
+                                        log::warn!("Virtual gamepad write warning: {}", e);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     FRAME_TYPE_STOP => {
-                        fb_stop.store(true, Ordering::SeqCst);
+                        fb_state.tv_stopped_cleanly.store(true, Ordering::SeqCst);
+                        fb_conn_stop.store(true, Ordering::SeqCst);
                         break;
                     }
                     _ => {}
@@ -1149,15 +1283,16 @@ fn run_with_portal_cast(
                     continue;
                 }
                 Err(_) => {
-                    // TV closed the TCP socket (e.g., user pressed BACK on remote)
-                    fb_stop.store(true, Ordering::SeqCst);
+                    fb_state.connection_lost.store(true, Ordering::SeqCst);
+                    fb_conn_stop.store(true, Ordering::SeqCst);
                     break;
                 }
             }
         }
+        // Dropping `virtual_pad` here cleanly destroys `/dev/uinput` device
     });
 
-    // 5. Dedicated Network Writer Thread (UDP+FEC video when negotiated, TCP for audio/control/TCP-video)
+    // Dedicated Network Writer Thread
     let raw_tcp_fd = writer_stream.as_raw_fd();
     let (tx, rx) = mpsc::sync_channel::<OutboundPacket>(12);
     let bytes_counter = Arc::new(AtomicU64::new(0));
@@ -1167,7 +1302,8 @@ fn run_with_portal_cast(
     let max_write_ms_window = Arc::new(AtomicU32::new(0));
     let last_outq_bytes = Arc::new(AtomicU32::new(0));
 
-    let w_stop = stop_flag.clone();
+    let w_stop = conn_stop.clone();
+    let w_fb = feedback.clone();
     let w_bytes = bytes_counter.clone();
     let w_video = video_counter.clone();
     let w_audio = audio_counter.clone();
@@ -1192,6 +1328,7 @@ fn run_with_portal_cast(
                             }
                             Err(e) => {
                                 log::warn!("Video UDP write failed: {}", e);
+                                w_fb.connection_lost.store(true, Ordering::SeqCst);
                                 w_stop.store(true, Ordering::SeqCst);
                                 break;
                             }
@@ -1205,6 +1342,7 @@ fn run_with_portal_cast(
 
                         if let Err(e) = res {
                             log::warn!("Video TCP write failed: {}", e);
+                            w_fb.connection_lost.store(true, Ordering::SeqCst);
                             w_stop.store(true, Ordering::SeqCst);
                             break;
                         }
@@ -1217,6 +1355,7 @@ fn run_with_portal_cast(
                         .and_then(|_| writer.flush());
                     if let Err(e) = res {
                         log::warn!("Audio TCP write failed: {}", e);
+                        w_fb.connection_lost.store(true, Ordering::SeqCst);
                         w_stop.store(true, Ordering::SeqCst);
                         break;
                     }
@@ -1228,6 +1367,7 @@ fn run_with_portal_cast(
                         .and_then(|_| writer.flush());
                     if let Err(e) = res {
                         log::warn!("Keepalive ping write failed: {}", e);
+                        w_fb.connection_lost.store(true, Ordering::SeqCst);
                         w_stop.store(true, Ordering::SeqCst);
                         break;
                     }
@@ -1241,12 +1381,13 @@ fn run_with_portal_cast(
         }
     });
 
-    // Video pulling thread (never drops encoded frames; applies clean backpressure via bounded channel)
+    // Video pulling thread
     let v_tx = tx.clone();
-    let v_stop = stop_flag.clone();
+    let v_conn_stop = conn_stop.clone();
+    let v_sess_stop = session_stop.clone();
     let v_pending = pending_video.clone();
     let v_handle = thread::spawn(move || {
-        while !v_stop.load(Ordering::SeqCst) {
+        while !v_conn_stop.load(Ordering::SeqCst) && !v_sess_stop.load(Ordering::SeqCst) {
             let sample_opt = if let Some(s) = first_sample.take() {
                 Some(s)
             } else {
@@ -1264,7 +1405,7 @@ fn run_with_portal_cast(
                             v_pending.fetch_add(1, Ordering::Relaxed);
                             if v_tx.send(OutboundPacket::Video { pts_us, data }).is_err() {
                                 v_pending.fetch_sub(1, Ordering::Relaxed);
-                                v_stop.store(true, Ordering::SeqCst);
+                                v_conn_stop.store(true, Ordering::SeqCst);
                                 break;
                             }
                         }
@@ -1279,13 +1420,14 @@ fn run_with_portal_cast(
         }
     });
 
-    // Audio pulling thread (uses non-blocking try_send so audio never stalls video during bursts)
+    // Audio pulling thread
     let a_handle = audio_sink.map(|a_sink| {
         let a_tx = tx.clone();
-        let a_stop = stop_flag.clone();
+        let a_conn_stop = conn_stop.clone();
+        let a_sess_stop = session_stop.clone();
         let a_enabled = live_audio_enabled.clone();
         thread::spawn(move || {
-            while !a_stop.load(Ordering::SeqCst) {
+            while !a_conn_stop.load(Ordering::SeqCst) && !a_sess_stop.load(Ordering::SeqCst) {
                 match a_sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) {
                     Some(sample) => {
                         if !a_enabled.load(Ordering::Relaxed) {
@@ -1301,7 +1443,7 @@ fn run_with_portal_cast(
                                 match a_tx.try_send(OutboundPacket::Audio { pts_us, data }) {
                                     Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
                                     Err(mpsc::TrySendError::Disconnected(_)) => {
-                                        a_stop.store(true, Ordering::SeqCst);
+                                        a_conn_stop.store(true, Ordering::SeqCst);
                                         break;
                                     }
                                 }
@@ -1318,10 +1460,10 @@ fn run_with_portal_cast(
         })
     });
 
-    // 6. Monitor bus, handle TV instant KEYFRAME_REQ, run feedback-aware ABR, and update telemetry
+    // Monitor bus, handle TV KEYFRAME_REQ, run ABR, and update telemetry
     let vid_enc = pipeline.by_name("vid_enc");
-    let mut user_target_kbps = config.bitrate_kbps;
-    let mut applied_bitrate_kbps = config.bitrate_kbps;
+    let mut user_target_kbps = live_bitrate_kbps.load(Ordering::Relaxed);
+    let mut applied_bitrate_kbps = user_target_kbps;
     let bus = pipeline.bus().expect("Pipeline bus");
     let mut last_tick = Instant::now();
     let mut last_ping = Instant::now() - Duration::from_secs(1);
@@ -1334,19 +1476,17 @@ fn run_with_portal_cast(
     let mut prev_tv_dropped = 0u32;
     let mut pipeline_err: Option<String> = None;
 
-    while !stop_flag.load(Ordering::SeqCst) {
-        // Send 1Hz timestamped PING for live LAN RTT measurement & static-screen keepalive
+    while !conn_stop.load(Ordering::SeqCst) && !session_stop.load(Ordering::SeqCst) {
         if last_ping.elapsed() >= Duration::from_secs(1) {
             last_ping = Instant::now();
             let sent_us = start_instant.elapsed().as_micros() as u64;
             if tx.try_send(OutboundPacket::Ping { sent_us }).is_err()
-                && stop_flag.load(Ordering::SeqCst)
+                && conn_stop.load(Ordering::SeqCst)
             {
                 break;
             }
         }
 
-        // Handle TV's immediate IDR keyframe request (~16ms recovery instead of waiting 3s)
         if feedback.keyframe_requested.swap(false, Ordering::SeqCst)
             && last_force_kf.elapsed() >= Duration::from_millis(150)
         {
@@ -1356,22 +1496,15 @@ fn run_with_portal_cast(
             }
         }
 
-        // Check manual user target bitrate changes
         let desired_user_kbps = live_bitrate_kbps.load(Ordering::Relaxed);
         if desired_user_kbps != user_target_kbps {
             user_target_kbps = desired_user_kbps;
             applied_bitrate_kbps = desired_user_kbps;
             if let Some(ref enc) = vid_enc {
                 apply_encoder_bitrate(enc, encoder_name, applied_bitrate_kbps, config.mode);
-                log::info!(
-                    "Live bitrate updated by user to {} kbps",
-                    applied_bitrate_kbps
-                );
             }
         }
 
-        // Feedback-aware Adaptive Bitrate (ABR) controller:
-        // Uses BOTH Linux kernel TCP send queue / write latency AND Android TV queue/drop telemetry!
         let abr_on = live_abr_enabled.load(Ordering::Relaxed);
         let outq = last_outq_bytes.load(Ordering::Relaxed);
         let write_ms = max_write_ms_window.swap(0, Ordering::Relaxed);
@@ -1382,8 +1515,11 @@ fn run_with_portal_cast(
         prev_tv_dropped = tv_dropped;
 
         if abr_on {
-            let congested =
-                outq > 160 * 1024 || write_ms >= 35 || queued_v >= 3 || tv_queue >= 5 || tv_drop_burst >= 3;
+            let congested = outq > 160 * 1024
+                || write_ms >= 35
+                || queued_v >= 3
+                || tv_queue >= 5
+                || tv_drop_burst >= 3;
             if congested {
                 last_congestion_seen = Instant::now();
                 if last_abr_decrease.elapsed() >= Duration::from_millis(800) {
@@ -1400,15 +1536,6 @@ fn run_with_portal_cast(
                                 config.mode,
                             );
                         }
-                        log::info!(
-                            "ABR congestion (outq={}KB, write={}ms, q={}, tv_q={}, tv_drop=+{}): bitrate -> {} kbps",
-                            outq / 1024,
-                            write_ms,
-                            queued_v,
-                            tv_queue,
-                            tv_drop_burst,
-                            applied_bitrate_kbps
-                        );
                     }
                 }
             } else if applied_bitrate_kbps < user_target_kbps
@@ -1432,10 +1559,6 @@ fn run_with_portal_cast(
                             config.mode,
                         );
                     }
-                    log::info!(
-                        "ABR network clear: ramped bitrate up to {} kbps",
-                        applied_bitrate_kbps
-                    );
                 }
             }
         } else if applied_bitrate_kbps != user_target_kbps {
@@ -1457,7 +1580,7 @@ fn run_with_portal_cast(
                         err.error(),
                         err.debug().unwrap_or_default()
                     ));
-                    stop_flag.store(true, Ordering::SeqCst);
+                    conn_stop.store(true, Ordering::SeqCst);
                     break;
                 }
                 MessageView::Eos(_) => {
@@ -1504,14 +1627,15 @@ fn run_with_portal_cast(
                 s.tv_render_fps = tv_fps;
                 s.tv_decode_ms = tv_dec_ms;
                 s.tv_dropped_frames = tv_dropped;
+                s.gamepad_active = feedback.gamepad_active.load(Ordering::Relaxed);
                 s.effective_bitrate_kbps = applied_bitrate_kbps;
                 s.abr_throttled = abr_on && applied_bitrate_kbps < user_target_kbps;
             }
         }
     }
 
-    // Graceful teardown (always runs!)
-    stop_flag.store(true, Ordering::SeqCst);
+    // Teardown this connection cleanly
+    conn_stop.store(true, Ordering::SeqCst);
     let _ = pipeline.set_state(gst::State::Null);
     let _ = tx.try_send(OutboundPacket::Stop);
     drop(tx);
@@ -1523,10 +1647,18 @@ fn run_with_portal_cast(
     let _ = w_handle.join();
     let _ = fb_handle.join();
 
-    if let Some(err_str) = pipeline_err {
-        return Err(StreamError::GStreamerError(err_str));
+    if session_stop.load(Ordering::SeqCst) || feedback.tv_stopped_cleanly.load(Ordering::SeqCst) {
+        return ConnectionExit::CleanStop;
     }
-    Ok(())
+    if let Some(err_str) = pipeline_err {
+        return ConnectionExit::Fatal(StreamError::GStreamerError(err_str));
+    }
+    if feedback.connection_lost.load(Ordering::SeqCst) {
+        return ConnectionExit::Disconnected(StreamError::TvNoResponse(
+            "Connection lost".to_string(),
+        ));
+    }
+    ConnectionExit::CleanStop
 }
 
 #[cfg(test)]
@@ -1583,9 +1715,27 @@ mod tests {
             audio_codec: AudioCodecChoice::Opus,
             color_10bit: true,
             adaptive_bitrate: true,
+            remember_screen: true,
+            portal_restore_token: None,
+            auto_reconnect: true,
+            mute_pc_while_casting: false,
+            audio_app_filter: None,
+            gamepad_enabled: true,
+            sender_id: "test-pc".into(),
+            pin: None,
         };
-        let desc =
-            build_pipeline_description(42, "nvh265enc", "h265", "opus", 3840, 2160, &cfg, false, false, true);
+        let desc = build_pipeline_description(
+            42,
+            "nvh265enc",
+            "h265",
+            "opus",
+            3840,
+            2160,
+            &cfg,
+            false,
+            false,
+            true,
+        );
         assert!(desc.contains("max-size-bytes=0 max-size-time=0"));
         assert!(desc.contains("spatial-aq=false"));
         assert!(desc.contains("strict-gop=true"));

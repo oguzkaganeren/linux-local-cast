@@ -1,8 +1,9 @@
 use crate::adb_install::{
     find_default_apk_path, install_apk_over_adb, scan_adb_tvs, AdbInstallState,
 };
+use crate::audio::list_audio_apps;
 use crate::discovery::DiscoveryManager;
-use crate::i18n::{strings, Language};
+use crate::i18n::{strings, Language, StreamError};
 use crate::protocol::STREAM_PORT;
 use crate::settings::{self, AppSettings, ResolutionPreset};
 use crate::streamer::{
@@ -36,6 +37,7 @@ const TEXT_DIM: u32 = 0x64748B;
 enum ActiveField {
     None,
     ManualIp,
+    PinCode,
     AdbIp,
     AdbApkPath,
 }
@@ -63,6 +65,15 @@ struct AppState {
     audio_codec: AudioCodecChoice,
     color_10bit: bool,
     adaptive_bitrate: bool,
+    remember_screen: bool,
+    portal_restore_token: Option<String>,
+    auto_reconnect: bool,
+    mute_pc_while_casting: bool,
+    audio_app_filter: String,
+    available_audio_apps: Vec<String>,
+    gamepad_enabled: bool,
+    client_id: String,
+    pin_code: String,
 
     // Text inputs & ADB state
     manual_ip: String,
@@ -82,8 +93,13 @@ impl AppState {
         } else {
             saved.adb_apk_path
         };
+        let (client_id, should_save_id) = if saved.client_id.trim().is_empty() {
+            (settings::generate_client_id(), true)
+        } else {
+            (saved.client_id, false)
+        };
 
-        Self {
+        let app_state = Self {
             lang: saved.lang,
             discovery: DiscoveryManager::start(),
             last_probe: Instant::now(),
@@ -102,12 +118,25 @@ impl AppState {
             audio_codec: saved.audio_codec,
             color_10bit: saved.color_10bit,
             adaptive_bitrate: saved.adaptive_bitrate,
+            remember_screen: saved.remember_screen,
+            portal_restore_token: saved.portal_restore_token,
+            auto_reconnect: saved.auto_reconnect,
+            mute_pc_while_casting: saved.mute_pc_while_casting,
+            audio_app_filter: saved.audio_app_filter,
+            available_audio_apps: list_audio_apps(),
+            gamepad_enabled: saved.gamepad_enabled,
+            client_id,
+            pin_code: String::new(),
             manual_ip: saved.manual_ip,
             adb_tv_ip: saved.adb_tv_ip,
             adb_apk_path,
             adb_state: Arc::new(Mutex::new(AdbInstallState::default())),
             tray: None,
+        };
+        if should_save_id {
+            app_state.save_settings();
         }
+        app_state
     }
 
     fn save_settings(&self) {
@@ -124,6 +153,13 @@ impl AppState {
             audio_codec: self.audio_codec,
             color_10bit: self.color_10bit,
             adaptive_bitrate: self.adaptive_bitrate,
+            remember_screen: self.remember_screen,
+            portal_restore_token: self.portal_restore_token.clone(),
+            auto_reconnect: self.auto_reconnect,
+            mute_pc_while_casting: self.mute_pc_while_casting,
+            audio_app_filter: self.audio_app_filter.clone(),
+            gamepad_enabled: self.gamepad_enabled,
+            client_id: self.client_id.clone(),
             manual_ip: self.manual_ip.clone(),
             adb_tv_ip: self.adb_tv_ip.clone(),
             adb_apk_path: self.adb_apk_path.clone(),
@@ -175,6 +211,22 @@ impl AppState {
             audio_codec: self.audio_codec,
             color_10bit: self.color_10bit,
             adaptive_bitrate: self.adaptive_bitrate,
+            remember_screen: self.remember_screen,
+            portal_restore_token: self.portal_restore_token.clone(),
+            auto_reconnect: self.auto_reconnect,
+            mute_pc_while_casting: self.mute_pc_while_casting,
+            audio_app_filter: if self.audio_app_filter.trim().is_empty() {
+                None
+            } else {
+                Some(self.audio_app_filter.clone())
+            },
+            gamepad_enabled: self.gamepad_enabled,
+            sender_id: self.client_id.clone(),
+            pin: if self.pin_code.trim().is_empty() {
+                None
+            } else {
+                Some(self.pin_code.trim().to_string())
+            },
         };
         self.active_stream = Some(start_streaming(cfg));
     }
@@ -257,6 +309,61 @@ impl AppState {
         self.save_settings();
     }
 
+    fn toggle_remember_screen(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.remember_screen = !self.remember_screen;
+        if !self.remember_screen {
+            self.portal_restore_token = None;
+        }
+        self.save_settings();
+    }
+
+    fn reset_saved_screen(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.portal_restore_token = None;
+        self.save_settings();
+    }
+
+    fn toggle_auto_reconnect(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.auto_reconnect = !self.auto_reconnect;
+        self.save_settings();
+    }
+
+    fn toggle_mute_pc_speakers(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.mute_pc_while_casting = !self.mute_pc_while_casting;
+        self.save_settings();
+    }
+
+    fn set_audio_app_filter(&mut self, app: String) {
+        if self.is_streaming() {
+            return;
+        }
+        self.audio_app_filter = app;
+        self.save_settings();
+    }
+
+    fn refresh_audio_apps(&mut self) {
+        self.available_audio_apps = list_audio_apps();
+    }
+
+    fn toggle_gamepad(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        self.gamepad_enabled = !self.gamepad_enabled;
+        self.save_settings();
+    }
+
     fn toggle_adaptive_bitrate(&mut self) {
         self.adaptive_bitrate = !self.adaptive_bitrate;
         if let Some(ref active) = self.active_stream {
@@ -334,6 +441,10 @@ impl AppState {
             color_10bit: self.color_10bit,
             adaptive_bitrate: self.adaptive_bitrate,
             audio_enabled: self.audio_enabled,
+            remember_screen: self.remember_screen,
+            mute_pc_while_casting: self.mute_pc_while_casting,
+            auto_reconnect: self.auto_reconnect,
+            gamepad_enabled: self.gamepad_enabled,
         }
     }
 
@@ -350,6 +461,7 @@ impl AppState {
     fn active_input_mut(&mut self, field: ActiveField) -> Option<&mut String> {
         match field {
             ActiveField::ManualIp => Some(&mut self.manual_ip),
+            ActiveField::PinCode => Some(&mut self.pin_code),
             ActiveField::AdbIp => Some(&mut self.adb_tv_ip),
             ActiveField::AdbApkPath => Some(&mut self.adb_apk_path),
             ActiveField::None => None,
@@ -597,6 +709,14 @@ impl Render for LocalCastView {
             audio_codec,
             color_10bit,
             adaptive_bitrate,
+            remember_screen,
+            has_saved_screen,
+            auto_reconnect,
+            mute_pc_while_casting,
+            audio_app_filter,
+            available_audio_apps,
+            gamepad_enabled,
+            pin_code,
             manual_ip,
             adb_tv_ip,
             adb_apk_path,
@@ -631,6 +751,14 @@ impl Render for LocalCastView {
                 s.audio_codec,
                 s.color_10bit,
                 s.adaptive_bitrate,
+                s.remember_screen,
+                s.portal_restore_token.is_some(),
+                s.auto_reconnect,
+                s.mute_pc_while_casting,
+                s.audio_app_filter.clone(),
+                s.available_audio_apps.clone(),
+                s.gamepad_enabled,
+                s.pin_code.clone(),
                 s.manual_ip.clone(),
                 s.adb_tv_ip.clone(),
                 s.adb_apk_path.clone(),
@@ -772,6 +900,12 @@ impl Render for LocalCastView {
             );
 
         // Active Stream Status Banner
+        let last_error_is_pin = matches!(
+            active_stream_snap
+                .as_ref()
+                .and_then(|(st, _)| st.last_error.as_ref()),
+            Some(StreamError::PinRequired(_))
+        );
         let status_banner = active_stream_snap.map(|(stats, running)| {
             let has_err = stats.last_error.is_some();
 
@@ -844,6 +978,9 @@ impl Render for LocalCastView {
                             }
                             if stats.tv_render_fps.is_some() {
                                 fb_parts.push(format!("Drop: {}", stats.tv_dropped_frames));
+                            }
+                            if stats.gamepad_active {
+                                fb_parts.push("Gamepad".to_string());
                             }
                             let feedback_line = if fb_parts.is_empty() {
                                 None
@@ -931,7 +1068,10 @@ impl Render for LocalCastView {
                 })
         });
 
-        // LEFT COLUMN: Discovered TVs + Manual IP
+        // LEFT COLUMN: Discovered TVs + Optional PIN Card + Manual IP
+        let any_tv_needs_pin = devices.iter().any(|d| d.pin_required)
+            || !pin_code.trim().is_empty()
+            || last_error_is_pin;
         let mut tv_list_container = div().flex().flex_col().gap_2();
         if devices.is_empty() {
             tv_list_container = tv_list_container.child(
@@ -974,6 +1114,9 @@ impl Render for LocalCastView {
                 }
                 if supports_opus {
                     caps.push("Opus");
+                }
+                if dev.pin_required {
+                    caps.push("PIN");
                 }
                 let codec_badge = if caps.is_empty() {
                     String::new()
@@ -1125,6 +1268,37 @@ impl Render for LocalCastView {
                     ),
             );
 
+        let pin_card = if any_tv_needs_pin {
+            Some(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(BG_CARD))
+                    .border_1()
+                    .border_color(rgb(0xCA8A04))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFACC15))
+                            .child(t.pin_label),
+                    )
+                    .child(self.render_text_input(
+                        ActiveField::PinCode,
+                        &pin_code,
+                        t.pin_placeholder,
+                        cx,
+                    )),
+            )
+        } else {
+            None
+        };
+
         let left_col = div()
             .w_full()
             .min_w_0()
@@ -1154,6 +1328,7 @@ impl Render for LocalCastView {
                     }),
             )
             .child(tv_list_container)
+            .when_some(pin_card, |el, card| el.child(card))
             .child(manual_card);
 
         // RIGHT COLUMN: Stream Settings + ADB Network TV Installer
@@ -1528,6 +1703,249 @@ impl Render for LocalCastView {
                                 });
                             }),
                         ),
+                    ),
+            )
+            // Audio Source (All System vs specific running application)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.audio_source))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(ACCENT_TEAL_LIGHT))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.refresh_audio_apps();
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .child(t.audio_refresh),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                Self::render_pill(
+                                    t.audio_all_system,
+                                    audio_app_filter.is_empty(),
+                                    is_streaming,
+                                )
+                                .when(!is_streaming, |el| {
+                                    el.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.set_audio_app_filter(String::new());
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                }),
+                            )
+                            .children(available_audio_apps.into_iter().take(6).map(|app_name| {
+                                let selected = audio_app_filter.eq_ignore_ascii_case(&app_name);
+                                let app_click = app_name.clone();
+                                let mut pill = div()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .text_xs()
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .border_1();
+                                pill = if selected {
+                                    pill.bg(rgb(ACCENT_TEAL))
+                                        .border_color(rgb(ACCENT_TEAL_LIGHT))
+                                        .text_color(rgb(0x041210))
+                                } else {
+                                    pill.bg(rgb(BG_ELEVATED))
+                                        .border_color(rgb(BORDER_SUBTLE))
+                                        .text_color(rgb(if is_streaming {
+                                            TEXT_DIM
+                                        } else {
+                                            TEXT_MUTED
+                                        }))
+                                };
+                                if !is_streaming {
+                                    pill = pill.cursor_pointer().on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let app_click = app_click.clone();
+                                            this.state.update(cx, |s, cx| {
+                                                s.set_audio_app_filter(app_click);
+                                                cx.notify();
+                                            });
+                                        }),
+                                    );
+                                }
+                                pill.child(app_name)
+                            })),
+                    ),
+            )
+            // Mute PC Speakers While Casting
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(t.mute_pc_audio),
+                    )
+                    .child(
+                        Self::render_pill(
+                            if mute_pc_while_casting { t.abr_on } else { t.abr_off },
+                            mute_pc_while_casting,
+                            is_streaming,
+                        )
+                        .when(!is_streaming, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_mute_pc_speakers();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        }),
+                    ),
+            )
+            // Remember Screen (1-Click Cast via Wayland restore_token)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(t.remember_screen),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(has_saved_screen && !is_streaming, |el| {
+                                el.child(
+                                    Self::render_pill(t.reset_screen, false, false).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.reset_saved_screen();
+                                                cx.notify();
+                                            });
+                                        }),
+                                    ),
+                                )
+                            })
+                            .child(
+                                Self::render_pill(
+                                    if remember_screen { t.abr_on } else { t.abr_off },
+                                    remember_screen,
+                                    is_streaming,
+                                )
+                                .when(!is_streaming, |el| {
+                                    el.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.toggle_remember_screen();
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                }),
+                            ),
+                    ),
+            )
+            // Auto-Reconnect toggle
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(t.auto_reconnect),
+                    )
+                    .child(
+                        Self::render_pill(
+                            if auto_reconnect { t.abr_on } else { t.abr_off },
+                            auto_reconnect,
+                            is_streaming,
+                        )
+                        .when(!is_streaming, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_auto_reconnect();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        }),
+                    ),
+            )
+            // TV Bluetooth Gamepad -> PC virtual Xbox 360 controller toggle
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(t.gamepad_forward),
+                    )
+                    .child(
+                        Self::render_pill(
+                            if gamepad_enabled { t.abr_on } else { t.abr_off },
+                            gamepad_enabled,
+                            is_streaming,
+                        )
+                        .when(!is_streaming, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_gamepad();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        }),
                     ),
             );
 
@@ -2034,6 +2452,30 @@ pub fn run_gui() {
                                     cx.notify();
                                 });
                             }
+                            TrayCommand::ToggleRememberScreen => {
+                                state.update(cx, |s, cx| {
+                                    s.toggle_remember_screen();
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::ToggleMutePcSpeakers => {
+                                state.update(cx, |s, cx| {
+                                    s.toggle_mute_pc_speakers();
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::ToggleAutoReconnect => {
+                                state.update(cx, |s, cx| {
+                                    s.toggle_auto_reconnect();
+                                    cx.notify();
+                                });
+                            }
+                            TrayCommand::ToggleGamepad => {
+                                state.update(cx, |s, cx| {
+                                    s.toggle_gamepad();
+                                    cx.notify();
+                                });
+                            }
                             TrayCommand::ToggleAdaptiveBitrate => {
                                 state.update(cx, |s, cx| {
                                     s.toggle_adaptive_bitrate();
@@ -2079,6 +2521,16 @@ pub fn run_gui() {
                             if let Some(until) = s.adb_scan_until {
                                 if Instant::now() >= until {
                                     s.adb_scan_until = None;
+                                }
+                            }
+                            if let Some(ref active) = s.active_stream {
+                                if let Some(new_tok) = active.take_new_restore_token() {
+                                    if s.remember_screen
+                                        && s.portal_restore_token.as_deref() != Some(new_tok.as_str())
+                                    {
+                                        s.portal_restore_token = Some(new_tok);
+                                        s.save_settings();
+                                    }
                                 }
                             }
                             if !s.is_streaming() && s.last_probe.elapsed() >= Duration::from_secs(2)

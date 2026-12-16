@@ -33,6 +33,8 @@ import java.util.concurrent.atomic.AtomicLong
 interface StreamCallbacks {
     fun onStreamStarted(senderName: String, width: Int, height: Int)
     fun onStreamStopped(reason: String)
+    fun onHudStats(primaryLine: String, secondaryLine: String)
+    fun verifyPairing(senderId: String, pin: String): Boolean
     fun getSurface(): Surface?
 }
 
@@ -98,6 +100,12 @@ class StreamReceiver(
     private var activeClientSocket: Socket? = null
     @Volatile
     private var activeUdpSocket: DatagramSocket? = null
+    @Volatile
+    private var activeControlOut: DataOutputStream? = null
+    @Volatile
+    private var activeFeedbackEnabled: Boolean = false
+    private val activeControlLock = Any()
+    private val gamepadOutQueue = ArrayBlockingQueue<ByteArray>(16)
     private var serverThread: Thread? = null
 
     fun start() {
@@ -110,14 +118,46 @@ class StreamReceiver(
         }
     }
 
+    /**
+     * Non-blocking UI-thread-safe enqueue of a 16-byte gamepad state packet to forward to PC.
+     */
+    fun sendGamepadInput(payload: ByteArray) {
+        if (!sessionActive.get() || !activeFeedbackEnabled) return
+        if (!gamepadOutQueue.offer(payload)) {
+            gamepadOutQueue.poll()
+            gamepadOutQueue.offer(payload)
+        }
+    }
+
     fun stopCurrentSession() {
+        val out = activeControlOut
+        val fb = activeFeedbackEnabled
         sessionActive.set(false)
-        try {
-            activeUdpSocket?.close()
-        } catch (_: Exception) {}
-        try {
-            activeClientSocket?.close()
-        } catch (_: Exception) {}
+        if (out != null && fb) {
+            Thread({
+                try {
+                    synchronized(activeControlLock) {
+                        writeControlFrame(out, Protocol.FRAME_TYPE_STOP, 0L)
+                    }
+                } catch (_: Exception) {}
+                try {
+                    activeUdpSocket?.close()
+                } catch (_: Exception) {}
+                try {
+                    activeClientSocket?.close()
+                } catch (_: Exception) {}
+            }, "LocalCast-StopNotify").apply {
+                isDaemon = true
+                start()
+            }
+        } else {
+            try {
+                activeUdpSocket?.close()
+            } catch (_: Exception) {}
+            try {
+                activeClientSocket?.close()
+            } catch (_: Exception) {}
+        }
     }
 
     fun stop() {
@@ -381,6 +421,7 @@ class StreamReceiver(
         var feedThread: Thread? = null
         var drainThread: Thread? = null
         var audioThread: Thread? = null
+        var gamepadThread: Thread? = null
         var wifiLock: WifiManager.WifiLock? = null
         var stopReason = "Stream ended"
         var streamStartedNotified = false
@@ -413,6 +454,15 @@ class StreamReceiver(
                     "codec=${hs.videoCodec} transport=${hs.transport} lowLatency=${hs.lowLatency} " +
                     "audio=${hs.audioEnabled}(${hs.audioFormat}) feedback=${hs.feedback}"
             )
+
+            // Optional PIN pairing verification (passes immediately when PIN protection is OFF on TV)
+            if (!callbacks.verifyPairing(hs.senderId, hs.pin)) {
+                Log.w(TAG, "Rejected unpaired sender ${hs.senderName} (PIN required)")
+                try {
+                    sendJsonReply(socket, "pin_required", "Enter the 4-digit PIN shown on TV")
+                } catch (_: Exception) {}
+                return
+            }
 
             // Switch UI to SurfaceView and prepare hardware decoders BEFORE replying OK
             callbacks.onStreamStarted(hs.senderName, hs.width, hs.height)
@@ -502,9 +552,34 @@ class StreamReceiver(
             sendJsonReply(socket, "ok", udpPort = boundUdpPort)
             socket.soTimeout = STREAM_TIMEOUT_MS
 
-            // Bidirectional control/telemetry writer (TV -> PC on same TCP socket when enabled)
-            val controlWriteLock = Any()
+            // Bidirectional control/telemetry/gamepad writer (TV -> PC on same TCP socket when enabled)
             val controlOut = if (hs.feedback) DataOutputStream(socket.getOutputStream()) else null
+            activeControlOut = controlOut
+            activeFeedbackEnabled = hs.feedback
+            gamepadOutQueue.clear()
+
+            if (controlOut != null) {
+                gamepadThread = Thread({
+                    while (sessionActive.get() && running.get()) {
+                        val gp = try {
+                            gamepadOutQueue.poll(50, TimeUnit.MILLISECONDS)
+                        } catch (_: InterruptedException) {
+                            break
+                        } ?: continue
+                        try {
+                            synchronized(activeControlLock) {
+                                writeControlFrame(controlOut, Protocol.FRAME_TYPE_GAMEPAD, 0L, gp)
+                            }
+                        } catch (_: Exception) {
+                            break
+                        }
+                    }
+                }, "LocalCast-GamepadTx").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+
             val lastKeyframeReqNs = AtomicLong(0L)
             val sendKeyframeRequest = {
                 if (controlOut != null && sessionActive.get()) {
@@ -512,7 +587,7 @@ class StreamReceiver(
                     val prev = lastKeyframeReqNs.get()
                     if (now - prev >= 200_000_000L && lastKeyframeReqNs.compareAndSet(prev, now)) {
                         try {
-                            synchronized(controlWriteLock) {
+                            synchronized(activeControlLock) {
                                 writeControlFrame(controlOut, Protocol.FRAME_TYPE_KEYFRAME_REQ, 0L)
                             }
                         } catch (_: Exception) {}
@@ -673,26 +748,51 @@ class StreamReceiver(
                         var outIdx = activeVideoCodec.dequeueOutputBuffer(bufInfo, 10_000)
                         val nowLoopNs = System.nanoTime()
 
-                        // Periodically report TV render FPS, hardware decode latency, drops, & queue depth
-                        if (controlOut != null && nowLoopNs - statsWindowStartNs >= 1_000_000_000L) {
+                        // Periodically report TV render FPS, hardware decode latency, drops, & HUD stats
+                        if (nowLoopNs - statsWindowStartNs >= 1_000_000_000L) {
                             val elapsedSec = (nowLoopNs - statsWindowStartNs) / 1_000_000_000.0
-                            val fpsX10 = ((renderedInWindow / elapsedSec) * 10.0).toInt()
+                            val fpsVal = renderedInWindow / elapsedSec
+                            val fpsX10 = (fpsVal * 10.0).toInt()
                             val avgDecodeUs = if (decodeUsSamples > 0) {
                                 (decodeUsSum / decodeUsSamples).toInt()
                             } else {
                                 0
                             }
-                            val payload = encodeTelemetryPayload(
-                                renderFpsX10 = fpsX10,
-                                decodeUsAvg = avgDecodeUs,
-                                droppedFrames = droppedFramesCounter.get().toInt(),
-                                queueDepth = videoQueue.size
+                            val dropsTotal = droppedFramesCounter.get().toInt()
+                            if (controlOut != null) {
+                                val payload = encodeTelemetryPayload(
+                                    renderFpsX10 = fpsX10,
+                                    decodeUsAvg = avgDecodeUs,
+                                    droppedFrames = dropsTotal,
+                                    queueDepth = videoQueue.size
+                                )
+                                try {
+                                    synchronized(activeControlLock) {
+                                        writeControlFrame(controlOut, Protocol.FRAME_TYPE_STATS, 0L, payload)
+                                    }
+                                } catch (_: Exception) {}
+                            }
+
+                            val transportLabel = if (boundUdpPort != null) "UDP+FEC" else "TCP"
+                            val audioLabel = if (!hs.audioEnabled) "No Audio" else if (hs.isOpusAudio) "Opus" else "PCM"
+                            val primaryHud = String.format(
+                                java.util.Locale.US,
+                                "%.1f FPS  •  %dx%d  •  %s  •  %s",
+                                fpsVal,
+                                hs.width,
+                                hs.height,
+                                hs.videoCodec.uppercase(),
+                                transportLabel
                             )
-                            try {
-                                synchronized(controlWriteLock) {
-                                    writeControlFrame(controlOut, Protocol.FRAME_TYPE_STATS, 0L, payload)
-                                }
-                            } catch (_: Exception) {}
+                            val secondaryHud = String.format(
+                                java.util.Locale.US,
+                                "Decode: %.1f ms  •  Drop: %d  •  %s",
+                                avgDecodeUs / 1000.0,
+                                dropsTotal,
+                                audioLabel
+                            )
+                            callbacks.onHudStats(primaryHud, secondaryHud)
+
                             statsWindowStartNs = nowLoopNs
                             renderedInWindow = 0
                             decodeUsSum = 0L
@@ -942,7 +1042,7 @@ class StreamReceiver(
                         // Immediately echo PONG with sender's timestamp for exact LAN RTT measurement
                         if (controlOut != null) {
                             try {
-                                synchronized(controlWriteLock) {
+                                synchronized(activeControlLock) {
                                     writeControlFrame(controlOut, Protocol.FRAME_TYPE_PONG, ptsUs)
                                 }
                             } catch (_: Exception) {}
@@ -971,11 +1071,18 @@ class StreamReceiver(
             sessionActive.set(false)
             activeClientSocket = null
             activeUdpSocket = null
+            activeControlOut = null
+            activeFeedbackEnabled = false
+            gamepadOutQueue.clear()
             try {
                 udpSocket?.close()
             } catch (_: Exception) {}
             try {
                 wifiLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {}
+            try {
+                gamepadThread?.interrupt()
+                gamepadThread?.join(300)
             } catch (_: Exception) {}
             try {
                 udpThread?.interrupt()

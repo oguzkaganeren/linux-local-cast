@@ -34,6 +34,10 @@ pub struct TraySnapshot {
     pub color_10bit: bool,
     pub adaptive_bitrate: bool,
     pub audio_enabled: bool,
+    pub remember_screen: bool,
+    pub mute_pc_while_casting: bool,
+    pub auto_reconnect: bool,
+    pub gamepad_enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +57,10 @@ pub enum TrayCommand {
     SetTransport(TransportChoice),
     SetAudioCodec(AudioCodecChoice),
     ToggleColor10Bit,
+    ToggleRememberScreen,
+    ToggleMutePcSpeakers,
+    ToggleAutoReconnect,
+    ToggleGamepad,
     ToggleAdaptiveBitrate,
     ToggleAudio,
     Quit,
@@ -536,6 +544,58 @@ impl Tray for LocalCastTray {
                 enabled: !is_streaming,
                 activate: Box::new(|this: &mut Self| {
                     this.send(TrayCommand::ToggleColor10Bit);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            CheckmarkItem {
+                label: t.remember_screen.into(),
+                checked: self.state.remember_screen,
+                enabled: !is_streaming,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleRememberScreen);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            CheckmarkItem {
+                label: t.mute_pc_audio.into(),
+                checked: self.state.mute_pc_while_casting,
+                enabled: !is_streaming,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleMutePcSpeakers);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            CheckmarkItem {
+                label: t.auto_reconnect.into(),
+                checked: self.state.auto_reconnect,
+                enabled: !is_streaming,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleAutoReconnect);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            CheckmarkItem {
+                label: t.gamepad_forward.into(),
+                checked: self.state.gamepad_enabled,
+                enabled: !is_streaming,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayCommand::ToggleGamepad);
                 }),
                 ..Default::default()
             }
