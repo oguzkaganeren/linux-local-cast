@@ -2,6 +2,16 @@
 
 **LocalCast** is an open-source, LocalSend-inspired screen mirroring tool for streaming your **Linux (CachyOS / Arch — Wayland/PipeWire)** desktop and system audio to an **Android TV, Android tablet, or phone** over your local Wi-Fi or Ethernet network — **without internet, accounts, or cloud servers**.
 
+## Screenshots
+
+| Cast & Video Settings | Audio Settings |
+| :---: | :---: |
+| ![Cast & Video Settings](docs/screenshots/linux-cast-video.png) | ![Audio Settings](docs/screenshots/linux-cast-audio.png) |
+
+| Input & System | TV App Installer (ADB) |
+| :---: | :---: |
+| ![Input & System](docs/screenshots/linux-cast-system.png) | ![TV App Installer (ADB)](docs/screenshots/linux-adb-installer.png) |
+
 ## Features
 
 - **100% Local & Offline**: Works over Wi-Fi or Ethernet LAN with zero internet dependency.
