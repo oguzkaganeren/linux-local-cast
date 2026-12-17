@@ -108,6 +108,7 @@ pub struct Strings {
     pub abr_on: &'static str,
     pub abr_off: &'static str,
     pub system_audio: &'static str,
+    #[allow(dead_code)]
     pub audio_on: &'static str,
     pub audio_off: &'static str,
     pub adb_section_title: &'static str,

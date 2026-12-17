@@ -33,14 +33,14 @@
   - Built-in 2-second **LAN Test** measures real RTT, jitter, and throughput to recommend ideal bitrate and transport.
   - One-click presets: **Game 1080p60**, **Cinema 4K 10-bit**, and **Low Wi-Fi**.
 - **System Tray, Single Instance, Autostart & CLI Automation**:
-  - GPU-accelerated `GPUI` desktop UI (**EN / TR / DE**), background system tray with live controls, optional **Start Minimized on Login**, single-instance IPC, and CLI flags (`--minimized`, `--cast <IP_OR_NAME>`, `--stop`, `--quit`).
+  - GPU-accelerated `gpui-kit` desktop UI (**EN / TR / DE**), background system tray with live controls, optional **Start Minimized on Login**, single-instance IPC, and CLI flags (`--minimized`, `--cast <IP_OR_NAME>`, `--stop`, `--quit`).
 - **Built-In Network APK Installer (ADB)**: Scans your LAN for Android TVs on ADB port 5555 and installs + launches LocalCast TV directly from the Linux GUI.
 
 ---
 
 ## Repository Layout
 
-- `linux-sender/` — Rust + `gpui` + `ashpd` (Wayland Portal) + `GStreamer` desktop sender app (includes `--test-receiver` simulator, LAN benchmark, virtual display, `/dev/uinput` multi-gamepad/rumble/mouse/keyboard, ChaCha20-Poly1305 AEAD, and ADB installer).
+- `linux-sender/` — Rust + `gpui-kit` + `ashpd` (Wayland Portal) + `GStreamer` desktop sender app (includes `--test-receiver` simulator, LAN benchmark, virtual display, `/dev/uinput` multi-gamepad/rumble/mouse/keyboard, ChaCha20-Poly1305 AEAD, and ADB installer).
 - `android-tv/` — Native Kotlin + `MediaCodec` + `AudioTrack` receiver app for Android TV, tablets, and phones.
 - `packaging/arch/` — Arch Linux / CachyOS `PKGBUILD` and `.desktop` launcher.
 - `PROTOCOL.md` — Wire protocol specification (UDP `53318` discovery, TCP `53320` framed stream, UDP `53321` interleaved FEC, AEAD encryption, feedback/gamepad/input/rumble/benchmark frames).

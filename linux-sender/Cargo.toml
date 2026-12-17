@@ -6,7 +6,7 @@ description = "LocalSend-inspired zero-internet Linux (Wayland/PipeWire) to Andr
 license = "MIT"
 
 [dependencies]
-gpui = "0.2.2"
+gpui-kit = "1.0.0"
 ksni = { version = "0.3", features = ["blocking"] }
 gstreamer = "0.23"
 gstreamer-app = "0.23"
@@ -25,6 +25,3 @@ anyhow = "1"
 opt-level = 3
 lto = "thin"
 strip = true
-
-[patch.crates-io]
-xattr = { path = "patches/xattr" }
