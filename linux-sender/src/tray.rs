@@ -770,6 +770,12 @@ impl TrayController {
     }
 }
 
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        self.handle.shutdown();
+    }
+}
+
 /// Renders a crisp ARGB32 tray icon (network byte order: [A, R, G, B]).
 /// Idle: dark slate badge with teal monitor glyph.
 /// Active: green-accented monitor glyph with a bright live dot in the top-right corner.

@@ -6,6 +6,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -198,15 +199,19 @@ class DiscoveryService(
             var lastBeaconMs = 0L
 
             while (running.get()) {
-                val now = System.currentTimeMillis()
+                val now = SystemClock.elapsedRealtime()
                 if (now - lastBeaconMs >= 1500L) {
                     lastBeaconMs = now
                     val beaconBytes = buildBeaconBytes()
                     try {
                         socket.send(DatagramPacket(beaconBytes, beaconBytes.size, broadcastAddr, Protocol.DISCOVERY_PORT))
+                    } catch (e: Exception) {
+                        Log.d(TAG, "Broadcast beacon send warning: ${e.message}")
+                    }
+                    try {
                         socket.send(DatagramPacket(beaconBytes, beaconBytes.size, multicastGroup, Protocol.DISCOVERY_PORT))
                     } catch (e: Exception) {
-                        Log.d(TAG, "Beacon send warning: ${e.message}")
+                        Log.d(TAG, "Multicast beacon send warning: ${e.message}")
                     }
                 }
 
@@ -227,7 +232,9 @@ class DiscoveryService(
         } catch (e: Exception) {
             Log.e(TAG, "Discovery loop error: ${e.message}", e)
         } finally {
-            activeSocket = null
+            if (activeSocket === socket) {
+                activeSocket = null
+            }
             try {
                 socket?.close()
             } catch (_: Exception) {}

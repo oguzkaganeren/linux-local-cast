@@ -118,6 +118,8 @@ pub struct StartHandshake {
     pub encrypt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enc_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc_pubkey: Option<String>,
     #[serde(default)]
     pub benchmark: bool,
     pub audio_enabled: bool,
@@ -132,6 +134,15 @@ pub struct StartHandshake {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthResponse {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub auth_proof: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sender_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandshakeReply {
     #[serde(rename = "type")]
     pub msg_type: String,
@@ -143,6 +154,10 @@ pub struct HandshakeReply {
     pub encrypted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enc_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_token_enc: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -370,14 +385,35 @@ impl BenchAckPacket {
 /// Read a single UTF-8 line capped at `max_bytes` to prevent unbounded memory allocation.
 pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: u64) -> io::Result<String> {
     let mut line = String::new();
-    let n = reader.take(max_bytes + 1).read_line(&mut line)?;
-    if n as u64 > max_bytes && !line.ends_with('\n') {
+    let limit = max_bytes.saturating_add(1);
+    let n = reader.take(limit).read_line(&mut line)?;
+    if n as u64 > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Handshake line exceeded {} bytes", max_bytes),
+            format!("Line exceeded {} bytes", max_bytes),
         ));
     }
     Ok(line)
+}
+
+/// Returns the maximum permitted wire payload length for a given frame type.
+pub fn max_frame_payload_size(frame_type: u8, encrypted: bool) -> usize {
+    let overhead = if encrypted { TAG_LEN } else { 0 };
+    match frame_type {
+        FRAME_TYPE_VIDEO | FRAME_TYPE_BENCH => MAX_FRAME_SIZE,
+        FRAME_TYPE_AUDIO => MAX_AUDIO_FRAME_SIZE,
+        FRAME_TYPE_DIAG => 16 * 1024 + overhead,
+        FRAME_TYPE_STOP
+        | FRAME_TYPE_KEYFRAME_REQ
+        | FRAME_TYPE_STATS
+        | FRAME_TYPE_PING
+        | FRAME_TYPE_PONG
+        | FRAME_TYPE_GAMEPAD
+        | FRAME_TYPE_INPUT
+        | FRAME_TYPE_RUMBLE
+        | FRAME_TYPE_BENCH_ACK => 1024 + overhead,
+        _ => 1024 + overhead,
+    }
 }
 
 /// Write a single framed packet: [type: u8][pts_us: u64 BE][len: u32 BE][payload]
@@ -443,12 +479,8 @@ pub fn read_frame_maybe_encrypted<R: Read>(
     reader.read_exact(&mut header)?;
     let frame_type = header[0];
     let pts_us = u64::from_be_bytes(header[1..9].try_into().unwrap());
+    let max_size = max_frame_payload_size(frame_type, cipher.is_some());
     let len = u32::from_be_bytes(header[9..13].try_into().unwrap()) as usize;
-    let max_size = if frame_type == FRAME_TYPE_AUDIO {
-        MAX_AUDIO_FRAME_SIZE
-    } else {
-        MAX_FRAME_SIZE
-    };
     if len > max_size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -469,6 +501,93 @@ pub fn read_frame_maybe_encrypted<R: Read>(
         Ok((frame_type, pts_us, pt))
     } else {
         Ok((frame_type, pts_us, payload))
+    }
+}
+
+/// Incremental TCP frame reader that preserves partial header/payload bytes across
+/// `WouldBlock` / `TimedOut` reads so short read timeouts never desynchronize framing.
+#[derive(Default)]
+pub struct IncrementalFrameReader {
+    header: [u8; 13],
+    header_pos: usize,
+    payload: Vec<u8>,
+    payload_pos: usize,
+}
+
+impl IncrementalFrameReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads the next complete frame, returning `Err(WouldBlock | TimedOut)` if more bytes
+    /// are needed without losing already-buffered partial bytes.
+    pub fn read_next<R: Read>(
+        &mut self,
+        reader: &mut R,
+        cipher: Option<&mut StreamCipher>,
+    ) -> io::Result<(u8, u64, Vec<u8>)> {
+        while self.header_pos < 13 {
+            match reader.read(&mut self.header[self.header_pos..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF while reading frame header",
+                    ));
+                }
+                Ok(n) => self.header_pos += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        let frame_type = self.header[0];
+        let pts_us = u64::from_be_bytes(self.header[1..9].try_into().unwrap());
+        let len = u32::from_be_bytes(self.header[9..13].try_into().unwrap()) as usize;
+        let max_size = max_frame_payload_size(frame_type, cipher.is_some());
+        if len > max_size {
+            self.header_pos = 0;
+            self.payload.clear();
+            self.payload_pos = 0;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Frame payload too large: {} bytes", len),
+            ));
+        }
+
+        if self.payload.len() != len && self.payload_pos == 0 {
+            self.payload.resize(len, 0);
+        }
+
+        while self.payload_pos < len {
+            match reader.read(&mut self.payload[self.payload_pos..len]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF while reading frame payload",
+                    ));
+                }
+                Ok(n) => self.payload_pos += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        let header = self.header;
+        let payload = std::mem::take(&mut self.payload);
+        self.header_pos = 0;
+        self.payload_pos = 0;
+
+        if let Some(c) = cipher {
+            let pt = c.decrypt_tcp_payload(&header, &payload).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "AEAD frame authentication failed (wrong PIN or tampered packet)",
+                )
+            })?;
+            Ok((frame_type, pts_us, pt))
+        } else {
+            Ok((frame_type, pts_us, payload))
+        }
     }
 }
 
@@ -512,13 +631,22 @@ mod tests {
         let mut rx = StreamCipher::for_receiver(key);
 
         let mut buf = Vec::new();
-        write_frame_maybe_encrypted(&mut buf, FRAME_TYPE_VIDEO, 999, b"secret-frame", Some(&mut tx))
-            .unwrap();
+        write_frame_maybe_encrypted(
+            &mut buf,
+            FRAME_TYPE_VIDEO,
+            999,
+            b"secret-frame",
+            Some(&mut tx),
+        )
+        .unwrap();
         write_frame_maybe_encrypted(&mut buf, FRAME_TYPE_PING, 1000, &[], Some(&mut tx)).unwrap();
 
         let mut cur = Cursor::new(buf.clone());
         let (t1, p1, d1) = read_frame_maybe_encrypted(&mut cur, Some(&mut rx)).unwrap();
-        assert_eq!((t1, p1, d1.as_slice()), (FRAME_TYPE_VIDEO, 999, b"secret-frame".as_slice()));
+        assert_eq!(
+            (t1, p1, d1.as_slice()),
+            (FRAME_TYPE_VIDEO, 999, b"secret-frame".as_slice())
+        );
         let (t2, p2, d2) = read_frame_maybe_encrypted(&mut cur, Some(&mut rx)).unwrap();
         assert_eq!((t2, p2, d2.len()), (FRAME_TYPE_PING, 1000, 0));
 

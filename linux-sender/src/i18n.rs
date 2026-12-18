@@ -13,10 +13,15 @@ pub enum Language {
 
 impl Language {
     pub fn detect_system() -> Self {
-        let lang = std::env::var("LC_ALL")
-            .or_else(|_| std::env::var("LANG"))
-            .unwrap_or_default()
-            .to_lowercase();
+        let lang = ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
+            .iter()
+            .find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_lowercase())
+                    .filter(|v| !v.is_empty() && v != "c" && v != "posix")
+            })
+            .unwrap_or_default();
         if lang.starts_with("tr") {
             Language::Tr
         } else if lang.starts_with("de") {
@@ -137,9 +142,15 @@ pub struct Strings {
     pub tray_quit: &'static str,
 }
 
-pub fn strings(lang: Language) -> Strings {
+pub fn strings(lang: Language) -> &'static Strings {
     match lang {
-        Language::En => Strings {
+        Language::En => &STRINGS_EN,
+        Language::Tr => &STRINGS_TR,
+        Language::De => &STRINGS_DE,
+    }
+}
+
+const STRINGS_EN: Strings = Strings {
             subtitle: "Zero-Internet Local Network Screen Mirroring (Wayland → Android TV)",
             scan_tvs: "Scan TVs",
             scanning_tvs: "Scanning...",
@@ -232,9 +243,10 @@ pub fn strings(lang: Language) -> Strings {
             tray_no_tv: "No TV discovered",
             tray_show_window: "Show LocalCast",
             tray_hide_window: "Hide Window",
-            tray_quit: "Quit",
-        },
-        Language::Tr => Strings {
+    tray_quit: "Quit",
+};
+
+const STRINGS_TR: Strings = Strings {
             subtitle: "İnternetsiz Yerel Ağ Ekran Yansıtma (Wayland → Android TV)",
             scan_tvs: "TV Ara",
             scanning_tvs: "Aranıyor...",
@@ -327,9 +339,10 @@ pub fn strings(lang: Language) -> Strings {
             tray_no_tv: "TV bulunamadı",
             tray_show_window: "LocalCast'i Göster",
             tray_hide_window: "Pencereyi Gizle",
-            tray_quit: "Çıkış",
-        },
-        Language::De => Strings {
+    tray_quit: "Çıkış",
+};
+
+const STRINGS_DE: Strings = Strings {
             subtitle: "Lokale Bildschirmspiegelung ohne Internet (Wayland → Android TV)",
             scan_tvs: "TVs suchen",
             scanning_tvs: "Suche...",
@@ -422,10 +435,8 @@ pub fn strings(lang: Language) -> Strings {
             tray_no_tv: "Kein TV gefunden",
             tray_show_window: "LocalCast anzeigen",
             tray_hide_window: "Fenster ausblenden",
-            tray_quit: "Beenden",
-        },
-    }
-}
+    tray_quit: "Beenden",
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum StreamState {
@@ -503,7 +514,10 @@ impl StreamState {
                     attempt,
                     max_attempts,
                 },
-            ) => format!("Reconnecting to TV ({}) [{}/{}]...", addr, attempt, max_attempts),
+            ) => format!(
+                "Reconnecting to TV ({}) [{}/{}]...",
+                addr, attempt, max_attempts
+            ),
             (
                 Language::Tr,
                 StreamState::Reconnecting {
@@ -551,7 +565,6 @@ pub enum StreamError {
     PortalDenied(String),
     PortalNoStream,
     PipeWireFdOpenFailed(String),
-    PipeWireFdCloneFailed(String),
     InvalidAddress(String),
     ConnectFailed { addr: String, detail: String },
     TvNoResponse(String),
@@ -634,16 +647,6 @@ impl StreamError {
             }
             (Language::De, StreamError::PipeWireFdOpenFailed(d)) => {
                 format!("PipeWire-Remote-FD konnte nicht geöffnet werden: {}", d)
-            }
-
-            (Language::En, StreamError::PipeWireFdCloneFailed(d)) => {
-                format!("Failed to duplicate PipeWire fd: {}", d)
-            }
-            (Language::Tr, StreamError::PipeWireFdCloneFailed(d)) => {
-                format!("PipeWire fd kopyalanamadı: {}", d)
-            }
-            (Language::De, StreamError::PipeWireFdCloneFailed(d)) => {
-                format!("PipeWire-FD konnte nicht dupliziert werden: {}", d)
             }
 
             (Language::En, StreamError::InvalidAddress(d)) => {
@@ -872,7 +875,10 @@ impl AdbStatus {
                 format!("LocalCast TV yüklendi ve {} üzerinde başlatıldı!", tv_ip)
             }
             (Language::De, AdbStatus::InstalledAndLaunched { tv_ip }) => {
-                format!("LocalCast TV wurde installiert und auf {} gestartet!", tv_ip)
+                format!(
+                    "LocalCast TV wurde installiert und auf {} gestartet!",
+                    tv_ip
+                )
             }
         }
     }
@@ -886,7 +892,9 @@ impl BenchmarkPhase {
             (Language::De, BenchmarkPhase::Connecting) => "Verbinde mit TV...",
 
             (Language::En, BenchmarkPhase::MeasuringLatency) => "Measuring latency & jitter...",
-            (Language::Tr, BenchmarkPhase::MeasuringLatency) => "Gecikme ve dalgalanma ölçülüyor...",
+            (Language::Tr, BenchmarkPhase::MeasuringLatency) => {
+                "Gecikme ve dalgalanma ölçülüyor..."
+            }
             (Language::De, BenchmarkPhase::MeasuringLatency) => "Messe Latenz & Jitter...",
 
             (Language::En, BenchmarkPhase::MeasuringBandwidth) => "Measuring bandwidth...",

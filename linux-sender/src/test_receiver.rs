@@ -1,4 +1,7 @@
-use crate::crypto::{decode_hex, derive_session_key, generate_random_nonce_hex, StreamCipher};
+use crate::crypto::{
+    decode_hex, derive_session_key_v2, encode_hex, generate_random_nonce_hex, x25519,
+    x25519_keypair, zeroize, StreamCipher,
+};
 use crate::protocol::{
     read_bounded_line, read_frame_maybe_encrypted, write_frame_maybe_encrypted, BenchAckPacket,
     DiscoveryProbe, HandshakeReply, ReceiverBeacon, ReceiverTelemetry, StartHandshake,
@@ -20,11 +23,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Runs a local test receiver on the same PC (simulates the Android TV app).
-/// Useful for verifying discovery, handshake, H.264 decoding, and PCM playback without a TV.
+/// Useful for verifying discovery, handshake, video decoding, and audio playback without a TV.
 pub fn run_test_receiver(play_media: bool) -> Result<()> {
-    gst::init()?;
+    if play_media {
+        gst::init()?;
+    }
     println!("=== LocalCast Test Receiver (Android TV Simulator) ===");
-    println!("UDP discovery port: {} | TCP stream port: {}", DISCOVERY_PORT, STREAM_PORT);
+    println!(
+        "UDP discovery port: {} | TCP stream port: {}",
+        DISCOVERY_PORT, STREAM_PORT
+    );
     println!(
         "Media playback: {}",
         if play_media {
@@ -115,7 +123,10 @@ fn run_udp_beacon() -> Result<()> {
                 if let Ok(text) = std::str::from_utf8(&buf[..len]) {
                     if let Ok(probe) = serde_json::from_str::<DiscoveryProbe>(text) {
                         if probe.msg_type == "localcast_discover" {
-                            println!("[Discovery] Received discovery probe from {}, replied.", src);
+                            println!(
+                                "[Discovery] Received discovery probe from {}, replied.",
+                                src
+                            );
                             let _ = udp.send_to(&beacon_bytes, src);
                         }
                     }
@@ -129,11 +140,18 @@ fn run_udp_beacon() -> Result<()> {
 fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
 
     let line = read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_SIZE)?;
     let hs: StartHandshake = serde_json::from_str(line.trim())?;
+    if hs.msg_type != "start" {
+        anyhow::bail!("Unexpected handshake type: {}", hs.msg_type);
+    }
+    if hs.version != PROTOCOL_VERSION {
+        anyhow::bail!("Unsupported protocol version: {}", hs.version);
+    }
     reader
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -157,6 +175,8 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
             udp_port: None,
             encrypted: false,
             enc_nonce: None,
+            enc_pubkey: None,
+            pair_token_enc: None,
         };
         writer.write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes())?;
         writer.flush()?;
@@ -170,7 +190,13 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
         loop {
             match read_frame_maybe_encrypted(&mut reader, None) {
                 Ok((FRAME_TYPE_PING, pts_us, _)) => {
-                    let _ = write_frame_maybe_encrypted(&mut writer, FRAME_TYPE_PONG, pts_us, &[], None);
+                    let _ = write_frame_maybe_encrypted(
+                        &mut writer,
+                        FRAME_TYPE_PONG,
+                        pts_us,
+                        &[],
+                        None,
+                    );
                     let _ = writer.flush();
                 }
                 Ok((FRAME_TYPE_BENCH, _, payload)) => {
@@ -220,22 +246,30 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
         return Ok(());
     }
 
-    let (session_key, server_nonce_hex) = if hs.encrypt {
-        let s_nonce_hex = generate_random_nonce_hex();
+    let (session_key, server_nonce_hex, server_pubkey_hex) = if hs.encrypt {
+        let s_nonce_hex = generate_random_nonce_hex()?;
+        let (mut s_sk, s_pk) = x25519_keypair()?;
         let c_nonce = hs
             .enc_nonce
             .as_deref()
             .and_then(decode_hex)
-            .unwrap_or_default();
-        let s_nonce = decode_hex(&s_nonce_hex).unwrap_or_default();
-        let secret = hs
-            .pin
+            .filter(|v| v.len() >= 8)
+            .ok_or_else(|| anyhow::anyhow!("Missing/invalid client enc_nonce"))?;
+        let c_pk: [u8; 32] = hs
+            .enc_pubkey
             .as_deref()
-            .filter(|p| !p.is_empty())
-            .unwrap_or(hs.sender_id.as_str());
-        (Some(derive_session_key(secret, &c_nonce, &s_nonce)), Some(s_nonce_hex))
+            .and_then(decode_hex)
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| anyhow::anyhow!("Missing/invalid client enc_pubkey"))?;
+        let s_nonce = decode_hex(&s_nonce_hex).ok_or_else(|| anyhow::anyhow!("Invalid nonce"))?;
+        let mut shared =
+            x25519(&s_sk, &c_pk).ok_or_else(|| anyhow::anyhow!("Invalid X25519 client key"))?;
+        zeroize(&mut s_sk);
+        let key = derive_session_key_v2(&shared, &[], &c_nonce, &s_nonce);
+        zeroize(&mut shared);
+        (Some(key), Some(s_nonce_hex), Some(encode_hex(&s_pk)))
     } else {
-        (None, None)
+        (None, None, None)
     };
     let mut rx_cipher = session_key.map(StreamCipher::for_receiver);
     let mut tx_cipher = session_key.map(StreamCipher::for_receiver);
@@ -247,7 +281,10 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
     } else {
         None
     };
-    let udp_port = udp_sock.as_ref().and_then(|s| s.local_addr().ok()).map(|a| a.port());
+    let udp_port = udp_sock
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port());
 
     let reply = HandshakeReply {
         msg_type: "ok".to_string(),
@@ -255,6 +292,8 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
         udp_port,
         encrypted: session_key.is_some(),
         enc_nonce: server_nonce_hex,
+        enc_pubkey: server_pubkey_hex,
+        pair_token_enc: None,
     };
     writer.write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes())?;
     writer.flush()?;
@@ -290,12 +329,12 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
         };
         let pipeline = gst::parse::launch(&desc)?
             .downcast::<gst::Pipeline>()
-            .unwrap();
+            .map_err(|_| anyhow::anyhow!("Pipeline downcast failed"))?;
         let vsrc = pipeline
             .by_name("vsrc")
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("vsrc element missing"))?
             .downcast::<gst_app::AppSrc>()
-            .unwrap();
+            .map_err(|_| anyhow::anyhow!("vsrc is not an AppSrc"))?;
         let asrc = pipeline
             .by_name("asrc")
             .and_then(|e| e.downcast::<gst_app::AppSrc>().ok());
@@ -314,23 +353,23 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
             let mut reassembler = UdpFecReassembler::new(session_key);
             let mut buf = [0u8; 2048];
             while !stop.load(Ordering::SeqCst) {
-                match sock.recv_from(&mut buf) {
-                    Ok((len, _)) => {
-                        if let Some((_fid, pts_us, payload)) = reassembler.push_packet(&buf[..len]) {
-                            let c = vc.fetch_add(1, Ordering::Relaxed) + 1;
-                            if c % 60 == 0 {
-                                println!("Received UDP+FEC video frames: {}", c);
+                if let Ok((len, src)) = sock.recv_from(&mut buf) {
+                    if peer_ip.is_some_and(|ip| src.ip() != ip) {
+                        continue;
+                    }
+                    if let Some((_fid, pts_us, payload)) = reassembler.push_packet(&buf[..len]) {
+                        let c = vc.fetch_add(1, Ordering::Relaxed) + 1;
+                        if c.is_multiple_of(60) {
+                            println!("Received UDP+FEC video frames: {}", c);
+                        }
+                        if let Some(ref vsrc) = vsrc_opt {
+                            let mut gbuf = gst::Buffer::from_slice(payload);
+                            if let Some(b) = gbuf.get_mut() {
+                                b.set_pts(gst::ClockTime::from_useconds(pts_us));
                             }
-                            if let Some(ref vsrc) = vsrc_opt {
-                                let mut gbuf = gst::Buffer::from_slice(payload);
-                                if let Some(b) = gbuf.get_mut() {
-                                    b.set_pts(gst::ClockTime::from_useconds(pts_us));
-                                }
-                                let _ = vsrc.push_buffer(gbuf);
-                            }
+                            let _ = vsrc.push_buffer(gbuf);
                         }
                     }
-                    Err(_) => {}
                 }
             }
         })

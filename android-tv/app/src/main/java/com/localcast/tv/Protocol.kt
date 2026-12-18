@@ -63,6 +63,7 @@ data class StartHandshake(
     val hdr: Boolean,
     val encrypt: Boolean,
     val encNonce: String,
+    val encPubkey: String,
     val benchmark: Boolean,
     val audioEnabled: Boolean,
     val audioSampleRate: Int,
@@ -86,6 +87,11 @@ data class StartHandshake(
         get() = audioFormat.equals("opus", ignoreCase = true)
 
     companion object {
+        private fun optCleanString(obj: JSONObject, key: String, fallback: String = ""): String {
+            if (obj.isNull(key)) return fallback
+            return obj.optString(key, fallback)
+        }
+
         fun fromJson(line: String): StartHandshake {
             val obj = JSONObject(line)
             if (obj.optString("type") != "start") {
@@ -108,7 +114,8 @@ data class StartHandshake(
             val diagLog = obj.optBoolean("diag_log", false)
             val hdr = obj.optBoolean("hdr", false)
             val encrypt = obj.optBoolean("encrypt", false)
-            val encNonce = obj.optString("enc_nonce", "").trim().take(64)
+            val encNonce = optCleanString(obj, "enc_nonce").trim().take(64)
+            val encPubkey = optCleanString(obj, "enc_pubkey").trim().take(64)
             val benchmark = obj.optBoolean("benchmark", false)
             val audioEnabled = obj.optBoolean("audio_enabled", false)
             val audioSampleRate = obj.optInt("audio_sample_rate", 48000)
@@ -119,9 +126,13 @@ data class StartHandshake(
                 "opus" -> "opus"
                 else -> throw IOException("Unsupported audio format: $rawAudioFmt")
             }
-            val senderName = obj.optString("sender_name", "Linux PC").trim().take(128).ifEmpty { "Linux PC" }
-            val senderId = obj.optString("sender_id", "").trim().take(128)
-            val pin = obj.optString("pin", "").trim().take(16)
+            val rawSenderName = optCleanString(obj, "sender_name", "Linux PC")
+                .filter { !it.isISOControl() }
+                .trim()
+                .take(128)
+            val senderName = rawSenderName.ifEmpty { "Linux PC" }
+            val senderId = optCleanString(obj, "sender_id").trim().take(128)
+            val pin = optCleanString(obj, "pin").trim().take(16)
 
             if (!benchmark) {
                 if (width !in 160..7680 || height !in 120..4320) {
@@ -152,6 +163,7 @@ data class StartHandshake(
                 hdr = hdr,
                 encrypt = encrypt,
                 encNonce = encNonce,
+                encPubkey = encPubkey,
                 benchmark = benchmark,
                 audioEnabled = audioEnabled,
                 audioSampleRate = audioSampleRate,

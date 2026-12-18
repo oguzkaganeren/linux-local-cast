@@ -2,7 +2,6 @@ use crate::protocol::{DiscoveryProbe, ReceiverBeacon, DISCOVERY_PORT, MULTICAST_
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -71,12 +70,7 @@ fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().unwrap_or("0").parse().ok()?;
     let patch_raw = parts.next().unwrap_or("0");
-    let patch = patch_raw
-        .split('-')
-        .next()
-        .unwrap_or("0")
-        .parse()
-        .ok()?;
+    let patch = patch_raw.split('-').next().unwrap_or("0").parse().ok()?;
     Some((major, minor, patch))
 }
 
@@ -192,6 +186,8 @@ impl DiscoveryManager {
     }
 }
 
+const MAX_DISCOVERED_DEVICES: usize = 64;
+
 fn spawn_receiver_loop(
     sock: Arc<UdpSocket>,
     devices: Arc<Mutex<HashMap<String, DiscoveredDevice>>>,
@@ -199,12 +195,16 @@ fn spawn_receiver_loop(
 ) {
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
+        let mut last_prune = Instant::now();
         loop {
             match sock.recv_from(&mut buf) {
                 Ok((len, src_addr)) => {
                     if let Ok(text) = std::str::from_utf8(&buf[..len]) {
                         if let Ok(beacon) = serde_json::from_str::<ReceiverBeacon>(text) {
-                            if beacon.msg_type == "localcast_receiver" {
+                            if beacon.msg_type == "localcast_receiver"
+                                && !beacon.id.trim().is_empty()
+                                && beacon.stream_port > 0
+                            {
                                 let ip = src_addr.ip().to_string();
                                 let dev = DiscoveredDevice {
                                     id: beacon.id.clone(),
@@ -221,9 +221,19 @@ fn spawn_receiver_loop(
                                     last_seen: Instant::now(),
                                 };
                                 if let Ok(mut map) = devices.lock() {
-                                    map.insert(beacon.id, dev);
+                                    if map.contains_key(&beacon.id)
+                                        || map.len() < MAX_DISCOVERED_DEVICES
+                                    {
+                                        map.insert(beacon.id, dev);
+                                    }
                                 }
                             }
+                        }
+                    }
+                    if last_prune.elapsed() >= Duration::from_secs(2) {
+                        last_prune = Instant::now();
+                        if let Ok(mut map) = devices.lock() {
+                            map.retain(|_, d| d.last_seen.elapsed() < Duration::from_secs(10));
                         }
                     }
                 }
@@ -231,6 +241,7 @@ fn spawn_receiver_loop(
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                 {
+                    last_prune = Instant::now();
                     if let Ok(mut map) = devices.lock() {
                         map.retain(|_, d| d.last_seen.elapsed() < Duration::from_secs(10));
                     }
@@ -276,59 +287,62 @@ fn is_virtual_interface(ifname: &str) -> bool {
     IGNORED_PREFIXES.iter().any(|p| ifname.starts_with(p))
 }
 
-/// Discovers IPv4 subnet broadcast addresses (e.g., 192.168.1.255) from `ip -4 -o addr show`.
-fn get_interface_broadcast_addrs() -> Vec<Ipv4Addr> {
-    let mut addrs = Vec::new();
-    let Ok(output) = Command::new("ip").args(["-4", "-o", "addr", "show"]).output() else {
-        return addrs;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if let Some(ifname) = tokens.get(1) {
-            if is_virtual_interface(ifname) {
-                continue;
-            }
-        }
-        for w in tokens.windows(2) {
-            if w[0] == "brd" {
-                if let Ok(ip) = w[1].parse::<Ipv4Addr>() {
-                    if !addrs.contains(&ip) {
-                        addrs.push(ip);
-                    }
-                }
-            }
-        }
-    }
-    addrs
-}
-
-pub(crate) fn get_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+/// Enumerates active non-virtual IPv4 addresses and their subnet broadcast addresses via `getifaddrs`.
+fn enumerate_ipv4_interfaces() -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
     let mut ips = Vec::new();
-    let Ok(output) = Command::new("ip").args(["-4", "-o", "addr", "show"]).output() else {
-        return ips;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if let Some(ifname) = tokens.get(1) {
-            if is_virtual_interface(ifname) {
-                continue;
-            }
+    let mut brds = Vec::new();
+    #[cfg(unix)]
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+            return (ips, brds);
         }
-        for w in tokens.windows(2) {
-            if w[0] == "inet" {
-                if let Some(ip_str) = w[1].split('/').next() {
-                    if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            let flags = ifa.ifa_flags as i32;
+            let is_up = (flags & libc::IFF_UP) != 0 && (flags & libc::IFF_RUNNING) != 0;
+            if is_up && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                if let Ok(ifname) = std::ffi::CStr::from_ptr(ifa.ifa_name).to_str() {
+                    if !is_virtual_interface(ifname)
+                        && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+                    {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                         if !ip.is_loopback() && !ip.is_link_local() && !ips.contains(&ip) {
                             ips.push(ip);
+                        }
+                        if (flags & libc::IFF_BROADCAST) != 0 && !ifa.ifa_ifu.is_null() {
+                            let bsin = &*(ifa.ifa_ifu as *const libc::sockaddr_in);
+                            let brd = Ipv4Addr::from(u32::from_be(bsin.sin_addr.s_addr));
+                            if !brd.is_unspecified() && !brds.contains(&brd) {
+                                brds.push(brd);
+                            }
+                        } else if !ifa.ifa_netmask.is_null() {
+                            let msin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                            let mask = u32::from_be(msin.sin_addr.s_addr);
+                            let brd = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr) | !mask);
+                            if !brd.is_unspecified() && !brds.contains(&brd) {
+                                brds.push(brd);
+                            }
                         }
                     }
                 }
             }
+            cur = ifa.ifa_next;
         }
+        libc::freeifaddrs(ifap);
     }
-    ips
+    (ips, brds)
+}
+
+/// Discovers IPv4 subnet broadcast addresses (e.g., 192.168.1.255) without spawning subprocesses.
+fn get_interface_broadcast_addrs() -> Vec<Ipv4Addr> {
+    enumerate_ipv4_interfaces().1
+}
+
+pub(crate) fn get_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    enumerate_ipv4_interfaces().0
 }
 
 #[cfg(test)]
@@ -355,7 +369,12 @@ mod tests {
                 stream_port: STREAM_PORT,
                 width: 1920,
                 height: 1080,
-                codecs: vec!["h264".to_string(), "h265".to_string(), "h265_10bit".to_string(), "av1".to_string()],
+                codecs: vec![
+                    "h264".to_string(),
+                    "h265".to_string(),
+                    "h265_10bit".to_string(),
+                    "av1".to_string(),
+                ],
                 audio_codecs: vec!["pcm_s16le".to_string(), "opus".to_string()],
                 pin_required: false,
                 app_version: "1.0.3".to_string(),

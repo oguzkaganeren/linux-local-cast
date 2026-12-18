@@ -1,16 +1,18 @@
 use crate::audio::AudioCaptureGuard;
-use crate::crypto::{decode_hex, derive_session_key, generate_random_nonce_hex, StreamCipher};
+use crate::crypto::{
+    chacha20_poly1305_decrypt, compute_auth_proof, decode_hex, derive_session_key_v2, encode_hex,
+    generate_random_nonce_hex, x25519, x25519_keypair, zeroize, StreamCipher, TAG_LEN,
+};
 use crate::diag_log::DiagLogger;
 use crate::gamepad::GamepadManager;
 use crate::i18n::{StreamError, StreamState};
 use crate::portal::request_screen_cast;
 use crate::protocol::{
-    read_bounded_line, read_frame_maybe_encrypted, write_frame_maybe_encrypted, GamepadStatePacket,
-    HandshakeReply, ReceiverTelemetry, RemoteInputEvent, RumblePacket, StartHandshake,
-    FRAME_TYPE_AUDIO, FRAME_TYPE_DIAG, FRAME_TYPE_GAMEPAD, FRAME_TYPE_INPUT,
-    FRAME_TYPE_KEYFRAME_REQ, FRAME_TYPE_PING, FRAME_TYPE_PONG, FRAME_TYPE_RUMBLE,
-    FRAME_TYPE_STATS, FRAME_TYPE_STOP, FRAME_TYPE_VIDEO, MAX_HANDSHAKE_LINE_SIZE,
-    PROTOCOL_VERSION,
+    read_bounded_line, write_frame_maybe_encrypted, AuthResponse, GamepadStatePacket,
+    HandshakeReply, IncrementalFrameReader, ReceiverTelemetry, RemoteInputEvent, RumblePacket,
+    StartHandshake, FRAME_TYPE_AUDIO, FRAME_TYPE_DIAG, FRAME_TYPE_GAMEPAD, FRAME_TYPE_INPUT,
+    FRAME_TYPE_KEYFRAME_REQ, FRAME_TYPE_PING, FRAME_TYPE_PONG, FRAME_TYPE_RUMBLE, FRAME_TYPE_STATS,
+    FRAME_TYPE_STOP, FRAME_TYPE_VIDEO, MAX_HANDSHAKE_LINE_SIZE, PROTOCOL_VERSION,
 };
 use crate::remote_input::VirtualRemoteInput;
 use crate::udp_transport::UdpFecSender;
@@ -21,7 +23,7 @@ use gstreamer_app as gst_app;
 use serde::{Deserialize, Serialize};
 use std::io::{BufReader, BufWriter, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
@@ -160,6 +162,7 @@ pub struct ActiveStream {
     live_bitrate_kbps: Arc<AtomicU32>,
     live_audio_enabled: Arc<AtomicBool>,
     live_abr_enabled: Arc<AtomicBool>,
+    worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
     pub stats: Arc<Mutex<StreamStats>>,
 }
 
@@ -169,6 +172,22 @@ impl ActiveStream {
         if let Ok(mut s) = self.stats.lock() {
             if !self.finished_flag.load(Ordering::SeqCst) {
                 s.state = StreamState::Stopping;
+            }
+        }
+    }
+
+    /// Signals stop and waits briefly for the streaming thread to release PipeWire/audio/virtual display.
+    pub fn stop_and_wait(&self, timeout: Duration) {
+        self.stop();
+        let deadline = Instant::now() + timeout;
+        while !self.finished_flag.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if self.finished_flag.load(Ordering::SeqCst) {
+            if let Ok(mut slot) = self.worker_handle.lock() {
+                if let Some(h) = slot.take() {
+                    let _ = h.join();
+                }
             }
         }
     }
@@ -513,7 +532,10 @@ fn build_pipeline_description(
     let actual_10bit = use_10bit
         && use_gpu_preprocess
         && matches!(wire_codec, "h265" | "av1")
-        && matches!(encoder_name, "nvh265enc" | "vah265enc" | "nvav1enc" | "vaav1enc");
+        && matches!(
+            encoder_name,
+            "nvh265enc" | "vah265enc" | "nvav1enc" | "vaav1enc"
+        );
 
     let preprocess_snippet = build_video_preprocess_snippet(
         encoder_name,
@@ -639,11 +661,18 @@ fn apply_encoder_bitrate(
     bitrate_kbps: u32,
     mode: StreamMode,
 ) {
-    enc.set_property("bitrate", bitrate_kbps);
+    let bitrate_kbps = bitrate_kbps.max(1);
+    if enc.find_property("bitrate").is_some() {
+        enc.set_property("bitrate", bitrate_kbps);
+    }
     let vbv_kbps = compute_vbv_kbps(encoder_name, bitrate_kbps, mode);
     if matches!(encoder_name, "nvh264enc" | "nvh265enc" | "nvav1enc") {
-        enc.set_property("vbv-buffer-size", vbv_kbps);
-    } else if matches!(encoder_name, "vah264enc" | "vah265enc" | "vaav1enc") {
+        if enc.find_property("vbv-buffer-size").is_some() {
+            enc.set_property("vbv-buffer-size", vbv_kbps);
+        }
+    } else if matches!(encoder_name, "vah264enc" | "vah265enc" | "vaav1enc")
+        && enc.find_property("cpb-size").is_some()
+    {
         enc.set_property("cpb-size", vbv_kbps);
     }
 }
@@ -678,7 +707,7 @@ pub fn start_streaming(config: StreamConfig) -> ActiveStream {
     let abr_clone = live_abr_enabled.clone();
     let stats_clone = stats.clone();
 
-    thread::spawn(move || {
+    let worker_handle = thread::spawn(move || {
         let res = run_stream_session(
             config,
             stop_clone.clone(),
@@ -706,7 +735,14 @@ pub fn start_streaming(config: StreamConfig) -> ActiveStream {
         live_bitrate_kbps,
         live_audio_enabled,
         live_abr_enabled,
+        worker_handle: Mutex::new(Some(worker_handle)),
         stats,
+    }
+}
+
+impl Drop for ActiveStream {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -752,10 +788,16 @@ fn connect_and_handshake(
     want_hdr: bool,
     sender_name: &str,
 ) -> Result<ConnectedSession, StreamError> {
-    let addr = format!("{}:{}", config.target_ip, config.target_port);
-    let sock_addr = addr
+    let raw_ip = config
+        .target_ip
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let ip: IpAddr = raw_ip
         .parse()
         .map_err(|e: std::net::AddrParseError| StreamError::InvalidAddress(e.to_string()))?;
+    let sock_addr = SocketAddr::new(ip, config.target_port);
+    let addr = sock_addr.to_string();
     let stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5)).map_err(|e| {
         StreamError::ConnectFailed {
             addr: addr.clone(),
@@ -776,11 +818,13 @@ fn connect_and_handshake(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let client_nonce_hex = if config.encrypt {
-        Some(generate_random_nonce_hex())
-    } else {
-        None
-    };
+    // Always send an ephemeral X25519 pubkey + nonce so PIN authentication never sends the PIN in plaintext.
+    let (mut client_sk, client_pk) =
+        x25519_keypair().map_err(|e| StreamError::Internal(format!("CSPRNG failed: {}", e)))?;
+    let client_nonce_hex = generate_random_nonce_hex()
+        .map_err(|e| StreamError::Internal(format!("CSPRNG failed: {}", e)))?;
+    let client_nonce = decode_hex(&client_nonce_hex)
+        .ok_or_else(|| StreamError::Internal("Invalid client nonce".to_string()))?;
 
     let handshake = StartHandshake {
         msg_type: "start".to_string(),
@@ -795,7 +839,8 @@ fn connect_and_handshake(
         diag_log: config.diag_log,
         hdr: want_hdr,
         encrypt: config.encrypt,
-        enc_nonce: client_nonce_hex.clone(),
+        enc_nonce: Some(client_nonce_hex),
+        enc_pubkey: Some(encode_hex(&client_pk)),
         benchmark: false,
         audio_enabled: actual_audio_enabled,
         audio_sample_rate: 48000,
@@ -803,14 +848,14 @@ fn connect_and_handshake(
         audio_format: wire_audio_format.to_string(),
         sender_name: sender_name.to_string(),
         sender_id: config.sender_id.clone(),
-        pin: pin_opt.clone(),
+        pin: None,
     };
 
     let mut writer_stream = stream
         .try_clone()
         .map_err(|e| StreamError::Internal(e.to_string()))?;
-    let handshake_json = serde_json::to_string(&handshake)
-        .map_err(|e| StreamError::Internal(e.to_string()))?;
+    let handshake_json =
+        serde_json::to_string(&handshake).map_err(|e| StreamError::Internal(e.to_string()))?;
     let handshake_line = format!("{}\n", handshake_json);
     writer_stream
         .write_all(handshake_line.as_bytes())
@@ -822,38 +867,153 @@ fn connect_and_handshake(
     let mut reader = BufReader::new(stream);
     let reply_line = read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_SIZE)
         .map_err(|e| StreamError::TvNoResponse(e.to_string()))?;
-    let reply: HandshakeReply = serde_json::from_str(reply_line.trim())
+    let mut reply: HandshakeReply = serde_json::from_str(reply_line.trim())
         .map_err(|e| StreamError::TvInvalidResponse(e.to_string()))?;
+
+    let mut auth_secret_used: Vec<u8> = Vec::new();
+    let mut cached_shared: Option<[u8; 32]> = None;
+    let mut cached_s_nonce: Option<Vec<u8>> = None;
+
+    if reply.msg_type == "auth_challenge" {
+        let s_pk: [u8; 32] = reply
+            .enc_pubkey
+            .as_deref()
+            .and_then(decode_hex)
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| {
+                StreamError::TvInvalidResponse("Missing/invalid server enc_pubkey".to_string())
+            })?;
+        let s_nonce = reply
+            .enc_nonce
+            .as_deref()
+            .and_then(decode_hex)
+            .filter(|v| v.len() >= 8)
+            .ok_or_else(|| {
+                StreamError::TvInvalidResponse("Missing/invalid server enc_nonce".to_string())
+            })?;
+        let shared = x25519(&client_sk, &s_pk).ok_or_else(|| {
+            StreamError::TvInvalidResponse("Invalid X25519 server key".to_string())
+        })?;
+
+        // Prefer a user-entered PIN (explicit re-pair) if provided, else stored per-TV pair_token.
+        let secret = if let Some(ref p) = pin_opt {
+            p.clone()
+        } else if let Some(tok) = crate::settings::get_pair_token(&config.target_ip) {
+            tok
+        } else {
+            zeroize(&mut client_sk);
+            return Err(StreamError::PinRequired(reply.reason));
+        };
+        let proof = compute_auth_proof(
+            &shared,
+            &client_pk,
+            &s_pk,
+            &client_nonce,
+            &s_nonce,
+            secret.as_bytes(),
+        );
+        auth_secret_used = secret.into_bytes();
+        cached_shared = Some(shared);
+        cached_s_nonce = Some(s_nonce);
+
+        let auth_resp = AuthResponse {
+            msg_type: "auth_response".to_string(),
+            auth_proof: encode_hex(&proof),
+            sender_id: config.sender_id.clone(),
+        };
+        let resp_line = format!(
+            "{}\n",
+            serde_json::to_string(&auth_resp).map_err(|e| StreamError::Internal(e.to_string()))?
+        );
+        writer_stream
+            .write_all(resp_line.as_bytes())
+            .and_then(|_| writer_stream.flush())
+            .map_err(|e| StreamError::Internal(e.to_string()))?;
+
+        let reply2 = read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_SIZE)
+            .map_err(|e| StreamError::TvNoResponse(e.to_string()))?;
+        reply = serde_json::from_str(reply2.trim())
+            .map_err(|e| StreamError::TvInvalidResponse(e.to_string()))?;
+    }
+
     if reply.msg_type == "pin_required" {
+        zeroize(&mut client_sk);
+        zeroize(&mut auth_secret_used);
+        if let Some(ref mut sh) = cached_shared {
+            zeroize(sh);
+        }
         return Err(StreamError::PinRequired(reply.reason));
     }
     if reply.msg_type != "ok" {
+        zeroize(&mut client_sk);
+        zeroize(&mut auth_secret_used);
+        if let Some(ref mut sh) = cached_shared {
+            zeroize(sh);
+        }
         return Err(StreamError::TvRejected(reply.reason));
     }
 
     let session_key = if config.encrypt {
         if !reply.encrypted {
+            zeroize(&mut client_sk);
+            zeroize(&mut auth_secret_used);
             return Err(StreamError::TvRejected(Some(
-                "TV receiver does not support encrypted streaming (update LocalCast TV)".to_string(),
+                "TV receiver does not support encrypted streaming (update LocalCast TV)"
+                    .to_string(),
             )));
         }
-        let c_nonce = client_nonce_hex
-            .as_deref()
-            .and_then(decode_hex)
-            .ok_or_else(|| StreamError::Internal("Invalid client nonce".to_string()))?;
-        let s_nonce = reply
-            .enc_nonce
-            .as_deref()
-            .and_then(decode_hex)
-            .ok_or_else(|| StreamError::TvInvalidResponse("Missing server enc_nonce".to_string()))?;
-        let secret = pin_opt
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .unwrap_or(config.sender_id.as_str());
-        Some(derive_session_key(secret, &c_nonce, &s_nonce))
+        let s_nonce = match cached_s_nonce {
+            Some(n) => n,
+            None => reply
+                .enc_nonce
+                .as_deref()
+                .and_then(decode_hex)
+                .filter(|v| v.len() >= 8)
+                .ok_or_else(|| {
+                    StreamError::TvInvalidResponse("Missing/invalid server enc_nonce".to_string())
+                })?,
+        };
+        let mut shared = match cached_shared {
+            Some(sh) => sh,
+            None => {
+                let s_pk: [u8; 32] = reply
+                    .enc_pubkey
+                    .as_deref()
+                    .and_then(decode_hex)
+                    .and_then(|v| v.try_into().ok())
+                    .ok_or_else(|| {
+                        StreamError::TvInvalidResponse(
+                            "Missing/invalid server enc_pubkey".to_string(),
+                        )
+                    })?;
+                x25519(&client_sk, &s_pk).ok_or_else(|| {
+                    StreamError::TvInvalidResponse("Invalid X25519 server key".to_string())
+                })?
+            }
+        };
+        let key = derive_session_key_v2(&shared, &auth_secret_used, &client_nonce, &s_nonce);
+        zeroize(&mut shared);
+
+        // Decrypt & store any newly issued pairing token encrypted under the fresh session key.
+        if let Some(ref tok_enc_hex) = reply.pair_token_enc {
+            if let Some(tok_enc) = decode_hex(tok_enc_hex) {
+                let mut pt_nonce = [0u8; 12];
+                pt_nonce[0] = 0x04;
+                if let Some(tok_bytes) =
+                    chacha20_poly1305_decrypt(&key, &pt_nonce, b"LocalCast-PairToken-v2", &tok_enc)
+                {
+                    if let Ok(tok_str) = String::from_utf8(tok_bytes) {
+                        crate::settings::save_pair_token(&config.target_ip, &tok_str);
+                    }
+                }
+            }
+        }
+        Some(key)
     } else {
         None
     };
+    zeroize(&mut client_sk);
+    zeroize(&mut auth_secret_used);
 
     Ok(ConnectedSession {
         writer_stream,
@@ -891,7 +1051,10 @@ fn launch_and_probe_pipeline(
     let actual_10bit = use_10bit
         && use_gpu_preprocess
         && matches!(wire_codec, "h265" | "av1")
-        && matches!(encoder_name, "nvh265enc" | "vah265enc" | "nvav1enc" | "vaav1enc");
+        && matches!(
+            encoder_name,
+            "nvh265enc" | "vah265enc" | "nvav1enc" | "vaav1enc"
+        );
     let actual_hdr10 = use_hdr10 && actual_10bit;
 
     let source_dims = match (portal_cast.width, portal_cast.height) {
@@ -929,12 +1092,9 @@ fn launch_and_probe_pipeline(
     let pw_src = pipeline
         .by_name("pw_src")
         .ok_or_else(|| StreamError::Internal("pw_src element not found".to_string()))?;
-    let pw_fd_for_gst = portal_cast
-        .pipewire_fd
-        .try_clone()
-        .map_err(|e| StreamError::PipeWireFdCloneFailed(e.to_string()))?
-        .into_raw_fd();
-    pw_src.set_property("fd", pw_fd_for_gst);
+    // `pipewiresrc` duplicates the FD internally without taking ownership; `portal_cast.pipewire_fd`
+    // outlives this pipeline (we always transition to `Null` before `portal_cast` closes).
+    pw_src.set_property("fd", portal_cast.pipewire_fd.as_raw_fd());
 
     if let Some(ref mon) = audio_monitor {
         if let Some(audio_src) = pipeline.by_name("audio_src") {
@@ -990,6 +1150,12 @@ fn launch_and_probe_pipeline(
                 }
             }
         }
+        if !conn_stop.load(Ordering::SeqCst) {
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(StreamError::PipelineStartFailed(
+                "GPU pipeline probe timed out waiting for first frame".to_string(),
+            ));
+        }
     }
 
     Ok(LaunchedPipeline {
@@ -1026,6 +1192,7 @@ struct FeedbackState {
     has_tv_stats: AtomicBool,
     rtt_us_ema: AtomicU64,
     has_rtt: AtomicBool,
+    last_pong_us: AtomicU64,
 }
 
 enum ConnectionExit {
@@ -1127,6 +1294,7 @@ fn run_stream_session(
         if stop_flag.load(Ordering::SeqCst) {
             break Ok(());
         }
+        let conn_started = Instant::now();
         match run_single_connection(
             &config,
             &stop_flag,
@@ -1145,16 +1313,23 @@ fn run_stream_session(
                 if !config.auto_reconnect || stop_flag.load(Ordering::SeqCst) {
                     break Err(err);
                 }
+                if conn_started.elapsed() >= Duration::from_secs(15) {
+                    attempt = 0;
+                }
                 attempt += 1;
                 if attempt > MAX_RECONNECT_ATTEMPTS {
                     break Err(err);
                 }
+                let backoff_secs = 2u64
+                    .saturating_mul(1u64 << attempt.saturating_sub(1).min(3))
+                    .min(16);
                 let addr = format!("{}:{}", config.target_ip, config.target_port);
                 log::warn!(
-                    "Connection dropped ({}); auto-reconnecting ({}/{})",
+                    "Connection dropped ({}); auto-reconnecting ({}/{}) in {}s",
                     err,
                     attempt,
-                    MAX_RECONNECT_ATTEMPTS
+                    MAX_RECONNECT_ATTEMPTS,
+                    backoff_secs
                 );
                 set_state(
                     &stats,
@@ -1164,7 +1339,7 @@ fn run_stream_session(
                         max_attempts: MAX_RECONNECT_ATTEMPTS,
                     },
                 );
-                if sleep_interruptible(Duration::from_secs(2), &stop_flag) {
+                if sleep_interruptible(Duration::from_secs(backoff_secs), &stop_flag) {
                     break Ok(());
                 }
             }
@@ -1222,6 +1397,9 @@ fn run_single_connection(
 
     let mut session = None;
     for _attempt in 0..4 {
+        if session_stop.load(Ordering::SeqCst) {
+            return ConnectionExit::CleanStop;
+        }
         match connect_and_handshake(
             config,
             width,
@@ -1244,7 +1422,13 @@ fn run_single_connection(
             }
             Err(StreamError::TvRejected(ref reason)) => {
                 let reason_lower = reason.as_deref().unwrap_or("").to_lowercase();
-                if reason_lower.contains("encrypt") || reason_lower.contains("pin") {
+                if reason_lower.contains("encrypt")
+                    || reason_lower.contains("pin")
+                    || reason_lower.contains("busy")
+                    || reason_lower.contains("already")
+                    || reason_lower.contains("declined")
+                    || reason_lower.contains("denied")
+                {
                     return ConnectionExit::Fatal(StreamError::TvRejected(reason.clone()));
                 }
                 if wire_audio_format == "opus" && reason_lower.contains("audio") {
@@ -1253,7 +1437,10 @@ fn run_single_connection(
                     continue;
                 }
                 if wire_codec == "av1" {
-                    log::warn!("TV rejected AV1 ({:?}); falling back to H.265/H.264", reason);
+                    log::warn!(
+                        "TV rejected AV1 ({:?}); falling back to H.265/H.264",
+                        reason
+                    );
                     let (fb_enc, fb_codec) = resolve_encoder_and_codec(
                         config.encoder,
                         if config.target_supports_h265 {
@@ -1266,6 +1453,9 @@ fn run_single_connection(
                     );
                     encoder_name = fb_enc;
                     wire_codec = fb_codec;
+                    if wire_codec == "h264" {
+                        want_hdr = false;
+                    }
                     continue;
                 }
                 if wire_codec == "h265" {
@@ -1278,7 +1468,10 @@ fn run_single_connection(
                     continue;
                 }
                 if wire_audio_format == "opus" {
-                    log::warn!("TV rejected handshake ({:?}); retrying with PCM audio", reason);
+                    log::warn!(
+                        "TV rejected handshake ({:?}); retrying with PCM audio",
+                        reason
+                    );
                     wire_audio_format = "pcm_s16le";
                     continue;
                 }
@@ -1327,12 +1520,19 @@ fn run_single_connection(
             }
         }
     }
-    let active_transport = if udp_sender.is_some() { "UDP+FEC" } else { "TCP" };
+    let active_transport = if udp_sender.is_some() {
+        "UDP+FEC"
+    } else {
+        "TCP"
+    };
 
     // Build & start GStreamer Pipeline with progressive fallbacks
     let want_10bit = (config.color_10bit || want_hdr)
         && matches!(wire_codec, "h265" | "av1")
-        && matches!(encoder_name, "nvh265enc" | "vah265enc" | "nvav1enc" | "vaav1enc")
+        && matches!(
+            encoder_name,
+            "nvh265enc" | "vah265enc" | "nvav1enc" | "vaav1enc"
+        )
         && (config.target_supports_h265_10bit
             || config.target_supports_hdr10
             || config.codec == CodecChoice::H265
@@ -1354,6 +1554,9 @@ fn run_single_connection(
     let mut launched_opt: Option<LaunchedPipeline> = None;
     let mut last_err: Option<StreamError> = None;
     for (use_gpu, use_10bit, use_hdr) in attempts {
+        if session_stop.load(Ordering::SeqCst) {
+            return ConnectionExit::CleanStop;
+        }
         match launch_and_probe_pipeline(
             portal_cast,
             audio_monitor,
@@ -1366,7 +1569,7 @@ fn run_single_connection(
             use_gpu,
             use_10bit,
             use_hdr,
-            &conn_stop,
+            session_stop,
         ) {
             Ok(lp) => {
                 launched_opt = Some(lp);
@@ -1376,7 +1579,10 @@ fn run_single_connection(
                 if let Some(ref d) = diag {
                     d.log_line(
                         "PC_PIPELINE_FALLBACK",
-                        &format!("gpu={} 10bit={} hdr={} err={}", use_gpu, use_10bit, use_hdr, e),
+                        &format!(
+                            "gpu={} 10bit={} hdr={} err={}",
+                            use_gpu, use_10bit, use_hdr, e
+                        ),
                     );
                 }
                 log::warn!(
@@ -1505,6 +1711,7 @@ fn run_single_connection(
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(25)));
         let mut reader = reader;
+        let mut frame_reader = IncrementalFrameReader::new();
         let mut gamepad_mgr = GamepadManager::new();
         let mut remote_input: Option<VirtualRemoteInput> = None;
         let mut remote_input_failed = false;
@@ -1517,7 +1724,7 @@ fn run_single_connection(
                 }
             }
 
-            match read_frame_maybe_encrypted(&mut reader, rx_cipher.as_mut()) {
+            match frame_reader.read_next(&mut reader, rx_cipher.as_mut()) {
                 Ok((ftype, pts_us, payload)) => match ftype {
                     FRAME_TYPE_KEYFRAME_REQ => {
                         if let Some(ref d) = fb_diag {
@@ -1551,6 +1758,7 @@ fn run_single_connection(
                     }
                     FRAME_TYPE_PONG => {
                         let now_us = start_instant.elapsed().as_micros() as u64;
+                        fb_state.last_pong_us.store(now_us, Ordering::Relaxed);
                         if now_us >= pts_us {
                             let sample_rtt = now_us - pts_us;
                             if sample_rtt < 2_000_000 {
@@ -1658,7 +1866,17 @@ fn run_single_connection(
     let w_pending_max = w_pending_max_window.clone();
     let w_handle = thread::spawn(move || {
         let mut writer = BufWriter::with_capacity(256 * 1024, writer_stream);
+        let mut sent_stop = false;
+        let frame_overhead = 13
+            + if tx_cipher.is_some() {
+                TAG_LEN as u64
+            } else {
+                0
+            };
         while let Ok(pkt) = rx.recv() {
+            if w_stop.load(Ordering::SeqCst) && !matches!(pkt, OutboundPacket::Stop) {
+                break;
+            }
             match pkt {
                 OutboundPacket::Video { pts_us, data } => {
                     let q_before = w_pending_video.fetch_sub(1, Ordering::Relaxed);
@@ -1730,7 +1948,7 @@ fn run_single_connection(
                             w_stop.store(true, Ordering::SeqCst);
                             break;
                         }
-                        w_bytes.fetch_add(data.len() as u64 + 13, Ordering::Relaxed);
+                        w_bytes.fetch_add(data.len() as u64 + frame_overhead, Ordering::Relaxed);
                         w_video.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -1749,7 +1967,7 @@ fn run_single_connection(
                         w_stop.store(true, Ordering::SeqCst);
                         break;
                     }
-                    w_bytes.fetch_add(data.len() as u64 + 13, Ordering::Relaxed);
+                    w_bytes.fetch_add(data.len() as u64 + frame_overhead, Ordering::Relaxed);
                     w_audio.fetch_add(1, Ordering::Relaxed);
                 }
                 OutboundPacket::Rumble(rumble) => {
@@ -1788,9 +2006,23 @@ fn run_single_connection(
                         tx_cipher.as_mut(),
                     );
                     let _ = writer.flush();
+                    sent_stop = true;
                     break;
                 }
             }
+        }
+        if !sent_stop
+            && !w_fb.connection_lost.load(Ordering::SeqCst)
+            && !w_fb.tv_stopped_cleanly.load(Ordering::SeqCst)
+        {
+            let _ = write_frame_maybe_encrypted(
+                &mut writer,
+                FRAME_TYPE_STOP,
+                0,
+                &[],
+                tx_cipher.as_mut(),
+            );
+            let _ = writer.flush();
         }
     });
 
@@ -1859,9 +2091,31 @@ fn run_single_connection(
                             prev_pts_us = Some(pts_us);
 
                             v_pending.fetch_add(1, Ordering::Relaxed);
-                            if v_tx.send(OutboundPacket::Video { pts_us, data }).is_err() {
-                                v_pending.fetch_sub(1, Ordering::Relaxed);
-                                v_conn_stop.store(true, Ordering::SeqCst);
+                            let mut pkt = Some(OutboundPacket::Video { pts_us, data });
+                            let mut disconnected = false;
+                            while let Some(p) = pkt.take() {
+                                if v_conn_stop.load(Ordering::SeqCst)
+                                    || v_sess_stop.load(Ordering::SeqCst)
+                                {
+                                    v_pending.fetch_sub(1, Ordering::Relaxed);
+                                    disconnected = true;
+                                    break;
+                                }
+                                match v_tx.try_send(p) {
+                                    Ok(()) => break,
+                                    Err(mpsc::TrySendError::Full(returned)) => {
+                                        pkt = Some(returned);
+                                        thread::sleep(Duration::from_millis(2));
+                                    }
+                                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                                        v_pending.fetch_sub(1, Ordering::Relaxed);
+                                        v_conn_stop.store(true, Ordering::SeqCst);
+                                        disconnected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if disconnected {
                                 break;
                             }
                         }
@@ -1920,12 +2174,28 @@ fn run_single_connection(
     let vid_enc = pipeline.by_name("vid_enc");
     let mut user_target_kbps = live_bitrate_kbps.load(Ordering::Relaxed);
     let mut applied_bitrate_kbps = user_target_kbps;
-    let bus = pipeline.bus().expect("Pipeline bus");
+    let Some(bus) = pipeline.bus() else {
+        conn_stop.store(true, Ordering::SeqCst);
+        let _ = pipeline.set_state(gst::State::Null);
+        let _ = tx.try_send(OutboundPacket::Stop);
+        drop(tx);
+        let _ = v_handle.join();
+        if let Some(h) = a_handle {
+            let _ = h.join();
+        }
+        let _ = w_handle.join();
+        let _ = fb_handle.join();
+        return ConnectionExit::Fatal(StreamError::GStreamerError(
+            "Pipeline bus unavailable".to_string(),
+        ));
+    };
     let mut last_tick = Instant::now();
+    let mut last_abr_tick = Instant::now();
     let mut last_diag_tick = Instant::now();
-    let mut last_ping = Instant::now() - Duration::from_secs(1);
-    let mut last_force_kf = Instant::now() - Duration::from_secs(5);
-    let mut last_abr_decrease = Instant::now() - Duration::from_secs(5);
+    let mut first_ping_at: Option<Instant> = None;
+    let mut last_ping: Option<Instant> = None;
+    let mut last_force_kf: Option<Instant> = None;
+    let mut last_abr_decrease: Option<Instant> = None;
     let mut last_congestion_seen = Instant::now();
     let mut last_abr_increase = Instant::now();
     let mut consecutive_congested_ticks = 0u32;
@@ -1935,8 +2205,12 @@ fn run_single_connection(
     let mut pipeline_err: Option<String> = None;
 
     while !conn_stop.load(Ordering::SeqCst) && !session_stop.load(Ordering::SeqCst) {
-        if last_ping.elapsed() >= Duration::from_secs(1) {
-            last_ping = Instant::now();
+        if last_ping.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            let now = Instant::now();
+            last_ping = Some(now);
+            if first_ping_at.is_none() {
+                first_ping_at = Some(now);
+            }
             let sent_us = start_instant.elapsed().as_micros() as u64;
             if tx.try_send(OutboundPacket::Ping { sent_us }).is_err()
                 && conn_stop.load(Ordering::SeqCst)
@@ -1945,10 +2219,23 @@ fn run_single_connection(
             }
         }
 
-        if feedback.keyframe_requested.swap(false, Ordering::SeqCst)
-            && last_force_kf.elapsed() >= Duration::from_millis(150)
+        // Detect dead peer if no keepalive Pong arrives for 12s after first ping.
+        if first_ping_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(12)) {
+            let now_us = start_instant.elapsed().as_micros() as u64;
+            let last_pong = feedback.last_pong_us.load(Ordering::Relaxed);
+            if now_us.saturating_sub(last_pong) >= 12_000_000 {
+                log::warn!("Keepalive Pong timeout (>12s); marking connection lost");
+                feedback.connection_lost.store(true, Ordering::SeqCst);
+                conn_stop.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+
+        if feedback.keyframe_requested.load(Ordering::SeqCst)
+            && last_force_kf.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
+            && feedback.keyframe_requested.swap(false, Ordering::SeqCst)
         {
-            last_force_kf = Instant::now();
+            last_force_kf = Some(Instant::now());
             if let Some(ref enc) = vid_enc {
                 send_force_key_unit(enc);
                 if let Some(ref d) = diag {
@@ -1967,39 +2254,81 @@ fn run_single_connection(
         }
 
         let abr_on = live_abr_enabled.load(Ordering::Relaxed);
-        let outq = last_outq_bytes.load(Ordering::Relaxed);
-        let write_ms = max_write_ms_window.swap(0, Ordering::Relaxed);
-        let queued_v = pending_video.load(Ordering::Relaxed);
-        let tv_queue = feedback.tv_queue_depth.load(Ordering::Relaxed);
         let tv_dropped = feedback.tv_dropped_frames.load(Ordering::Relaxed);
-        let tv_drop_burst = tv_dropped.saturating_sub(prev_tv_dropped);
-        prev_tv_dropped = tv_dropped;
+        if last_abr_tick.elapsed() >= Duration::from_millis(50) {
+            last_abr_tick = Instant::now();
+            let outq = last_outq_bytes.load(Ordering::Relaxed);
+            let write_ms = max_write_ms_window.swap(0, Ordering::Relaxed);
+            let queued_v = pending_video.load(Ordering::Relaxed);
+            let tv_queue = feedback.tv_queue_depth.load(Ordering::Relaxed);
+            let tv_drop_burst = tv_dropped.saturating_sub(prev_tv_dropped);
+            prev_tv_dropped = tv_dropped;
 
-        if abr_on {
-            // Scale congestion threshold with active bitrate and require 3 consecutive congested ticks
-            // (~150-300ms) so normal IDR keyframes never falsely trigger bitrate pumping.
-            let bitrate_bytes_per_sec = (applied_bitrate_kbps as u32).saturating_mul(125);
-            let outq_limit = (bitrate_bytes_per_sec / 3).max(384 * 1024);
-            let raw_congested = outq > outq_limit
-                || write_ms >= 55
-                || queued_v >= 4
-                || tv_queue >= 5
-                || tv_drop_burst >= 4;
-            if raw_congested {
-                consecutive_congested_ticks = consecutive_congested_ticks.saturating_add(1);
-            } else {
-                consecutive_congested_ticks = 0;
-            }
-            if consecutive_congested_ticks >= 3 {
-                last_congestion_seen = Instant::now();
-                if last_abr_decrease.elapsed() >= Duration::from_millis(1200) {
-                    let floor_kbps = 4000u32.min(user_target_kbps);
-                    let next_kbps = (applied_bitrate_kbps * 4 / 5).max(floor_kbps);
-                    if next_kbps < applied_bitrate_kbps {
-                        let old_kbps = applied_bitrate_kbps;
+            if abr_on {
+                // Scale congestion threshold with active bitrate and require 3 consecutive congested ticks
+                // (~150-300ms) so normal IDR keyframes never falsely trigger bitrate pumping.
+                // A single STATS burst of >= 4 dropped frames counts immediately (STATS arrives ~0.5-1s).
+                let bitrate_bytes_per_sec = applied_bitrate_kbps.saturating_mul(125);
+                let outq_limit = (bitrate_bytes_per_sec / 3).max(384 * 1024);
+                let raw_congested =
+                    outq > outq_limit || write_ms >= 55 || queued_v >= 4 || tv_queue >= 5;
+                if tv_drop_burst >= 4 {
+                    consecutive_congested_ticks = 3;
+                } else if raw_congested {
+                    consecutive_congested_ticks = consecutive_congested_ticks.saturating_add(1);
+                } else {
+                    consecutive_congested_ticks = 0;
+                }
+                if consecutive_congested_ticks >= 3 {
+                    last_congestion_seen = Instant::now();
+                    if last_abr_decrease.is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
+                    {
+                        let floor_kbps = 4000u32.min(user_target_kbps);
+                        let next_kbps = applied_bitrate_kbps.saturating_mul(4) / 5;
+                        let next_kbps = next_kbps.max(floor_kbps);
+                        if next_kbps < applied_bitrate_kbps {
+                            let old_kbps = applied_bitrate_kbps;
+                            applied_bitrate_kbps = next_kbps;
+                            last_abr_decrease = Some(Instant::now());
+                            consecutive_congested_ticks = 0;
+                            if let Some(ref enc) = vid_enc {
+                                apply_encoder_bitrate(
+                                    enc,
+                                    encoder_name,
+                                    applied_bitrate_kbps,
+                                    config.mode,
+                                );
+                            }
+                            if let Some(ref d) = diag {
+                                d.log_line(
+                                    "PC_EVENT",
+                                    &format!(
+                                        "ABR_DOWN {}->{}kbps outq_kb={} write_ms={} q={} tv_q={} tv_drop_burst={}",
+                                        old_kbps,
+                                        applied_bitrate_kbps,
+                                        outq / 1024,
+                                        write_ms,
+                                        queued_v,
+                                        tv_queue,
+                                        tv_drop_burst
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                } else if applied_bitrate_kbps < user_target_kbps
+                    && outq < outq_limit / 4
+                    && write_ms < 15
+                    && queued_v <= 1
+                    && tv_queue <= 2
+                    && last_congestion_seen.elapsed() >= Duration::from_secs(4)
+                    && last_abr_increase.elapsed() >= Duration::from_secs(2)
+                {
+                    let step = (user_target_kbps / 10).max(1000);
+                    let next_kbps = (applied_bitrate_kbps + step).min(user_target_kbps);
+                    if next_kbps > applied_bitrate_kbps {
                         applied_bitrate_kbps = next_kbps;
-                        last_abr_decrease = Instant::now();
-                        consecutive_congested_ticks = 0;
+                        last_abr_increase = Instant::now();
                         if let Some(ref enc) = vid_enc {
                             apply_encoder_bitrate(
                                 enc,
@@ -2008,54 +2337,19 @@ fn run_single_connection(
                                 config.mode,
                             );
                         }
-                        if let Some(ref d) = diag {
-                            d.log_line(
-                                "PC_EVENT",
-                                &format!(
-                                    "ABR_DOWN {}->{}kbps outq_kb={} write_ms={} q={} tv_q={} tv_drop_burst={}",
-                                    old_kbps,
-                                    applied_bitrate_kbps,
-                                    outq / 1024,
-                                    write_ms,
-                                    queued_v,
-                                    tv_queue,
-                                    tv_drop_burst
-                                ),
-                            );
-                        }
                     }
                 }
-            } else if applied_bitrate_kbps < user_target_kbps
-                && outq < outq_limit / 4
-                && write_ms < 15
-                && queued_v <= 1
-                && tv_queue <= 2
-                && last_congestion_seen.elapsed() >= Duration::from_secs(4)
-                && last_abr_increase.elapsed() >= Duration::from_secs(2)
-            {
-                let step = (user_target_kbps / 10).max(1000);
-                let next_kbps = (applied_bitrate_kbps + step).min(user_target_kbps);
-                if next_kbps > applied_bitrate_kbps {
-                    applied_bitrate_kbps = next_kbps;
-                    last_abr_increase = Instant::now();
-                    if let Some(ref enc) = vid_enc {
-                        apply_encoder_bitrate(
-                            enc,
-                            encoder_name,
-                            applied_bitrate_kbps,
-                            config.mode,
-                        );
-                    }
+            } else if applied_bitrate_kbps != user_target_kbps {
+                applied_bitrate_kbps = user_target_kbps;
+                if let Some(ref enc) = vid_enc {
+                    apply_encoder_bitrate(enc, encoder_name, applied_bitrate_kbps, config.mode);
                 }
-            }
-        } else if applied_bitrate_kbps != user_target_kbps {
-            applied_bitrate_kbps = user_target_kbps;
-            if let Some(ref enc) = vid_enc {
-                apply_encoder_bitrate(enc, encoder_name, applied_bitrate_kbps, config.mode);
             }
         }
 
-        if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(50)) {
+        let mut next_msg = bus.timed_pop(gst::ClockTime::from_mseconds(50));
+        let mut bus_terminated = false;
+        while let Some(msg) = next_msg {
             use gst::MessageView;
             match msg.view() {
                 MessageView::Error(err) => {
@@ -2068,14 +2362,20 @@ fn run_single_connection(
                         err.debug().unwrap_or_default()
                     ));
                     conn_stop.store(true, Ordering::SeqCst);
+                    bus_terminated = true;
                     break;
                 }
                 MessageView::Eos(_) => {
                     log::info!("Pipeline EOS");
+                    bus_terminated = true;
                     break;
                 }
                 _ => {}
             }
+            next_msg = bus.pop();
+        }
+        if bus_terminated {
+            break;
         }
 
         let elapsed = last_tick.elapsed().as_secs_f64();

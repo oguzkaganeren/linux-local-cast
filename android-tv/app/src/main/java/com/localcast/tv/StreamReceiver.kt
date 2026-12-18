@@ -20,44 +20,70 @@ import java.io.DataOutputStream
 import java.io.OutputStreamWriter
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+class AuthVerifyResult(
+    val ok: Boolean,
+    val secret: ByteArray = ByteArray(0),
+    val newPairTokenHex: String? = null,
+    val lockedOut: Boolean = false
+)
+
 interface StreamCallbacks {
     fun onStreamStarted(senderName: String, width: Int, height: Int)
-    fun onStreamStopped(reason: String)
+    fun onStreamStopped(reason: String, isError: Boolean)
     fun onHudStats(primaryLine: String, secondaryLine: String)
     fun onRumble(padId: Int, strong: Int, weak: Int, durationMs: Int)
-    fun verifyPairing(senderId: String, pin: String): Boolean
-    fun getEncryptionSecret(senderId: String, pin: String): String?
+    fun isPinEnabled(): Boolean = false
+    fun verifyAuthProof(
+        senderId: String,
+        shared: ByteArray,
+        clientPk: ByteArray,
+        serverPk: ByteArray,
+        clientNonce: ByteArray,
+        serverNonce: ByteArray,
+        proof: ByteArray
+    ): AuthVerifyResult
     fun getSurface(): Surface?
     fun getDisplayRefreshRate(): Float
 }
 
+private val EMPTY_BYTES = ByteArray(0)
+
 private class ControlPacket(
     val type: Byte,
     val ptsUs: Long,
-    val payload: ByteArray = ByteArray(0)
+    val payload: ByteArray = EMPTY_BYTES
 )
 
-private class PooledPacket(initialCapacity: Int) {
+private class PooledPacket(private val baseCapacity: Int) {
     var ptsUs: Long = 0L
     var length: Int = 0
     var needsKeyframeResync: Boolean = false
-    var data: ByteArray = ByteArray(initialCapacity)
+    var data: ByteArray = ByteArray(baseCapacity)
 
     fun ensureCapacity(required: Int) {
         if (required > data.size) {
             val newCap = maxOf(required, data.size * 2).coerceAtMost(Protocol.MAX_FRAME_SIZE)
             data = ByteArray(newCap)
+        }
+    }
+
+    fun shrinkIfOversized() {
+        val threshold = maxOf(baseCapacity * 4, 2 * 1024 * 1024)
+        if (data.size > threshold) {
+            data = ByteArray(baseCapacity)
         }
     }
 }
@@ -104,6 +130,12 @@ class StreamReceiver(
 ) {
     private val running = AtomicBoolean(false)
     private val sessionActive = AtomicBoolean(false)
+    private val sessionGen = AtomicLong(0L)
+    private val activeSessionToken = AtomicLong(0L)
+    private val stopRequestedToken = AtomicLong(0L)
+    private val rejectExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "LocalCast-RejectBusy").apply { isDaemon = true }
+    }
     @Volatile
     private var serverSocket: ServerSocket? = null
     @Volatile
@@ -137,7 +169,7 @@ class StreamReceiver(
         }
     }
 
-    private fun enqueueControl(type: Byte, ptsUs: Long = 0L, payload: ByteArray = ByteArray(0)) {
+    private fun enqueueControl(type: Byte, ptsUs: Long = 0L, payload: ByteArray = EMPTY_BYTES) {
         if (!sessionActive.get() || !activeFeedbackEnabled) return
         val pkt = ControlPacket(type, ptsUs, payload)
         if (!controlOutQueue.offer(pkt)) {
@@ -161,34 +193,32 @@ class StreamReceiver(
     }
 
     fun stopCurrentSession() {
+        val token = activeSessionToken.get()
+        if (token == 0L) return
+        stopRequestedToken.set(token)
+        // Capture local snapshots so a subsequent session's sockets are never closed by this teardown.
         val out = activeControlOut
         val cipher = activeControlCipher
         val fb = activeFeedbackEnabled
-        sessionActive.set(false)
-        if (out != null && fb) {
-            Thread({
+        val udpSnapshot = activeUdpSocket
+        val clientSnapshot = activeClientSocket
+        Thread({
+            if (out != null && fb) {
                 try {
                     synchronized(activeControlLock) {
-                        writeControlFrame(out, Protocol.FRAME_TYPE_STOP, 0L, ByteArray(0), cipher)
+                        writeControlFrame(out, Protocol.FRAME_TYPE_STOP, 0L, EMPTY_BYTES, cipher)
                     }
                 } catch (_: Exception) {}
-                try {
-                    activeUdpSocket?.close()
-                } catch (_: Exception) {}
-                try {
-                    activeClientSocket?.close()
-                } catch (_: Exception) {}
-            }, "LocalCast-StopNotify").apply {
-                isDaemon = true
-                start()
             }
-        } else {
             try {
-                activeUdpSocket?.close()
+                udpSnapshot?.close()
             } catch (_: Exception) {}
             try {
-                activeClientSocket?.close()
+                clientSnapshot?.close()
             } catch (_: Exception) {}
+        }, "LocalCast-StopNotify").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -200,6 +230,7 @@ class StreamReceiver(
         } catch (_: Exception) {}
         serverThread?.interrupt()
         serverThread = null
+        rejectExecutor.shutdownNow()
     }
 
     private fun acquireLowLatencyWifiLock(): WifiManager.WifiLock? {
@@ -224,8 +255,9 @@ class StreamReceiver(
 
     private fun listenLoop() {
         try {
-            val server = ServerSocket(Protocol.STREAM_PORT).apply {
+            val server = ServerSocket().apply {
                 reuseAddress = true
+                bind(InetSocketAddress(Protocol.STREAM_PORT))
             }
             serverSocket = server
             Log.i(TAG, "Listening on TCP port ${Protocol.STREAM_PORT}")
@@ -236,26 +268,30 @@ class StreamReceiver(
                 } catch (e: Exception) {
                     if (!running.get()) break
                     Log.w(TAG, "Accept error: ${e.message}")
+                    try { Thread.sleep(100) } catch (_: InterruptedException) { break }
                     continue
                 }
 
-                if (!sessionActive.compareAndSet(false, true)) {
-                    Thread({
-                        try {
-                            client.soTimeout = 2_000
-                            sendJsonReply(client, "error", "Already receiving from another device")
-                        } catch (_: Exception) {
-                        } finally {
+                val token = sessionGen.incrementAndGet()
+                if (!activeSessionToken.compareAndSet(0L, token)) {
+                    try {
+                        rejectExecutor.execute {
                             try {
-                                client.close()
-                            } catch (_: Exception) {}
+                                client.soTimeout = 2_000
+                                sendJsonReply(client, "error", "Already receiving from another device")
+                            } catch (_: Exception) {
+                            } finally {
+                                try {
+                                    client.close()
+                                } catch (_: Exception) {}
+                            }
                         }
-                    }, "LocalCast-RejectBusy").apply {
-                        isDaemon = true
-                        start()
+                    } catch (_: Exception) {
+                        try { client.close() } catch (_: Exception) {}
                     }
                     continue
                 }
+                sessionActive.set(true)
 
                 client.tcpNoDelay = true
                 try {
@@ -266,7 +302,7 @@ class StreamReceiver(
                 } catch (_: Exception) {}
                 activeClientSocket = client
                 Thread({
-                    handleClient(client)
+                    handleClient(client, token)
                 }, "LocalCast-Client").apply {
                     isDaemon = true
                     start()
@@ -283,7 +319,9 @@ class StreamReceiver(
         reason: String? = null,
         udpPort: Int? = null,
         encrypted: Boolean = false,
-        encNonce: String? = null
+        encNonce: String? = null,
+        encPubkey: String? = null,
+        pairTokenEnc: String? = null
     ) {
         val obj = JSONObject().put("type", type)
         if (reason != null) {
@@ -294,9 +332,15 @@ class StreamReceiver(
         }
         if (encrypted) {
             obj.put("encrypted", true)
-            if (!encNonce.isNullOrEmpty()) {
-                obj.put("enc_nonce", encNonce)
-            }
+        }
+        if (!encNonce.isNullOrEmpty()) {
+            obj.put("enc_nonce", encNonce)
+        }
+        if (!encPubkey.isNullOrEmpty()) {
+            obj.put("enc_pubkey", encPubkey)
+        }
+        if (!pairTokenEnc.isNullOrEmpty()) {
+            obj.put("pair_token_enc", pairTokenEnc)
         }
         val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
         writer.write(obj.toString() + "\n")
@@ -387,6 +431,7 @@ class StreamReceiver(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
+                    applyHdrIfRequested()
                 }
             },
             "low-latency-standard" to {
@@ -395,10 +440,13 @@ class StreamReceiver(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
+                    applyHdrIfRequested()
                 }
             },
             "basic-compatible" to {
-                MediaFormat.createVideoFormat(mimeType, hs.width, hs.height)
+                MediaFormat.createVideoFormat(mimeType, hs.width, hs.height).apply {
+                    applyHdrIfRequested()
+                }
             }
         )
 
@@ -479,17 +527,28 @@ class StreamReceiver(
 
     private fun readUtf8Line(input: BufferedInputStream): String {
         val baos = ByteArrayOutputStream()
+        var totalRead = 0
         while (true) {
             val b = input.read()
             if (b == -1) break
+            totalRead++
+            if (totalRead > 16384) {
+                throw java.io.IOException("Handshake line exceeded 16384 bytes")
+            }
             if (b == '\n'.code) break
             if (b != '\r'.code) baos.write(b)
-            if (baos.size() > 16384) break
         }
         return baos.toString("UTF-8")
     }
 
-    private fun handleClient(socket: Socket) {
+    private fun handleClient(socket: Socket, token: Long) {
+        val isAlive: () -> Boolean = {
+            activeSessionToken.get() == token && stopRequestedToken.get() != token && running.get()
+        }
+        val abortSession: () -> Unit = {
+            stopRequestedToken.set(token)
+            try { socket.close() } catch (_: Exception) {}
+        }
         var videoCodec: MediaCodec? = null
         var opusCodec: MediaCodec? = null
         var audioTrack: AudioTrack? = null
@@ -499,8 +558,11 @@ class StreamReceiver(
         var drainThread: Thread? = null
         var audioThread: Thread? = null
         var gamepadThread: Thread? = null
+        var sessionCipher: StreamCipher? = null
+        var sessionKey: ByteArray? = null
         var wifiLock: WifiManager.WifiLock? = null
         var stopReason = "Stream ended"
+        var stopIsError = false
         var streamStartedNotified = false
 
         try {
@@ -532,13 +594,98 @@ class StreamReceiver(
                     "audio=${hs.audioEnabled}(${hs.audioFormat}) feedback=${hs.feedback}"
             )
 
-            // Optional PIN pairing verification (passes immediately when PIN protection is OFF on TV)
-            if (!callbacks.verifyPairing(hs.senderId, hs.pin)) {
-                Log.w(TAG, "Rejected unpaired sender ${hs.senderName} (PIN required)")
+            // Require encryption when PIN pairing is enabled to prevent plaintext downgrade
+            val pinOn = callbacks.isPinEnabled()
+            if (pinOn && !hs.encrypt && !hs.benchmark) {
+                val msg = "Encrypted streaming is required when PIN pairing is enabled"
                 try {
-                    sendJsonReply(socket, "pin_required", "Enter the 4-digit PIN shown on TV")
+                    sendJsonReply(socket, "error", msg)
                 } catch (_: Exception) {}
                 return
+            }
+
+            // Ephemeral X25519 key exchange + zero-plaintext-PIN challenge-response
+            var serverNonceHex: String? = null
+            var serverPubkeyHex: String? = null
+            var pairTokenEncHex: String? = null
+            if (pinOn || (hs.encrypt && !hs.benchmark)) {
+                val clientPk = Crypto.decodeHex(hs.encPubkey)
+                val clientNonce = Crypto.decodeHex(hs.encNonce)
+                if (clientPk == null || clientPk.size != 32 || clientNonce == null || clientNonce.size < 8) {
+                    try {
+                        sendJsonReply(socket, "error", "Update LocalCast sender: X25519 handshake required")
+                    } catch (_: Exception) {}
+                    return
+                }
+                val (sSk, sPk) = Crypto.x25519Keypair()
+                val sNonceHex = Crypto.generateRandomNonceHex()
+                val sNonce = Crypto.decodeHex(sNonceHex)!!
+                val shared = Crypto.x25519(sSk, clientPk)
+                java.util.Arrays.fill(sSk, 0.toByte())
+                if (shared == null) {
+                    try {
+                        sendJsonReply(socket, "error", "Invalid X25519 public key")
+                    } catch (_: Exception) {}
+                    return
+                }
+                val sPkHex = Crypto.encodeHex(sPk)
+                serverNonceHex = sNonceHex
+                serverPubkeyHex = sPkHex
+
+                var authSecret = ByteArray(0)
+                var newPairTokenHex: String? = null
+                try {
+                    if (pinOn) {
+                        sendJsonReply(
+                            socket,
+                            "auth_challenge",
+                            reason = "Enter the 4-digit PIN shown on TV",
+                            encNonce = sNonceHex,
+                            encPubkey = sPkHex
+                        )
+                        val respLine = readUtf8Line(bufferedIn)
+                        if (respLine.isEmpty()) return
+                        val respObj = JSONObject(respLine)
+                        if (respObj.optString("type") != "auth_response") {
+                            sendJsonReply(socket, "error", "Expected auth_response")
+                            return
+                        }
+                        val proofHex = respObj.optString("auth_proof", "").trim()
+                        val proof = Crypto.decodeHex(proofHex)
+                        if (proof == null || proof.size != 32) {
+                            sendJsonReply(socket, "pin_required", "Invalid PIN proof")
+                            return
+                        }
+                        val verify = callbacks.verifyAuthProof(
+                            hs.senderId, shared, clientPk, sPk, clientNonce, sNonce, proof
+                        )
+                        if (verify.lockedOut) {
+                            sendJsonReply(socket, "error", "Too many failed PIN attempts; try again in 30s")
+                            return
+                        }
+                        if (!verify.ok) {
+                            Log.w(TAG, "Rejected unpaired sender ${hs.senderName} (invalid PIN/token)")
+                            sendJsonReply(socket, "pin_required", "Enter the 4-digit PIN shown on TV")
+                            return
+                        }
+                        authSecret = verify.secret
+                        newPairTokenHex = verify.newPairTokenHex
+                    }
+
+                    if (hs.encrypt && !hs.benchmark) {
+                        val key = Crypto.deriveSessionKeyV2(shared, authSecret, clientNonce, sNonce)
+                        sessionKey = key
+                        if (newPairTokenHex != null) {
+                            val ptNonce = ByteArray(Crypto.NONCE_LEN).apply { this[0] = 0x04 }
+                            val aad = "LocalCast-PairToken-v2".toByteArray(Charsets.US_ASCII)
+                            val encTok = Crypto.encrypt(key, ptNonce, aad, newPairTokenHex.toByteArray(Charsets.UTF_8))
+                            pairTokenEncHex = Crypto.encodeHex(encTok)
+                        }
+                    }
+                } finally {
+                    java.util.Arrays.fill(shared, 0.toByte())
+                    java.util.Arrays.fill(authSecret, 0.toByte())
+                }
             }
 
             // Fast-path LAN Speed / Jitter Benchmark mode (no UI switch, no MediaCodec needed)
@@ -555,7 +702,7 @@ class StreamReceiver(
                 var jitterSamples = 0L
                 var prevDeltaNs = -1L
 
-                while (sessionActive.get() && running.get()) {
+                while (isAlive()) {
                     val fType = benchIn.readByte()
                     val pts = benchIn.readLong()
                     val len = benchIn.readInt()
@@ -601,31 +748,8 @@ class StreamReceiver(
                 return
             }
 
-            // Optional ChaCha20-Poly1305 AEAD Encryption setup (requires PIN pairing enabled on TV)
-            var sessionKey: ByteArray? = null
-            var serverNonceHex: String? = null
-            if (hs.encrypt) {
-                val secret = callbacks.getEncryptionSecret(hs.senderId, hs.pin)
-                val clientNonce = Crypto.decodeHex(hs.encNonce)
-                if (secret == null) {
-                    val msg = "Enable PIN pairing on TV to use encrypted streaming"
-                    try {
-                        sendJsonReply(socket, "error", msg)
-                    } catch (_: Exception) {}
-                    return
-                }
-                if (clientNonce == null || clientNonce.size < 8) {
-                    try {
-                        sendJsonReply(socket, "error", "Invalid encryption nonce")
-                    } catch (_: Exception) {}
-                    return
-                }
-                val sNonceHex = Crypto.generateRandomNonceHex()
-                val sNonce = Crypto.decodeHex(sNonceHex)!!
-                sessionKey = Crypto.deriveSessionKey(secret, clientNonce, sNonce)
-                serverNonceHex = sNonceHex
-            }
             val streamCipher = sessionKey?.let { StreamCipher(it) }
+            sessionCipher = streamCipher
 
             // Switch UI to SurfaceView and prepare hardware decoders BEFORE replying OK
             callbacks.onStreamStarted(hs.senderName, hs.width, hs.height)
@@ -718,7 +842,9 @@ class StreamReceiver(
                 "ok",
                 udpPort = boundUdpPort,
                 encrypted = sessionKey != null,
-                encNonce = serverNonceHex
+                encNonce = serverNonceHex,
+                encPubkey = serverPubkeyHex,
+                pairTokenEnc = pairTokenEncHex
             )
             socket.soTimeout = STREAM_TIMEOUT_MS
 
@@ -732,7 +858,7 @@ class StreamReceiver(
 
             if (controlOut != null) {
                 gamepadThread = Thread({
-                    while (sessionActive.get() && running.get()) {
+                    while (isAlive()) {
                         val pkt = try {
                             controlOutQueue.poll(50, TimeUnit.MILLISECONDS)
                         } catch (_: InterruptedException) {
@@ -753,7 +879,7 @@ class StreamReceiver(
             }
 
             val sendDiag: (String) -> Unit = { line ->
-                if (hs.diagLog && controlOut != null && sessionActive.get()) {
+                if (hs.diagLog && controlOut != null && isAlive()) {
                     enqueueControl(Protocol.FRAME_TYPE_DIAG, 0L, line.toByteArray(Charsets.UTF_8))
                 }
             }
@@ -768,7 +894,7 @@ class StreamReceiver(
 
             val lastKeyframeReqNs = AtomicLong(0L)
             val sendKeyframeRequest = {
-                if (controlOut != null && sessionActive.get()) {
+                if (controlOut != null && isAlive()) {
                     val now = System.nanoTime()
                     val prev = lastKeyframeReqNs.get()
                     if (now - prev >= 250_000_000L && lastKeyframeReqNs.compareAndSet(prev, now)) {
@@ -799,10 +925,14 @@ class StreamReceiver(
                     val dgram = DatagramPacket(rxBuf, rxBuf.size)
                     var prevUnrecoverable = 0L
 
-                    while (sessionActive.get() && running.get()) {
+                    val peerAddr = socket.inetAddress
+                    while (isAlive()) {
                         try {
                             dgram.length = rxBuf.size
                             activeUdp.receive(dgram)
+                            if (peerAddr != null && dgram.address != peerAddr) {
+                                continue
+                            }
                             val completed = reassembler.pushDatagram(dgram.data, dgram.length)
                             val curUnrecoverable = reassembler.unrecoverableDroppedFrames
                             if (curUnrecoverable > prevUnrecoverable) {
@@ -818,6 +948,10 @@ class StreamReceiver(
                                 if (completed.hadUnrecoverableGap) {
                                     sendKeyframeRequest()
                                 }
+                                if (completed.length > Protocol.MAX_FRAME_SIZE) {
+                                    sendKeyframeRequest()
+                                    continue
+                                }
                                 val pkt = videoPool.poll() ?: PooledPacket(maxOf(completed.length, 256 * 1024))
                                 pkt.ensureCapacity(completed.length)
                                 System.arraycopy(completed.data, 0, pkt.data, 0, completed.length)
@@ -826,7 +960,7 @@ class StreamReceiver(
                                 pkt.needsKeyframeResync = completed.hadUnrecoverableGap
 
                                 var queued = false
-                                while (sessionActive.get() && running.get() && !queued) {
+                                while (isAlive() && !queued) {
                                     queued = videoQueue.offer(pkt, 50, TimeUnit.MILLISECONDS)
                                 }
                                 if (!queued) {
@@ -836,7 +970,7 @@ class StreamReceiver(
                         } catch (_: SocketTimeoutException) {
                             // Normal poll timeout
                         } catch (e: Exception) {
-                            if (sessionActive.get() && running.get()) {
+                            if (isAlive()) {
                                 Log.w(TAG, "UDP video receive warning: ${e.message}")
                             }
                             break
@@ -855,7 +989,7 @@ class StreamReceiver(
                 } catch (_: Exception) {}
                 var awaitingKeyframe = true
 
-                while (sessionActive.get() && running.get()) {
+                while (isAlive()) {
                     val pkt = try {
                         videoQueue.poll(25, TimeUnit.MILLISECONDS)
                     } catch (_: InterruptedException) {
@@ -877,7 +1011,7 @@ class StreamReceiver(
                         }
 
                         var inIdx = -1
-                        while (sessionActive.get() && running.get() && inIdx < 0) {
+                        while (isAlive() && inIdx < 0) {
                             inIdx = activeVideoCodec.dequeueInputBuffer(10_000)
                         }
                         if (inIdx >= 0) {
@@ -899,14 +1033,15 @@ class StreamReceiver(
                             }
                         }
                     } catch (_: IllegalStateException) {
-                        sessionActive.set(false)
+                        abortSession()
                         break
                     } catch (e: Exception) {
                         Log.w(TAG, "Decoder feed warning: ${e.message}")
-                        sessionActive.set(false)
+                        abortSession()
                         break
                     } finally {
                         pkt.needsKeyframeResync = false
+                        pkt.shrinkIfOversized()
                         videoPool.offer(pkt)
                     }
                 }
@@ -917,7 +1052,6 @@ class StreamReceiver(
 
             val streamHz = hs.fps.toDouble().coerceIn(15.0, displayHz)
             val framePeriodNs = (1_000_000_000.0 / streamHz).toLong()
-            val sharedVideoJitterNs = AtomicLong(if (hs.lowLatency) 16_000_000L else 24_000_000L)
             val sharedVideoBaseOffsetNs = AtomicLong(Long.MIN_VALUE)
 
             drainThread = Thread({
@@ -956,7 +1090,7 @@ class StreamReceiver(
                 var resyncsInWindow = 0
                 var surfaceWaitsInWindow = 0
 
-                while (sessionActive.get()) {
+                while (isAlive()) {
                     try {
                         var outIdx = activeVideoCodec.dequeueOutputBuffer(bufInfo, 10_000)
                         val nowLoopNs = System.nanoTime()
@@ -1095,12 +1229,12 @@ class StreamReceiver(
 
                         // Skip late_drain drops during initial MediaCodec warm-up (first 10 frames),
                         // then drop stale frames only when genuinely behind deadline AND a newer frame is ready.
-                        while (sessionActive.get() && renderedTotal >= 10L && leadNs < lateDropThresholdNs) {
+                        while (isAlive() && renderedTotal >= 10L && leadNs < lateDropThresholdNs) {
                             val newerIdx = activeVideoCodec.dequeueOutputBuffer(nextInfo, 0)
                             if (newerIdx >= 0) {
                                 activeVideoCodec.releaseOutputBuffer(outIdx, false)
                                 val dropsNow = droppedFramesCounter.incrementAndGet()
-                                sendDiag(
+                                if (hs.diagLog) sendDiag(
                                     String.format(
                                         java.util.Locale.US,
                                         "TV_DROP reason=late_drain lead_ms=%.1f d_pts=%.1fms d_arr=%.1fms buf=%dms vq=%d total_drops=%d",
@@ -1137,7 +1271,7 @@ class StreamReceiver(
                         if (leadNs > resyncAheadNs) {
                             lateStreakStartNs = 0L
                             resyncsInWindow++
-                            sendDiag(
+                            if (hs.diagLog) sendDiag(
                                 String.format(
                                     java.util.Locale.US,
                                     "TV_RESYNC lead_ms=%.1f d_pts=%.1fms d_arr=%.1fms buf=%dms vq=%d",
@@ -1161,7 +1295,7 @@ class StreamReceiver(
                             if (readyNs - lateStreakStartNs > 450_000_000L) {
                                 lateStreakStartNs = 0L
                                 resyncsInWindow++
-                                sendDiag(
+                                if (hs.diagLog) sendDiag(
                                     String.format(
                                         java.util.Locale.US,
                                         "TV_RESYNC lead_ms=%.1f d_pts=%.1fms d_arr=%.1fms buf=%dms vq=%d",
@@ -1198,17 +1332,18 @@ class StreamReceiver(
                         }
 
                         lastScheduledRenderNs = renderTimeNs
-                        sharedVideoJitterNs.set(adaptiveJitterNs)
                         sharedVideoBaseOffsetNs.set(baseOffsetNs)
                         activeVideoCodec.releaseOutputBuffer(outIdx, renderTimeNs)
                         renderedInWindow++
                         renderedTotal++
                     } catch (_: IllegalStateException) {
+                        abortSession()
                         break
                     } catch (_: InterruptedException) {
                         break
                     } catch (e: Exception) {
                         Log.w(TAG, "Decoder drain warning: ${e.message}")
+                        abortSession()
                         break
                     }
                 }
@@ -1231,6 +1366,9 @@ class StreamReceiver(
                     channelMask,
                     AudioFormat.ENCODING_PCM_16BIT
                 )
+                if (minBuf <= 0) {
+                    throw java.io.IOException("Unsupported audio format: ${hs.audioSampleRate}Hz ${hs.audioChannels}ch (err=$minBuf)")
+                }
                 val targetAudioBuf = if (hs.lowLatency) {
                     maxOf(minBuf, 4096)
                 } else {
@@ -1263,8 +1401,15 @@ class StreamReceiver(
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 }
 
-                val track = builder.build().apply { play() }
+                val track = builder.build()
                 audioTrack = track
+                try {
+                    track.play()
+                } catch (e: Exception) {
+                    audioTrack = null
+                    try { track.release() } catch (_: Exception) {}
+                    throw e
+                }
                 val activeOpus = opusCodec
                 val queue = ArrayBlockingQueue<PooledPacket>(6)
                 val pool = ArrayBlockingQueue<PooledPacket>(8)
@@ -1277,9 +1422,8 @@ class StreamReceiver(
                         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                     } catch (_: Exception) {}
                     val outInfo = MediaCodec.BufferInfo()
-                    var pcmScratch = ByteArray(8192)
 
-                    while (sessionActive.get() && running.get()) {
+                    while (isAlive()) {
                         val pkt = try {
                             queue.poll(50, TimeUnit.MILLISECONDS)
                         } catch (_: InterruptedException) {
@@ -1314,22 +1458,34 @@ class StreamReceiver(
                                     }
                                 }
                                 var outIdx = activeOpus.dequeueOutputBuffer(outInfo, 5_000)
-                                while (outIdx >= 0) {
+                                while (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || outIdx >= 0) {
+                                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                        val fmt = activeOpus.outputFormat
+                                        val outRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                        if (outRate in 8000..192000 && outRate != track.sampleRate) {
+                                            track.playbackRate = outRate
+                                        }
+                                        outIdx = activeOpus.dequeueOutputBuffer(outInfo, 0)
+                                        continue
+                                    }
                                     val outBuf = activeOpus.getOutputBuffer(outIdx)
                                     if (outBuf != null && outInfo.size > 0) {
-                                        if (outInfo.size > pcmScratch.size) {
-                                            pcmScratch = ByteArray(outInfo.size)
-                                        }
                                         outBuf.position(outInfo.offset)
                                         outBuf.limit(outInfo.offset + outInfo.size)
-                                        outBuf.get(pcmScratch, 0, outInfo.size)
-                                        track.write(pcmScratch, 0, outInfo.size)
+                                        val written = track.write(outBuf, outInfo.size, AudioTrack.WRITE_BLOCKING)
+                                        if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                                            activeOpus.releaseOutputBuffer(outIdx, false)
+                                            throw java.io.IOException("AudioTrack dead object (route changed)")
+                                        }
                                     }
                                     activeOpus.releaseOutputBuffer(outIdx, false)
                                     outIdx = activeOpus.dequeueOutputBuffer(outInfo, 0)
                                 }
                             } else {
-                                track.write(pkt.data, 0, pkt.length)
+                                val written = track.write(pkt.data, 0, pkt.length)
+                                if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                                    throw java.io.IOException("AudioTrack dead object (route changed)")
+                                }
                             }
                         } catch (e: Exception) {
                             Log.w(TAG, "Audio playback warning: ${e.message}")
@@ -1352,7 +1508,7 @@ class StreamReceiver(
             var scratchSkipBuf = ByteArray(16 * 1024)
             val headerBytes = ByteArray(13)
 
-            while (sessionActive.get() && running.get()) {
+            while (isAlive()) {
                 dataIn.readFully(headerBytes, 0, 13)
                 val frameType = headerBytes[0]
                 val ptsUs = ((headerBytes[1].toLong() and 0xFF) shl 56) or
@@ -1367,18 +1523,20 @@ class StreamReceiver(
                     ((headerBytes[10].toInt() and 0xFF) shl 16) or
                     ((headerBytes[11].toInt() and 0xFF) shl 8) or
                     (headerBytes[12].toInt() and 0xFF)
-                val maxAllowed = if (frameType == Protocol.FRAME_TYPE_AUDIO) {
-                    Protocol.MAX_AUDIO_FRAME_SIZE
-                } else {
-                    Protocol.MAX_FRAME_SIZE
+                val tagOverhead = if (streamCipher != null) Crypto.TAG_LEN else 0
+                val maxAllowed = when (frameType) {
+                    Protocol.FRAME_TYPE_VIDEO, Protocol.FRAME_TYPE_BENCH -> Protocol.MAX_FRAME_SIZE
+                    Protocol.FRAME_TYPE_AUDIO -> Protocol.MAX_AUDIO_FRAME_SIZE
+                    Protocol.FRAME_TYPE_DIAG -> 16 * 1024 + tagOverhead
+                    else -> 1024 + tagOverhead
                 }
-                if (wireLength < 0 || wireLength > maxAllowed) {
-                    throw java.io.IOException("Invalid frame length: $wireLength (max $maxAllowed)")
+                if (wireLength < tagOverhead || wireLength > maxAllowed) {
+                    throw java.io.IOException("Invalid frame length: $wireLength (expected $tagOverhead..$maxAllowed)")
                 }
 
                 when (frameType) {
                     Protocol.FRAME_TYPE_VIDEO -> {
-                        if (wireLength == 0) continue
+                        if (wireLength == 0 && streamCipher == null) continue
                         val pkt = videoPool.poll() ?: PooledPacket(maxOf(wireLength, 256 * 1024))
                         pkt.ensureCapacity(wireLength)
                         dataIn.readFully(pkt.data, 0, wireLength)
@@ -1397,7 +1555,7 @@ class StreamReceiver(
                         pkt.length = plainLen
                         pkt.needsKeyframeResync = false
                         var queued = false
-                        while (sessionActive.get() && running.get() && !queued) {
+                        while (isAlive() && !queued) {
                             queued = videoQueue.offer(pkt, 50, TimeUnit.MILLISECONDS)
                         }
                         if (!queued) {
@@ -1478,10 +1636,13 @@ class StreamReceiver(
                             if (wireLength > scratchSkipBuf.size) scratchSkipBuf = ByteArray(wireLength)
                             dataIn.readFully(scratchSkipBuf, 0, wireLength)
                             if (streamCipher != null) {
-                                streamCipher.decryptTcpInPlace(headerBytes, scratchSkipBuf, wireLength)
+                                if (streamCipher.decryptTcpInPlace(headerBytes, scratchSkipBuf, wireLength) < 0) {
+                                    throw java.io.IOException("Stop frame AEAD authentication failed")
+                                }
                             }
                         }
                         stopReason = "Sender stopped the stream"
+                        stopIsError = false
                         break
                     }
                     else -> {
@@ -1498,16 +1659,25 @@ class StreamReceiver(
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Stream closed: ${e.message}", e)
-            stopReason = e.message?.takeIf { it.isNotBlank() } ?: "Connection lost"
+            val expectedStop = stopRequestedToken.get() == token || !running.get()
+            if (!expectedStop) {
+                Log.e(TAG, "Stream closed: ${e.message}", e)
+                stopReason = e.message?.takeIf { it.isNotBlank() } ?: "Connection lost"
+                stopIsError = true
+            }
         } finally {
+            stopRequestedToken.set(token)
             sessionActive.set(false)
-            activeClientSocket = null
-            activeUdpSocket = null
-            activeControlOut = null
-            activeControlCipher = null
-            activeFeedbackEnabled = false
-            controlOutQueue.clear()
+            if (activeClientSocket === socket) {
+                activeClientSocket = null
+                activeControlOut = null
+                activeControlCipher = null
+                activeFeedbackEnabled = false
+                controlOutQueue.clear()
+            }
+            if (udpSocket != null && activeUdpSocket === udpSocket) {
+                activeUdpSocket = null
+            }
             try {
                 udpSocket?.close()
             } catch (_: Exception) {}
@@ -1534,24 +1704,21 @@ class StreamReceiver(
                 audioThread?.interrupt()
                 audioThread?.join(500)
             } catch (_: Exception) {}
-            try {
-                videoCodec?.stop()
-                videoCodec?.release()
-            } catch (_: Exception) {}
-            try {
-                opusCodec?.stop()
-                opusCodec?.release()
-            } catch (_: Exception) {}
-            try {
-                audioTrack?.stop()
-                audioTrack?.release()
-            } catch (_: Exception) {}
+            try { videoCodec?.stop() } catch (_: Exception) {}
+            try { videoCodec?.release() } catch (_: Exception) {}
+            try { opusCodec?.stop() } catch (_: Exception) {}
+            try { opusCodec?.release() } catch (_: Exception) {}
+            try { audioTrack?.stop() } catch (_: Exception) {}
+            try { audioTrack?.release() } catch (_: Exception) {}
+            try { sessionCipher?.clear() } catch (_: Exception) {}
+            sessionKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
             try {
                 socket.close()
             } catch (_: Exception) {}
 
-            if (streamStartedNotified) {
-                callbacks.onStreamStopped(stopReason)
+            val owned = activeSessionToken.compareAndSet(token, 0L)
+            if (streamStartedNotified && owned) {
+                callbacks.onStreamStopped(stopReason, stopIsError)
             }
         }
     }

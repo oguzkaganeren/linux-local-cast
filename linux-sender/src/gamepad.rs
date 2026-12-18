@@ -45,18 +45,18 @@ const ABS_RZ: u16 = 0x05;
 const ABS_HAT0X: u16 = 0x10;
 const ABS_HAT0Y: u16 = 0x11;
 
-const UI_DEV_CREATE: libc::c_ulong = 0x5501;
-const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
-const UI_DEV_SETUP: libc::c_ulong = 0x405c5503;
-const UI_ABS_SETUP: libc::c_ulong = 0x401c5504;
-const UI_SET_EVBIT: libc::c_ulong = 0x40045564;
-const UI_SET_KEYBIT: libc::c_ulong = 0x40045565;
-const UI_SET_ABSBIT: libc::c_ulong = 0x40045567;
-const UI_SET_FFBIT: libc::c_ulong = 0x4004556b;
-const UI_BEGIN_FF_UPLOAD: libc::c_ulong = 0xc06855c8;
-const UI_END_FF_UPLOAD: libc::c_ulong = 0x406855c9;
-const UI_BEGIN_FF_ERASE: libc::c_ulong = 0xc00c55ca;
-const UI_END_FF_ERASE: libc::c_ulong = 0x400c55cb;
+const UI_DEV_CREATE: libc::Ioctl = 0x5501 as libc::Ioctl;
+const UI_DEV_DESTROY: libc::Ioctl = 0x5502 as libc::Ioctl;
+const UI_DEV_SETUP: libc::Ioctl = 0x405c5503 as libc::Ioctl;
+const UI_ABS_SETUP: libc::Ioctl = 0x401c5504 as libc::Ioctl;
+const UI_SET_EVBIT: libc::Ioctl = 0x40045564 as libc::Ioctl;
+const UI_SET_KEYBIT: libc::Ioctl = 0x40045565 as libc::Ioctl;
+const UI_SET_ABSBIT: libc::Ioctl = 0x40045567 as libc::Ioctl;
+const UI_SET_FFBIT: libc::Ioctl = 0x4004556b as libc::Ioctl;
+const UI_BEGIN_FF_UPLOAD: libc::Ioctl = 0xc06855c8_u32 as libc::Ioctl;
+const UI_END_FF_UPLOAD: libc::Ioctl = 0x406855c9 as libc::Ioctl;
+const UI_BEGIN_FF_ERASE: libc::Ioctl = 0xc00c55ca_u32 as libc::Ioctl;
+const UI_END_FF_ERASE: libc::Ioctl = 0x400c55cb as libc::Ioctl;
 
 #[repr(C)]
 struct InputId {
@@ -175,7 +175,11 @@ pub fn check_uinput_access() -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        match OpenOptions::new().read(true).write(true).open("/dev/uinput") {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/uinput")
+        {
             Ok(_) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
@@ -212,7 +216,7 @@ impl VirtualGamepad {
                 .open("/dev/uinput")?;
             let fd = file.as_raw_fd();
 
-            let ioctl_int = |req: libc::c_ulong, val: u16| -> io::Result<()> {
+            let ioctl_int = |req: libc::Ioctl, val: u16| -> io::Result<()> {
                 let rc = unsafe { libc::ioctl(fd, req, val as libc::c_int) };
                 if rc < 0 {
                     Err(io::Error::last_os_error())
@@ -264,7 +268,8 @@ impl VirtualGamepad {
             }
 
             let mut name = [0u8; 80];
-            let label_str = format!("LocalCast Virtual Xbox 360 Pad #{}", pad_id + 1);
+            let display_num = pad_id.saturating_add(1);
+            let label_str = format!("LocalCast Virtual Xbox 360 Pad #{}", display_num);
             let label = label_str.as_bytes();
             let copy_len = label.len().min(79);
             name[..copy_len].copy_from_slice(&label[..copy_len]);
@@ -290,7 +295,7 @@ impl VirtualGamepad {
 
             log::info!(
                 "Created Linux /dev/uinput virtual Xbox 360 gamepad #{} (rumble enabled)",
-                pad_id + 1
+                display_num
             );
             Ok(Self {
                 pad_id,
@@ -398,7 +403,8 @@ impl VirtualGamepad {
             loop {
                 match self.file.read(&mut buf[..ev_size]) {
                     Ok(n) if n == ev_size => {
-                        let ev = unsafe { *(buf.as_ptr() as *const InputEvent) };
+                        let ev =
+                            unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const InputEvent) };
                         if ev.type_ == EV_UINPUT && ev.code == UI_FF_UPLOAD {
                             let mut upload = UinputFfUpload {
                                 request_id: ev.value as u32,
@@ -408,10 +414,14 @@ impl VirtualGamepad {
                             };
                             if unsafe { libc::ioctl(fd, UI_BEGIN_FF_UPLOAD, &mut upload) } == 0 {
                                 if upload.effect.type_ == FF_RUMBLE {
-                                    let strong =
-                                        u16::from_ne_bytes([upload.effect.u[0], upload.effect.u[1]]);
-                                    let weak =
-                                        u16::from_ne_bytes([upload.effect.u[2], upload.effect.u[3]]);
+                                    let strong = u16::from_ne_bytes([
+                                        upload.effect.u[0],
+                                        upload.effect.u[1],
+                                    ]);
+                                    let weak = u16::from_ne_bytes([
+                                        upload.effect.u[2],
+                                        upload.effect.u[3],
+                                    ]);
                                     let length_ms = upload.effect.replay.length;
                                     self.effects.insert(
                                         upload.effect.id,
@@ -451,7 +461,7 @@ impl VirtualGamepad {
                                         duration_ms: eff.length_ms,
                                     });
                                 }
-                            } else {
+                            } else if self.effects.contains_key(&effect_id) {
                                 out.push(RumblePacket {
                                     pad_id: self.pad_id,
                                     strong_magnitude: 0,
@@ -479,7 +489,10 @@ impl Drop for VirtualGamepad {
         unsafe {
             let _ = libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY);
         }
-        log::info!("Destroyed virtual Xbox 360 gamepad #{}", self.pad_id + 1);
+        log::info!(
+            "Destroyed virtual Xbox 360 gamepad #{}",
+            self.pad_id.saturating_add(1)
+        );
     }
 }
 
@@ -502,7 +515,10 @@ impl GamepadManager {
     }
 
     pub fn apply_state(&mut self, state: GamepadStatePacket) -> Result<u8, String> {
-        let idx = (state.pad_id as usize).min(MAX_GAMEPADS - 1);
+        let idx = state.pad_id as usize;
+        if idx >= MAX_GAMEPADS {
+            return Ok(self.active_count());
+        }
         if self.pads[idx].is_none() {
             if self.init_failed {
                 return Err("uinput unavailable".to_string());

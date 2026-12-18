@@ -1,6 +1,17 @@
 use std::process::Command;
+use std::time::Duration;
 
 const HYPR_VIRTUAL_NAME: &str = "LocalCast-TV";
+
+/// Removes an orphaned Hyprland headless output left behind by a prior crash/SIGKILL.
+pub fn cleanup_orphaned_virtual_display() {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return;
+    }
+    let _ = Command::new("hyprctl")
+        .args(["output", "remove", HYPR_VIRTUAL_NAME])
+        .status();
+}
 
 /// RAII guard for Wayland virtual displays.
 /// - On Hyprland: creates a headless output at the target 16:9 resolution/FPS via `hyprctl`
@@ -19,6 +30,10 @@ impl VirtualDisplayGuard {
         }
 
         if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            // Remove any stale output left over from a prior crash before creating a fresh one.
+            let _ = Command::new("hyprctl")
+                .args(["output", "remove", HYPR_VIRTUAL_NAME])
+                .status();
             let create_ok = Command::new("hyprctl")
                 .args(["output", "create", "headless", HYPR_VIRTUAL_NAME])
                 .status()
@@ -30,6 +45,8 @@ impl VirtualDisplayGuard {
                 let _ = Command::new("hyprctl")
                     .args(["keyword", "monitor", &mode_rule])
                     .status();
+                // Give xdg-desktop-portal-hyprland a brief moment to register the new output.
+                std::thread::sleep(Duration::from_millis(200));
                 log::info!("Created Hyprland headless virtual display: {}", mode_rule);
                 return Self {
                     hypr_output_created: true,
@@ -49,7 +66,10 @@ impl Drop for VirtualDisplayGuard {
             let _ = Command::new("hyprctl")
                 .args(["output", "remove", HYPR_VIRTUAL_NAME])
                 .status();
-            log::info!("Removed Hyprland headless virtual display {}", HYPR_VIRTUAL_NAME);
+            log::info!(
+                "Removed Hyprland headless virtual display {}",
+                HYPR_VIRTUAL_NAME
+            );
         }
     }
 }

@@ -40,7 +40,7 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
         if (magic != Protocol.UDP_MAGIC) return null
 
         val flags = buf[2]
-        val stride = (buf[3].toInt() and 0xFF).coerceAtLeast(1)
+        val stride = buf[3].toInt() and 0xFF
         val frameId = ((buf[4].toInt() and 0xFF) shl 24) or
             ((buf[5].toInt() and 0xFF) shl 16) or
             ((buf[6].toInt() and 0xFF) shl 8) or
@@ -56,7 +56,15 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
         val fragIdx = ((buf[16].toInt() and 0xFF) shl 8) or (buf[17].toInt() and 0xFF)
         val fragCount = ((buf[18].toInt() and 0xFF) shl 8) or (buf[19].toInt() and 0xFF)
 
-        if (fragCount <= 0 || fragCount > 16384) return null
+        if (frameId == 0 || fragCount <= 0 || fragCount > MAX_FRAG_COUNT || stride !in 1..MAX_STRIDE) {
+            return null
+        }
+        val validIdx = when (flags) {
+            Protocol.UDP_FLAG_DATA -> fragIdx in 0 until fragCount
+            Protocol.UDP_FLAG_PARITY -> fragIdx in 0 until stride
+            else -> false
+        }
+        if (!validIdx) return null
 
         if (lastDeliveredId != 0 && (frameId - lastDeliveredId) <= 0) {
             return null
@@ -80,12 +88,14 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
             rawBodyLen
         }
 
+        if (flags == Protocol.UDP_FLAG_PARITY && bodyLen < 2) return null
+
         var slot = active[frameId]
         if (slot == null) {
             while (active.size >= 6) {
-                val oldestKey = active.keys.firstOrNull() ?: break
+                val anchor = lastDeliveredId
+                val oldestKey = active.keys.minByOrNull { it - anchor } ?: break
                 active.remove(oldestKey)
-                unrecoverableDroppedFrames++
             }
             slot = FrameSlot(frameId, ptsUs, fragCount, stride)
             active[frameId] = slot
@@ -165,28 +175,35 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
         if (slot.receivedData == slot.fragCount) {
             active.remove(frameId)
             val prevDelivered = lastDeliveredId
-            var droppedOlder = 0
             val it = active.entries.iterator()
             while (it.hasNext()) {
                 val entry = it.next()
                 if ((entry.key - frameId) <= 0) {
                     it.remove()
-                    droppedOlder++
                 }
-            }
-            if (droppedOlder > 0) {
-                unrecoverableDroppedFrames += droppedOlder
             }
             lastDeliveredId = frameId
 
-            val hadGap = prevDelivered != 0 && (frameId - prevDelivered) > 1
-            if (hadGap && droppedOlder == 0) {
-                unrecoverableDroppedFrames += ((frameId - prevDelivered) - 1).coerceAtLeast(1)
+            // frame_id 0 is reserved/skipped on wraparound (-1 -> 1 is consecutive)
+            val rawGap = if (prevDelivered == 0) {
+                0
+            } else {
+                var diff = (frameId - prevDelivered) - 1
+                if (prevDelivered == -1 && frameId == 1) diff = 0
+                diff.coerceAtLeast(0)
+            }
+            val hadGap = rawGap > 0
+            if (hadGap) {
+                unrecoverableDroppedFrames += rawGap.toLong()
             }
 
             var totalLen = 0
             for (i in 0 until slot.fragCount) {
                 totalLen += slot.dataLen[i]
+                if (totalLen > Protocol.MAX_FRAME_SIZE) {
+                    unrecoverableDroppedFrames++
+                    return null
+                }
             }
             val assembled = ByteArray(totalLen)
             var pos = 0
@@ -206,5 +223,10 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
         }
 
         return null
+    }
+
+    companion object {
+        const val MAX_STRIDE = 32
+        const val MAX_FRAG_COUNT = (Protocol.MAX_FRAME_SIZE + 1199) / 1200
     }
 }

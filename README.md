@@ -15,14 +15,14 @@
 ## Features
 
 - **100% Local & Offline**: Works over Wi-Fi or Ethernet LAN with zero internet dependency.
-- **LocalSend-Style Auto-Discovery + Version Detection**: Open LocalCast on your Android TV / tablet / phone and it appears automatically in the Linux app for one-click mirroring, custom device naming, and one-click ADB updates when a newer APK is available.
+- **LocalSend-Style Auto-Discovery + Version Detection**: Open LocalCast on your Android TV / tablet / phone and it appears automatically in the Linux app for one-click mirroring, custom device naming, and one-click ADB updates when the TV app version differs from the sender version (pushes your selected local APK).
 - **Modern Wayland + PipeWire + Virtual Display Support**: Uses `xdg-desktop-portal` (`ashpd`) with 1-click **Remember Screen** (`restore_token`) and optional **Virtual Display** (`SourceType::Virtual` on KDE Plasma / GNOME and `hyprctl` headless output on Hyprland).
 - **Hardware-Accelerated Video (AV1 / H.265 10-bit / HDR10 / H.264)**:
   - **Linux Sender**: GPU zero-copy preprocessing (`GLMemory` / `VAMemory`) with automatic hardware encoder selection: **NVIDIA NVENC (`nvav1enc` / `nvh265enc` / `nvh264enc`) → AMD/Intel VA-API (`vaav1enc` / `vah265enc` / `vah264enc`) → CPU (`x264enc`)**, plus **Native** monitor resolution, 10-bit color, **HDR10 (BT.2020 PQ)** passthrough, and **Adaptive Bitrate (ABR)**.
   - **Android Receiver**: Decodes AV1/HEVC/H.264 directly on hardware `MediaCodec` (`KEY_LOW_LATENCY`) straight to a fullscreen `SurfaceView` with adaptive jitter buffering, **Fit / Fill / Stretch** scaling, and an in-stream quick menu (`MENU` key on TV remote or tap on touch screens).
 - **Low-Latency Transport (UDP+FEC & TCP) + Optional LAN Encryption**:
   - Choose between **UDP + burst-resistant interleaved XOR FEC** (recovers up to 4+ consecutive Wi-Fi drops with zero RTT delay) or **TCP**.
-  - Optional **PIN Pairing** and **ChaCha20-Poly1305 AEAD** authenticated encryption for shared Wi-Fi networks.
+  - Optional **PIN Pairing** (zero-plaintext-PIN challenge-response with **X25519** key exchange) and **ChaCha20-Poly1305 AEAD** authenticated encryption for shared Wi-Fi networks.
 - **Smart System Audio (Opus / PCM) + A/V Sync**:
   - Streams 48 kHz stereo **Opus** (10 ms low-latency frames) or uncompressed **PCM** with automatic A/V lip-sync and live `±150 ms` delay fine-tuning on the TV.
   - Supports **Auto-Mute PC Speakers** while casting, **Per-App Audio Isolation** (with live `pactl subscribe` tracking for newly launched streams), and automatic crash recovery for orphaned virtual sinks.
@@ -61,7 +61,7 @@ paru -S localcast-bin
 ### Option B: Build from Source
 
 ```bash
-sudo pacman -S rust gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-plugin-pipewire xdg-desktop-portal android-tools
+sudo pacman -S base-devel pkgconf rust gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-plugin-pipewire gst-plugin-va xdg-desktop-portal libpulse libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader fontconfig freetype2 android-tools
 cd linux-sender
 cargo build --release
 ./target/release/localcast
@@ -72,14 +72,30 @@ cargo build --release
 localcast --minimized              # Start hidden in the system tray
 localcast --cast "Living Room TV"  # Auto-cast by TV name or IP (works via running instance too)
 localcast --stop                   # Stop active cast on running instance
+localcast --quit                   # Quit a running LocalCast instance cleanly
+localcast --network-test <IP>      # Run LAN speed/latency test and print recommended settings
 localcast --test-receiver          # Run local PC receiver simulator (add --no-play for counters only)
+localcast -v, --version            # Print version
+localcast -h, --help               # Print help message
 ```
+
+### Firewall Ports (LAN Only)
+- **UDP `53318`** — Device discovery (broadcast/multicast/probe)
+- **TCP `53320`** — Handshake, control/input, audio, and TCP video
+- **UDP `53321`** — Optional hybrid UDP+FEC video stream
 
 ---
 
 ## 2. Installing the Android Receiver Over the Local Network (ADB)
 
-1. Build the APK (`cd android-tv && gradle assembleRelease` or `gradle assembleDebug`) or download it from GitHub Releases.
+1. Build the APK (`cd android-tv && gradle assembleRelease` or `gradle assembleDebug` — requires **Android 7.0+ / minSdk 24**, **JDK 17**, **Gradle 8.9**, and **Android SDK 36**; no Gradle wrapper is bundled) or download it from GitHub Releases.
+   - For release builds, create `android-tv/keystore.properties` (gitignored) with `storeFile`, `storePassword`, `keyAlias`, and `keyPassword`.
 2. On Android TV, enable **Developer Options → USB / Network Debugging**.
 3. Open **LocalCast** on Linux, click **Scan ADB TVs** (or enter your TV IP), select the APK, and click **Install & Launch on TV**.
 4. *(On Android tablets/phones, simply install the APK directly and use touch gestures: tap for quick controls, double-tap to cycle scaling.)*
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).

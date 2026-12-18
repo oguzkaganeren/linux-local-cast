@@ -19,6 +19,8 @@ pub const UDP_MAX_CHUNK: usize = 1200;
 /// strided interleaving places each lost packet into a *different* parity group,
 /// recovering up to 4 consecutive dropped Wi-Fi packets in <0.1ms with zero RTT!
 pub const UDP_FEC_STRIDE: usize = 4;
+pub const UDP_MAX_STRIDE: usize = 32;
+pub const UDP_MAX_FRAG_COUNT: usize = crate::protocol::MAX_FRAME_SIZE.div_ceil(UDP_MAX_CHUNK);
 
 /// MTU-safe UDP video packetizer with burst-resistant interleaved XOR FEC, optional
 /// per-datagram ChaCha20-Poly1305 AEAD encryption, and smooth frame pacing.
@@ -32,18 +34,33 @@ pub struct UdpFecSender {
 
 impl UdpFecSender {
     pub fn connect(target: SocketAddr, encryption_key: Option<[u8; KEY_LEN]>) -> io::Result<Self> {
-        let socket = UdpSocket::bind(("0.0.0.0", 0))?;
+        let bind_addr: SocketAddr = if target.is_ipv6() {
+            ([0u16; 8], 0).into()
+        } else {
+            ([0, 0, 0, 0], 0).into()
+        };
+        let socket = UdpSocket::bind(bind_addr)?;
         #[cfg(target_os = "linux")]
         unsafe {
             let fd = socket.as_raw_fd();
             let tos: libc::c_int = 0xB8;
-            let _ = libc::setsockopt(
-                fd,
-                libc::IPPROTO_IP,
-                libc::IP_TOS,
-                &tos as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&tos) as libc::socklen_t,
-            );
+            if target.is_ipv6() {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_TCLASS,
+                    &tos as *const _ as *const libc::c_void,
+                    std::mem::size_of_val(&tos) as libc::socklen_t,
+                );
+            } else {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    libc::IP_TOS,
+                    &tos as *const _ as *const libc::c_void,
+                    std::mem::size_of_val(&tos) as libc::socklen_t,
+                );
+            }
             let sndbuf: libc::c_int = 2 * 1024 * 1024;
             let _ = libc::setsockopt(
                 fd,
@@ -169,18 +186,28 @@ pub fn build_interleaved_fec_packets_encrypted(
     encryption_key: Option<&[u8; KEY_LEN]>,
     scratch_pkt: &mut Vec<u8>,
 ) -> io::Result<Vec<Vec<u8>>> {
+    if max_chunk == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "max_chunk must be non-zero",
+        ));
+    }
     let frag_count = payload.len().div_ceil(max_chunk);
-    if frag_count == 0 || frag_count > u16::MAX as usize {
+    if frag_count == 0 || frag_count > UDP_MAX_FRAG_COUNT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Invalid UDP fragment count: {}", frag_count),
         ));
     }
 
+    let max_stride = max_stride.clamp(1, UDP_MAX_STRIDE);
     let stride = if frag_count <= 24 {
-        max_stride.clamp(1, 32).min(frag_count)
+        max_stride.min(frag_count)
     } else {
-        frag_count.div_ceil(6).clamp(max_stride, 32).min(frag_count)
+        frag_count
+            .div_ceil(6)
+            .clamp(max_stride, UDP_MAX_STRIDE)
+            .min(frag_count)
     };
 
     let mut parity_xors: Vec<(u16, Vec<u8>)> = (0..stride).map(|_| (0u16, Vec::new())).collect();
@@ -240,7 +267,8 @@ pub fn build_interleaved_fec_packets_encrypted(
             plain.extend_from_slice(&xor_buf);
             let nonce =
                 StreamCipher::udp_nonce(UDP_FLAG_PARITY, frame_id, g as u16, frag_count as u16);
-            let enc = chacha20_poly1305_encrypt(key, &nonce, &scratch_pkt[..UDP_HEADER_LEN], &plain);
+            let enc =
+                chacha20_poly1305_encrypt(key, &nonce, &scratch_pkt[..UDP_HEADER_LEN], &plain);
             scratch_pkt.extend_from_slice(&enc);
         } else {
             scratch_pkt.extend_from_slice(&xor_len.to_be_bytes());
@@ -286,7 +314,7 @@ impl UdpFecReassembler {
             return None;
         }
         let flags = datagram[2];
-        let stride = (datagram[3] as usize).max(1);
+        let stride = datagram[3] as usize;
         let frame_id = u32::from_be_bytes([datagram[4], datagram[5], datagram[6], datagram[7]]);
         let pts_us = u64::from_be_bytes([
             datagram[8],
@@ -300,8 +328,18 @@ impl UdpFecReassembler {
         ]);
         let frag_idx = u16::from_be_bytes([datagram[16], datagram[17]]) as usize;
         let frag_count = u16::from_be_bytes([datagram[18], datagram[19]]) as usize;
-        if frag_count == 0 {
+        if frame_id == 0
+            || frag_count == 0
+            || frag_count > UDP_MAX_FRAG_COUNT
+            || stride == 0
+            || stride > UDP_MAX_STRIDE
+        {
             return None;
+        }
+        match flags {
+            UDP_FLAG_DATA if frag_idx < frag_count => {}
+            UDP_FLAG_PARITY if frag_idx < stride => {}
+            _ => return None,
         }
 
         if self.last_delivered_id != 0
@@ -325,8 +363,18 @@ impl UdpFecReassembler {
             &datagram[UDP_HEADER_LEN..]
         };
 
+        if flags == UDP_FLAG_PARITY && body.len() < 2 {
+            return None;
+        }
+
         while self.active.len() >= 4 && !self.active.contains_key(&frame_id) {
-            if let Some(&oldest) = self.active.keys().next() {
+            let anchor = self.last_delivered_id;
+            let oldest = self
+                .active
+                .keys()
+                .copied()
+                .min_by_key(|&id| id.wrapping_sub(anchor) as i32);
+            if let Some(oldest) = oldest {
                 self.active.remove(&oldest);
             } else {
                 break;
@@ -416,7 +464,10 @@ impl UdpFecReassembler {
                 .data
                 .iter()
                 .filter_map(|d| d.as_ref().map(|v| v.len()))
-                .sum();
+                .try_fold(0usize, |acc, n| acc.checked_add(n))?;
+            if total_len > crate::protocol::MAX_FRAME_SIZE {
+                return None;
+            }
             let mut out = Vec::with_capacity(total_len);
             for chunk in done.data.into_iter().flatten() {
                 out.extend_from_slice(&chunk);
@@ -435,7 +486,9 @@ mod tests {
 
     #[test]
     fn interleaved_fec_recovers_four_consecutive_wifi_burst_drops() {
-        let original: Vec<u8> = (0..15_123u32).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let original: Vec<u8> = (0..15_123u32)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
         let mut scratch = Vec::new();
         let packets = build_interleaved_fec_packets(
             42,
@@ -460,7 +513,8 @@ mod tests {
             }
         }
 
-        let (fid, pts, recovered) = result.expect("Interleaved FEC must recover 4 consecutive drops");
+        let (fid, pts, recovered) =
+            result.expect("Interleaved FEC must recover 4 consecutive drops");
         assert_eq!(fid, 42);
         assert_eq!(pts, 987_654);
         assert_eq!(recovered, original);

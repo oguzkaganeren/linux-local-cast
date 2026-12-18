@@ -2,7 +2,7 @@
 //! for optional authenticated LAN media encryption between Linux sender and Android TV.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 
 pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
@@ -118,15 +118,304 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     sha256(&outer)
 }
 
-/// Derives a 32-byte session encryption key from pairing PIN (or shared secret),
-/// client nonce, and server nonce using stretched HMAC-SHA256 + HKDF-Expand.
+/// Fills `dest` with cryptographically secure random bytes from the OS CSPRNG.
+pub fn fill_random_bytes(dest: &mut [u8]) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut offset = 0usize;
+        while offset < dest.len() {
+            let rc = unsafe {
+                libc::getrandom(
+                    dest[offset..].as_mut_ptr() as *mut libc::c_void,
+                    dest.len() - offset,
+                    0,
+                )
+            };
+            if rc > 0 {
+                offset += rc as usize;
+            } else if rc == 0 {
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+        if offset == dest.len() {
+            return Ok(());
+        }
+    }
+    let mut f = File::open("/dev/urandom")?;
+    f.read_exact(dest)
+}
+
+pub fn zeroize(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+// --- Constant-time RFC 7748 X25519 (TweetNaCl 16x16-bit signed limbs) ---
+
+type Fe = [i64; 16];
+
+const X25519_BASEPOINT: [u8; 32] = {
+    let mut b = [0u8; 32];
+    b[0] = 9;
+    b
+};
+
+fn fe_car(o: &mut Fe) {
+    for i in 0..16 {
+        o[i] += 1i64 << 16;
+        let c = o[i] >> 16;
+        if i < 15 {
+            o[i + 1] += c - 1;
+        } else {
+            o[0] += (c - 1) * 38;
+        }
+        o[i] -= c << 16;
+    }
+}
+
+fn fe_sel(p: &mut Fe, q: &mut Fe, b: i64) {
+    let c = !(b - 1);
+    for i in 0..16 {
+        let t = c & (p[i] ^ q[i]);
+        p[i] ^= t;
+        q[i] ^= t;
+    }
+}
+
+fn fe_unpack(o: &mut Fe, n: &[u8; 32]) {
+    for i in 0..16 {
+        o[i] = (n[2 * i] as i64) + ((n[2 * i + 1] as i64) << 8);
+    }
+    o[15] &= 0x7fff;
+}
+
+fn fe_pack(o: &mut [u8; 32], n: &Fe) {
+    let mut t = *n;
+    let mut m: Fe = [0; 16];
+    fe_car(&mut t);
+    fe_car(&mut t);
+    fe_car(&mut t);
+    for _ in 0..2 {
+        m[0] = t[0] - 0xffed;
+        for i in 1..15 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+            m[i - 1] &= 0xffff;
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+        let b = (m[15] >> 16) & 1;
+        m[14] &= 0xffff;
+        fe_sel(&mut t, &mut m, 1 - b);
+    }
+    for i in 0..16 {
+        o[2 * i] = (t[i] & 0xff) as u8;
+        o[2 * i + 1] = ((t[i] >> 8) & 0xff) as u8;
+    }
+}
+
+fn fe_add(o: &mut Fe, a: &Fe, b: &Fe) {
+    for i in 0..16 {
+        o[i] = a[i] + b[i];
+    }
+}
+
+fn fe_sub(o: &mut Fe, a: &Fe, b: &Fe) {
+    for i in 0..16 {
+        o[i] = a[i] - b[i];
+    }
+}
+
+fn fe_mul(o: &mut Fe, a: &Fe, b: &Fe) {
+    let mut t = [0i64; 31];
+    for i in 0..16 {
+        for j in 0..16 {
+            t[i + j] += a[i] * b[j];
+        }
+    }
+    for i in 0..15 {
+        t[i] += 38 * t[i + 16];
+    }
+    o.copy_from_slice(&t[..16]);
+    fe_car(o);
+    fe_car(o);
+}
+
+fn fe_sq(o: &mut Fe, a: &Fe) {
+    fe_mul(o, a, a);
+}
+
+fn fe_inv(o: &mut Fe, i: &Fe) {
+    let mut c = *i;
+    for a in (0..=253).rev() {
+        let tmp = c;
+        fe_sq(&mut c, &tmp);
+        if a != 2 && a != 4 {
+            let tmp2 = c;
+            fe_mul(&mut c, &tmp2, i);
+        }
+    }
+    *o = c;
+}
+
+/// Computes X25519 scalar multiplication per RFC 7748.
+/// Returns `None` if the resulting shared secret is the all-zero low-order point.
+pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut z = *scalar;
+    z[31] = (z[31] & 127) | 64;
+    z[0] &= 248;
+
+    let mut x = [0i64; 16];
+    fe_unpack(&mut x, point);
+    let mut a = [0i64; 16];
+    let mut b = x;
+    let mut c = [0i64; 16];
+    let mut d = [0i64; 16];
+    let mut e = [0i64; 16];
+    let mut f = [0i64; 16];
+    let mut _121665 = [0i64; 16];
+    a[0] = 1;
+    d[0] = 1;
+    _121665[0] = 0xdb41;
+    _121665[1] = 1;
+
+    for i in (0..=254).rev() {
+        let r = ((z[i >> 3] >> (i & 7)) & 1) as i64;
+        fe_sel(&mut a, &mut b, r);
+        fe_sel(&mut c, &mut d, r);
+        fe_add(&mut e, &a, &c);
+        let a_prev = a;
+        fe_sub(&mut a, &a_prev, &c);
+        let c_tmp = b;
+        fe_add(&mut c, &c_tmp, &d);
+        let b_tmp = b;
+        fe_sub(&mut b, &b_tmp, &d);
+        let e_tmp = e;
+        fe_sq(&mut d, &e_tmp);
+        let a_tmp = a;
+        fe_sq(&mut f, &a_tmp);
+        let c_in = c;
+        let a_in = a;
+        fe_mul(&mut a, &c_in, &a_in);
+        let e_in = e;
+        let b_in = b;
+        fe_mul(&mut c, &b_in, &e_in);
+        let a_in = a;
+        let c_in = c;
+        fe_add(&mut e, &a_in, &c_in);
+        fe_sub(&mut a, &a_in, &c_in);
+        let a_in = a;
+        fe_sq(&mut b, &a_in);
+        let d_in = d;
+        let f_in = f;
+        fe_sub(&mut c, &d_in, &f_in);
+        let c_in = c;
+        fe_mul(&mut a, &c_in, &_121665);
+        let a_in = a;
+        fe_add(&mut a, &a_in, &d_in);
+        let c_in = c;
+        let a_in = a;
+        fe_mul(&mut c, &c_in, &a_in);
+        fe_mul(&mut a, &d_in, &f_in);
+        let b_in = b;
+        fe_mul(&mut d, &b_in, &x);
+        let e_in = e;
+        fe_sq(&mut b, &e_in);
+        fe_sel(&mut a, &mut b, r);
+        fe_sel(&mut c, &mut d, r);
+    }
+
+    let mut inv = [0i64; 16];
+    fe_inv(&mut inv, &c);
+    let a_in = a;
+    fe_mul(&mut a, &a_in, &inv);
+    let mut out = [0u8; 32];
+    fe_pack(&mut out, &a);
+    zeroize(&mut z);
+
+    let mut acc = 0u8;
+    for &byte in &out {
+        acc |= byte;
+    }
+    if acc == 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+pub fn x25519_keypair() -> io::Result<([u8; 32], [u8; 32])> {
+    let mut sk = [0u8; 32];
+    fill_random_bytes(&mut sk)?;
+    let pk = x25519(&sk, &X25519_BASEPOINT)
+        .ok_or_else(|| io::Error::other("X25519 basepoint multiplication failed"))?;
+    Ok((sk, pk))
+}
+
+/// Computes a transcript-bound HMAC-SHA256 authentication proof without transmitting `secret`.
+pub fn compute_auth_proof(
+    shared: &[u8; 32],
+    client_pk: &[u8; 32],
+    server_pk: &[u8; 32],
+    client_nonce: &[u8],
+    server_nonce: &[u8],
+    secret: &[u8],
+) -> [u8; 32] {
+    let label = b"LocalCast-Auth-v2";
+    let mut msg = Vec::with_capacity(
+        label.len() + 64 + client_nonce.len() + server_nonce.len() + secret.len(),
+    );
+    msg.extend_from_slice(label);
+    msg.extend_from_slice(client_pk);
+    msg.extend_from_slice(server_pk);
+    msg.extend_from_slice(client_nonce);
+    msg.extend_from_slice(server_nonce);
+    msg.extend_from_slice(secret);
+    let proof = hmac_sha256(shared, &msg);
+    zeroize(&mut msg);
+    proof
+}
+
+/// Derives a 32-byte session AEAD key from the X25519 shared secret, optional PIN/pair-token,
+/// and both nonces using HMAC-SHA256 extract + expand.
+pub fn derive_session_key_v2(
+    shared: &[u8; 32],
+    secret: &[u8],
+    client_nonce: &[u8],
+    server_nonce: &[u8],
+) -> [u8; 32] {
+    let label = b"LocalCast-v2-Salt";
+    let mut salt = Vec::with_capacity(label.len() + client_nonce.len() + server_nonce.len());
+    salt.extend_from_slice(label);
+    salt.extend_from_slice(client_nonce);
+    salt.extend_from_slice(server_nonce);
+
+    let mut ikm = Vec::with_capacity(shared.len() + secret.len());
+    ikm.extend_from_slice(shared);
+    ikm.extend_from_slice(secret);
+
+    let mut prk = hmac_sha256(&salt, &ikm);
+    zeroize(&mut ikm);
+    let info = b"LocalCast-AEAD-Key-v2\x01";
+    let key = hmac_sha256(&prk, info);
+    zeroize(&mut prk);
+    key
+}
+
+/// Legacy v1 KDF retained for compatibility with existing test vectors/test-receiver.
+#[allow(dead_code)]
 pub fn derive_session_key(secret: &str, client_nonce: &[u8], server_nonce: &[u8]) -> [u8; 32] {
-    let mut salt = Vec::with_capacity(client_nonce.len() + server_nonce.len() + 16);
+    let mut salt = Vec::with_capacity(client_nonce.len() + server_nonce.len() + 17);
     salt.extend_from_slice(b"LocalCast-v1-Salt");
     salt.extend_from_slice(client_nonce);
     salt.extend_from_slice(server_nonce);
 
-    // 4096-iteration HMAC stretching strengthens short 4-digit PINs against offline brute force
     let mut prk = hmac_sha256(&salt, secret.as_bytes());
     for _ in 0..4096 {
         prk = hmac_sha256(&prk, &salt);
@@ -135,23 +424,15 @@ pub fn derive_session_key(secret: &str, client_nonce: &[u8], server_nonce: &[u8]
     let mut info = Vec::with_capacity(32);
     info.extend_from_slice(b"LocalCast-AEAD-Key-v1");
     info.push(0x01);
-    hmac_sha256(&prk, &info)
+    let key = hmac_sha256(&prk, &info);
+    zeroize(&mut prk);
+    key
 }
 
-pub fn generate_random_nonce_hex() -> String {
+pub fn generate_random_nonce_hex() -> io::Result<String> {
     let mut bytes = [0u8; 16];
-    let filled = File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !filled {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let h = sha256(&t.to_le_bytes());
-        bytes.copy_from_slice(&h[..16]);
-    }
-    encode_hex(&bytes)
+    fill_random_bytes(&mut bytes)?;
+    Ok(encode_hex(&bytes))
 }
 
 pub fn encode_hex(bytes: &[u8]) -> String {
@@ -166,7 +447,7 @@ pub fn encode_hex(bytes: &[u8]) -> String {
 
 pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -216,12 +497,8 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     state[2] = 0x79622d32;
     state[3] = 0x6b206574;
     for i in 0..8 {
-        state[4 + i] = u32::from_le_bytes([
-            key[i * 4],
-            key[i * 4 + 1],
-            key[i * 4 + 2],
-            key[i * 4 + 3],
-        ]);
+        state[4 + i] =
+            u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
     }
     state[12] = counter;
     state[13] = u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]);
@@ -513,13 +790,18 @@ pub fn chacha20_poly1305_decrypt(
     Some(pt)
 }
 
-#[derive(Clone)]
 pub struct StreamCipher {
     key: [u8; KEY_LEN],
     tx_seq: u64,
     rx_seq: u64,
     tx_dir: u8,
     rx_dir: u8,
+}
+
+impl Drop for StreamCipher {
+    fn drop(&mut self) {
+        zeroize(&mut self.key);
+    }
 }
 
 impl StreamCipher {
@@ -558,10 +840,15 @@ impl StreamCipher {
         chacha20_poly1305_encrypt(&self.key, &nonce, header_aad, plaintext)
     }
 
-    pub fn decrypt_tcp_payload(&mut self, header_aad: &[u8; 13], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    pub fn decrypt_tcp_payload(
+        &mut self,
+        header_aad: &[u8; 13],
+        ciphertext: &[u8],
+    ) -> Option<Vec<u8>> {
         let nonce = Self::tcp_nonce(self.rx_dir, self.rx_seq);
+        let pt = chacha20_poly1305_decrypt(&self.key, &nonce, header_aad, ciphertext)?;
         self.rx_seq = self.rx_seq.wrapping_add(1);
-        chacha20_poly1305_decrypt(&self.key, &nonce, header_aad, ciphertext)
+        Some(pt)
     }
 
     pub fn udp_nonce(flags: u8, frame_id: u32, frag_idx: u16, frag_count: u16) -> [u8; NONCE_LEN] {
@@ -580,6 +867,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn x25519_matches_rfc7748_vectors() {
+        // RFC 7748 Section 6.1
+        let alice_sk: [u8; 32] =
+            decode_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let alice_pk = x25519(&alice_sk, &X25519_BASEPOINT).unwrap();
+        assert_eq!(
+            encode_hex(&alice_pk),
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        );
+        let bob_sk: [u8; 32] =
+            decode_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let bob_pk = x25519(&bob_sk, &X25519_BASEPOINT).unwrap();
+        assert_eq!(
+            encode_hex(&bob_pk),
+            "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+        );
+        let shared_a = x25519(&alice_sk, &bob_pk).unwrap();
+        let shared_b = x25519(&bob_sk, &alice_pk).unwrap();
+        assert_eq!(shared_a, shared_b);
+        assert_eq!(
+            encode_hex(&shared_a),
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        );
+        // Reject all-zero low-order point
+        assert!(x25519(&alice_sk, &[0u8; 32]).is_none());
+    }
+
+    #[test]
     fn sha256_matches_nist_vector() {
         let digest = sha256(b"abc");
         assert_eq!(
@@ -591,10 +912,8 @@ mod tests {
     #[test]
     fn chacha20_poly1305_matches_rfc8439_section_2_8_2() {
         // Official RFC 8439 Section 2.8.2 AEAD test vector
-        let key_bytes = decode_hex(
-            "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
-        )
-        .unwrap();
+        let key_bytes =
+            decode_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f").unwrap();
         let mut key = [0u8; 32];
         key.copy_from_slice(&key_bytes);
 

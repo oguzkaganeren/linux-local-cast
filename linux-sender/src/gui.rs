@@ -114,6 +114,9 @@ struct AppState {
 
     // System tray handle (None if D-Bus StatusNotifierItem is unavailable)
     tray: Option<TrayController>,
+    settings_dirty_at: Option<Instant>,
+    window_opening: bool,
+    pending_audio_apps: Arc<Mutex<Option<Vec<String>>>>,
 }
 
 impl AppState {
@@ -130,7 +133,7 @@ impl AppState {
             (saved.client_id, false)
         };
 
-        let app_state = Self {
+        let mut app_state = Self {
             lang: saved.lang,
             discovery: DiscoveryManager::start(),
             last_probe: Instant::now(),
@@ -161,7 +164,7 @@ impl AppState {
             auto_reconnect: saved.auto_reconnect,
             mute_pc_while_casting: saved.mute_pc_while_casting,
             audio_app_filter: saved.audio_app_filter,
-            available_audio_apps: list_audio_apps(),
+            available_audio_apps: Vec::new(),
             gamepad_enabled: saved.gamepad_enabled,
             remote_input_enabled: saved.remote_input_enabled,
             diag_log: saved.diag_log,
@@ -172,14 +175,39 @@ impl AppState {
             adb_apk_path,
             adb_state: Arc::new(Mutex::new(AdbInstallState::default())),
             tray: None,
+            settings_dirty_at: None,
+            window_opening: false,
+            pending_audio_apps: Arc::new(Mutex::new(None)),
         };
         if should_save_id {
             app_state.save_settings();
         }
+        app_state.refresh_audio_apps();
         app_state
     }
 
+    fn mark_settings_dirty(&mut self) {
+        self.settings_dirty_at = Some(Instant::now());
+        if let Ok(mut b) = self.bench_state.lock() {
+            b.applied = false;
+        }
+    }
+
+    fn flush_dirty_settings(&mut self, force: bool) {
+        let should_flush = match self.settings_dirty_at {
+            Some(at) => force || at.elapsed() >= Duration::from_millis(400),
+            None => false,
+        };
+        if should_flush {
+            self.settings_dirty_at = None;
+            self.save_settings();
+        }
+    }
+
     fn save_settings(&self) {
+        if let Ok(mut b) = self.bench_state.lock() {
+            b.applied = false;
+        }
         settings::save(&AppSettings {
             lang: self.lang,
             resolution: self.resolution,
@@ -208,6 +236,7 @@ impl AppState {
             manual_ip: self.manual_ip.clone(),
             adb_tv_ip: self.adb_tv_ip.clone(),
             adb_apk_path: self.adb_apk_path.clone(),
+            pair_tokens: crate::settings::load().pair_tokens,
         });
     }
 
@@ -288,16 +317,61 @@ impl AppState {
         self.active_stream = Some(start_streaming(cfg));
     }
 
+    fn start_cast_manual(&mut self) -> bool {
+        let raw = self.manual_ip.trim();
+        if self.is_streaming() || raw.is_empty() {
+            return false;
+        }
+        let (ip, port) = if let Ok(sa) = raw.parse::<std::net::SocketAddr>() {
+            (sa.ip().to_string(), sa.port())
+        } else if let Ok(addr) = raw.parse::<std::net::IpAddr>() {
+            (addr.to_string(), STREAM_PORT)
+        } else {
+            return false;
+        };
+        let devices = self.discovery.list_devices();
+        if let Some(dev) = devices.iter().find(|d| d.ip == ip) {
+            self.start_cast_to(
+                dev.ip.clone(),
+                dev.stream_port,
+                dev.name.clone(),
+                dev.supports_av1(),
+                dev.supports_hdr10(),
+                dev.supports_h265(),
+                dev.supports_h265_10bit(),
+                dev.supports_opus(),
+            );
+        } else {
+            self.start_cast_to(
+                ip.clone(),
+                port,
+                format!("TV ({})", ip),
+                false,
+                false,
+                false,
+                false,
+                false,
+            );
+        }
+        true
+    }
+
     fn try_cast_by_query(&mut self, query: &str) -> bool {
         let q = query.trim();
-        if q.is_empty() {
+        if q.is_empty() || self.is_streaming() {
             return false;
         }
         let devices = self.discovery.list_devices();
-        if let Some(dev) = devices
+        let q_lower = q.to_lowercase();
+        let matched = devices
             .iter()
-            .find(|d| d.ip == q || d.name.eq_ignore_ascii_case(q) || d.name.to_lowercase().contains(&q.to_lowercase()))
-        {
+            .find(|d| d.ip == q || d.name.eq_ignore_ascii_case(q))
+            .or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| d.name.to_lowercase().contains(&q_lower))
+            });
+        if let Some(dev) = matched {
             self.start_cast_to(
                 dev.ip.clone(),
                 dev.stream_port,
@@ -310,11 +384,26 @@ impl AppState {
             );
             return true;
         }
-        if q.parse::<std::net::Ipv4Addr>().is_ok() {
+        if let Ok(sa) = q.parse::<std::net::SocketAddr>() {
+            let ip = sa.ip().to_string();
             self.start_cast_to(
-                q.to_string(),
+                ip.clone(),
+                sa.port(),
+                format!("TV ({})", ip),
+                false,
+                false,
+                false,
+                false,
+                false,
+            );
+            return true;
+        }
+        if let Ok(addr) = q.parse::<std::net::IpAddr>() {
+            let ip = addr.to_string();
+            self.start_cast_to(
+                ip.clone(),
                 STREAM_PORT,
-                format!("TV ({})", q),
+                format!("TV ({})", ip),
                 false,
                 false,
                 false,
@@ -353,6 +442,7 @@ impl AppState {
         self.transport = TransportChoice::Tcp;
         self.codec = CodecChoice::Auto;
         self.color_10bit = true;
+        self.hdr10 = false;
         self.adaptive_bitrate = true;
         self.save_settings();
     }
@@ -498,6 +588,16 @@ impl AppState {
         }
     }
 
+    fn shutdown_and_cleanup(&mut self) {
+        self.flush_dirty_settings(true);
+        if let Some(ref s) = self.active_stream {
+            s.stop_and_wait(Duration::from_secs(2));
+        }
+        if let Some(ref tray) = self.tray {
+            tray.shutdown();
+        }
+    }
+
     fn set_resolution(&mut self, preset: ResolutionPreset) {
         if self.is_streaming() {
             return;
@@ -610,8 +710,9 @@ impl AppState {
 
     fn toggle_autostart(&mut self) {
         let next = !self.autostart_enabled;
-        if set_autostart_enabled(next).is_ok() {
-            self.autostart_enabled = next;
+        match set_autostart_enabled(next) {
+            Ok(()) => self.autostart_enabled = next,
+            Err(e) => log::warn!("Failed to update autostart setting ({}): {}", next, e),
         }
     }
 
@@ -659,7 +760,13 @@ impl AppState {
     }
 
     fn refresh_audio_apps(&mut self) {
-        self.available_audio_apps = list_audio_apps();
+        let slot = self.pending_audio_apps.clone();
+        std::thread::spawn(move || {
+            let apps = list_audio_apps();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(apps);
+            }
+        });
     }
 
     fn toggle_gamepad(&mut self) {
@@ -832,6 +939,7 @@ impl LocalCastView {
         });
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe(&state, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe_in(
             &manual_ip_input,
             window,
@@ -841,25 +949,14 @@ impl LocalCastView {
                     this.state.update(cx, |s, cx| {
                         if s.manual_ip != val {
                             s.manual_ip = val;
-                            s.save_settings();
+                            s.mark_settings_dirty();
                             cx.notify();
                         }
                     });
                 }
                 InputEvent::PressEnter { .. } => {
                     this.state.update(cx, |s, cx| {
-                        let ip = s.manual_ip.trim().to_string();
-                        if !s.is_streaming() && !ip.is_empty() {
-                            s.start_cast_to(
-                                ip.clone(),
-                                STREAM_PORT,
-                                format!("TV ({})", ip),
-                                false,
-                                false,
-                                false,
-                                false,
-                                false,
-                            );
+                        if s.start_cast_manual() {
                             cx.notify();
                         }
                     });
@@ -891,7 +988,7 @@ impl LocalCastView {
                     this.state.update(cx, |s, cx| {
                         if s.adb_tv_ip != val {
                             s.adb_tv_ip = val;
-                            s.save_settings();
+                            s.mark_settings_dirty();
                             cx.notify();
                         }
                     });
@@ -907,7 +1004,7 @@ impl LocalCastView {
                     this.state.update(cx, |s, cx| {
                         if s.adb_apk_path != val {
                             s.adb_apk_path = val;
-                            s.save_settings();
+                            s.mark_settings_dirty();
                             cx.notify();
                         }
                     });
@@ -915,19 +1012,53 @@ impl LocalCastView {
             },
         ));
 
-        // Periodic UI refresh timer while the window is open
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
-            let ok = this
-                .update(cx, |view, cx| {
-                    view.spinner_tick = view.spinner_tick.wrapping_add(1);
-                    cx.notify();
-                })
-                .is_ok();
-            if !ok {
-                break;
+        // Periodic UI refresh timer while the window is open: only notifies during active
+        // streaming/scanning/benchmarking or when the discovered TV list changes (idle uses cx.observe).
+        cx.spawn(async move |this, cx| {
+            let mut last_dev_sig: usize = usize::MAX;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(160))
+                    .await;
+                let ok = this
+                    .update(cx, |view, cx| {
+                        let s = view.state.read(cx);
+                        let is_streaming = s.is_streaming();
+                        let tv_scan = s.tv_scan_until.is_some_and(|u| Instant::now() < u);
+                        let adb_busy = s
+                            .adb_state
+                            .lock()
+                            .map(|a| a.scanning || a.in_progress)
+                            .unwrap_or(false)
+                            || s.adb_scan_until.is_some_and(|u| Instant::now() < u);
+                        let bench_busy = s.bench_state.lock().map(|b| b.running).unwrap_or(false);
+                        let devs = s.discovery.list_devices();
+                        let dev_sig = devs.len().wrapping_mul(31)
+                            ^ devs
+                                .iter()
+                                .map(|d| d.ip.len() + d.name.len())
+                                .sum::<usize>();
+                        let has_pending_audio = s
+                            .pending_audio_apps
+                            .lock()
+                            .map(|g| g.is_some())
+                            .unwrap_or(false);
+                        if is_streaming
+                            || tv_scan
+                            || adb_busy
+                            || bench_busy
+                            || has_pending_audio
+                            || dev_sig != last_dev_sig
+                        {
+                            last_dev_sig = dev_sig;
+                            view.spinner_tick = view.spinner_tick.wrapping_add(1);
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
             }
         })
         .detach();
@@ -1074,15 +1205,21 @@ impl Render for LocalCastView {
             active_stream_snap,
         ) = {
             let s = self.state.read(cx);
-            let adb_snap = s.adb_state.lock().map(|st| st.clone()).unwrap_or_default();
+            let adb_snap = s
+                .adb_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let bench_snap = s
                 .bench_state
                 .lock()
-                .map(|st| st.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let tv_scanning = s.tv_scan_until.map(|u| Instant::now() < u).unwrap_or(false);
             let adb_scanning = adb_snap.scanning
-                || s.adb_scan_until.map(|u| Instant::now() < u).unwrap_or(false);
+                || s.adb_scan_until
+                    .map(|u| Instant::now() < u)
+                    .unwrap_or(false);
             let active_stream_snap = s
                 .active_stream
                 .as_ref()
@@ -1157,17 +1294,13 @@ impl Render for LocalCastView {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .size(px(10.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(if is_streaming {
-                                0x22C55E
-                            } else {
-                                ACCENT_TEAL_LIGHT
-                            })),
-                    )
+                    .child(div().size(px(10.0)).flex_shrink_0().rounded_full().bg(rgb(
+                        if is_streaming {
+                            0x22C55E
+                        } else {
+                            ACCENT_TEAL_LIGHT
+                        },
+                    )))
                     .child(
                         div()
                             .text_lg()
@@ -1245,7 +1378,9 @@ impl Render for LocalCastView {
                                         this.update_input_placeholders(new_lang, window, cx);
                                     }))
                                     .children(
-                                        Language::all().into_iter().map(|l| Tab::new().label(l.code())),
+                                        Language::all()
+                                            .into_iter()
+                                            .map(|l| Tab::new().label(l.code())),
                                     ),
                             ),
                     )
@@ -1254,7 +1389,11 @@ impl Render for LocalCastView {
                             .small()
                             .outline()
                             .loading(tv_scanning)
-                            .label(if tv_scanning { t.scanning_tvs } else { t.scan_tvs })
+                            .label(if tv_scanning {
+                                t.scanning_tvs
+                            } else {
+                                t.scan_tvs
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.update(cx, |s, cx| {
                                     s.trigger_tv_scan();
@@ -1290,7 +1429,10 @@ impl Render for LocalCastView {
             );
             if running && stats.video_frames > 0 {
                 let abr_suffix = if stats.abr_throttled {
-                    format!(" (ABR {:.1}M)", stats.effective_bitrate_kbps as f64 / 1000.0)
+                    format!(
+                        " (ABR {:.1}M)",
+                        stats.effective_bitrate_kbps as f64 / 1000.0
+                    )
                 } else {
                     String::new()
                 };
@@ -1370,7 +1512,12 @@ impl Render for LocalCastView {
                 );
             }
             if let Some(ref warn) = stats.uinput_warning {
-                info = info.child(div().text_xs().text_color(rgb(0xFACC15)).child(warn.clone()));
+                info = info.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xFACC15))
+                        .child(warn.clone()),
+                );
             }
             if let Some(ref err) = stats.last_error {
                 info = info.child(
@@ -1422,7 +1569,11 @@ impl Render for LocalCastView {
         let any_tv_needs_pin = devices.iter().any(|d| d.pin_required)
             || encrypt
             || !pin_code.trim().is_empty()
-            || last_error_is_pin;
+            || last_error_is_pin
+            || bench_snap
+                .error
+                .as_deref()
+                .is_some_and(|e| e.to_lowercase().contains("pin"));
         let local_ver = env!("CARGO_PKG_VERSION");
         let mut tv_list_container = v_flex().gap_2();
         if devices.is_empty() {
@@ -1504,6 +1655,7 @@ impl Render for LocalCastView {
                         Button::new(("tv-upd", idx))
                             .small()
                             .warning()
+                            .disabled(adb_snap.in_progress)
                             .label(t.update_tv)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let ip_upd = ip_upd.clone();
@@ -1532,11 +1684,15 @@ impl Render for LocalCastView {
                             .small()
                             .outline()
                             .disabled(is_streaming || bench_snap.running)
-                            .label(if bench_snap.running {
-                                t.lan_testing
-                            } else {
-                                t.lan_test
-                            })
+                            .label(
+                                if bench_snap.running
+                                    && bench_snap.target_label.as_deref() == Some(dev.name.as_str())
+                                {
+                                    t.lan_testing
+                                } else {
+                                    t.lan_test
+                                },
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let ip_b = ip_bench.clone();
                                 let name_b = name_bench.clone();
@@ -1610,176 +1766,173 @@ impl Render for LocalCastView {
         }
 
         // LAN Benchmark Card
-        let bench_card = if bench_snap.running
-            || bench_snap.result.is_some()
-            || bench_snap.error.is_some()
-        {
-            let border_col = if bench_snap.error.is_some() {
-                0x991B1B
-            } else if let Some(ref res) = bench_snap.result {
-                match res.quality {
-                    NetworkQuality::Excellent => 0x10B981,
-                    NetworkQuality::Good => ACCENT_TEAL,
-                    NetworkQuality::Fair => 0xCA8A04,
-                    NetworkQuality::Weak => 0xDC2626,
-                }
-            } else {
-                ACCENT_TEAL
-            };
-
-            let mut card = v_flex()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .p_4()
-                .rounded_lg()
-                .bg(rgb(BG_CARD))
-                .border_1()
-                .border_color(rgb(border_col))
-                .gap_3();
-
-            if bench_snap.running {
-                let phase_lbl = bench_snap
-                    .phase
-                    .map(|p| p.localize(lang))
-                    .unwrap_or(t.lan_testing);
-                let target_hdr = bench_snap
-                    .target_label
-                    .clone()
-                    .unwrap_or_else(|| t.lan_test.to_string());
-                card = card
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(format!("{} — {}", t.lan_test, target_hdr)),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(rgb(ACCENT_TEAL_LIGHT))
-                            .child(format!("{} {}", spinner, phase_lbl)),
-                    );
-            } else if let Some(ref res) = bench_snap.result {
-                let rec = res.recommendation;
-                let applied = bench_snap.applied;
-                let retest_ip = res.target_ip.clone();
-                let retest_port = res.target_port;
-                let retest_name = res.target_name.clone();
-                let retest_caps = res.target_caps;
-                let (q_bg, q_border, q_text) = match res.quality {
-                    NetworkQuality::Excellent => (0x064E3B, 0x10B981, 0x6EE7B7),
-                    NetworkQuality::Good => (0x0E2F2C, ACCENT_TEAL, ACCENT_TEAL_LIGHT),
-                    NetworkQuality::Fair => (0x422006, 0xCA8A04, 0xFDE047),
-                    NetworkQuality::Weak => (0x331618, 0x991B1B, 0xFCA5A5),
-                };
-                let tr_lbl = match rec.transport {
-                    TransportChoice::Udp => "UDP+FEC",
-                    TransportChoice::Tcp => "TCP",
-                };
-                let mode_lbl = match rec.mode {
-                    StreamMode::Game => t.mode_game,
-                    StreamMode::Smooth => t.mode_smooth,
-                };
-                let codec_lbl = match rec.codec {
-                    CodecChoice::Auto => t.codec_auto,
-                    CodecChoice::Av1 => "AV1",
-                    CodecChoice::H265 => "H.265",
-                    CodecChoice::H264 => "H.264",
-                };
-                let audio_lbl = match rec.audio_codec {
-                    AudioCodecChoice::Auto => t.codec_auto,
-                    AudioCodecChoice::Opus => "Opus",
-                    AudioCodecChoice::Pcm => "PCM",
-                };
-                let mut rec_chips: Vec<String> = vec![
-                    format!("{} @ {} FPS", rec.resolution.short_label(), rec.fps),
-                    format!("{} Mbps", rec.bitrate_mbps),
-                    tr_lbl.to_string(),
-                    mode_lbl.to_string(),
-                    format!("{}: {}", t.codec, codec_lbl),
-                    format!("{}: {}", t.tab_audio, audio_lbl),
-                ];
-                if rec.adaptive_bitrate {
-                    rec_chips.push("ABR".to_string());
-                }
-                if rec.color_10bit {
-                    rec_chips.push("10-bit".to_string());
-                }
-
-                let mut apply_btn = Button::new("bench-apply")
-                    .small()
-                    .disabled(is_streaming)
-                    .label(if applied {
-                        t.recommendation_applied
-                    } else {
-                        t.apply_recommendation
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.update(cx, |s, cx| {
-                            s.apply_benchmark_recommendation(rec);
-                            cx.notify();
-                        });
-                    }));
-                apply_btn = if applied {
-                    apply_btn.success()
+        let bench_card =
+            if bench_snap.running || bench_snap.result.is_some() || bench_snap.error.is_some() {
+                let border_col = if bench_snap.error.is_some() {
+                    0x991B1B
+                } else if let Some(ref res) = bench_snap.result {
+                    match res.quality {
+                        NetworkQuality::Excellent => 0x10B981,
+                        NetworkQuality::Good => ACCENT_TEAL,
+                        NetworkQuality::Fair => 0xCA8A04,
+                        NetworkQuality::Weak => 0xDC2626,
+                    }
                 } else {
-                    apply_btn.primary()
+                    ACCENT_TEAL
                 };
 
-                card = card
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(rgb(q_bg))
-                                    .border_1()
-                                    .border_color(rgb(q_border))
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(q_text))
-                                    .child(res.quality.localize(lang)),
-                            )
-                            .child(
-                                Button::new("bench-dismiss")
-                                    .xsmall()
-                                    .outline()
-                                    .label(t.dismiss)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.update(cx, |s, cx| {
-                                            s.clear_benchmark_state();
-                                            cx.notify();
-                                        });
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(format!("{}  •  {}", res.target_name, res.target_ip)),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(
+                let mut card = v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(BG_CARD))
+                    .border_1()
+                    .border_color(rgb(border_col))
+                    .gap_3();
+
+                if bench_snap.running {
+                    let phase_lbl = bench_snap
+                        .phase
+                        .map(|p| p.localize(lang))
+                        .unwrap_or(t.lan_testing);
+                    let target_hdr = bench_snap
+                        .target_label
+                        .clone()
+                        .unwrap_or_else(|| t.lan_test.to_string());
+                    card = card
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .child(format!("{} — {}", t.lan_test, target_hdr)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_color(rgb(ACCENT_TEAL_LIGHT))
+                                .child(format!("{} {}", spinner, phase_lbl)),
+                        );
+                } else if let Some(ref res) = bench_snap.result {
+                    let rec = res.recommendation;
+                    let applied = bench_snap.applied;
+                    let retest_ip = res.target_ip.clone();
+                    let retest_port = res.target_port;
+                    let retest_name = res.target_name.clone();
+                    let retest_caps = res.target_caps;
+                    let (q_bg, q_border, q_text) = match res.quality {
+                        NetworkQuality::Excellent => (0x064E3B, 0x10B981, 0x6EE7B7),
+                        NetworkQuality::Good => (0x0E2F2C, ACCENT_TEAL, ACCENT_TEAL_LIGHT),
+                        NetworkQuality::Fair => (0x422006, 0xCA8A04, 0xFDE047),
+                        NetworkQuality::Weak => (0x331618, 0x991B1B, 0xFCA5A5),
+                    };
+                    let tr_lbl = match rec.transport {
+                        TransportChoice::Udp => "UDP+FEC",
+                        TransportChoice::Tcp => "TCP",
+                    };
+                    let mode_lbl = match rec.mode {
+                        StreamMode::Game => t.mode_game,
+                        StreamMode::Smooth => t.mode_smooth,
+                    };
+                    let codec_lbl = match rec.codec {
+                        CodecChoice::Auto => t.codec_auto,
+                        CodecChoice::Av1 => "AV1",
+                        CodecChoice::H265 => "H.265",
+                        CodecChoice::H264 => "H.264",
+                    };
+                    let audio_lbl = match rec.audio_codec {
+                        AudioCodecChoice::Auto => t.codec_auto,
+                        AudioCodecChoice::Opus => "Opus",
+                        AudioCodecChoice::Pcm => "PCM",
+                    };
+                    let mut rec_chips: Vec<String> = vec![
+                        format!("{} @ {} FPS", rec.resolution.short_label(), rec.fps),
+                        format!("{} Mbps", rec.bitrate_mbps),
+                        tr_lbl.to_string(),
+                        mode_lbl.to_string(),
+                        format!("{}: {}", t.codec, codec_lbl),
+                        format!("{}: {}", t.tab_audio, audio_lbl),
+                    ];
+                    if rec.adaptive_bitrate {
+                        rec_chips.push("ABR".to_string());
+                    }
+                    if rec.color_10bit {
+                        rec_chips.push("10-bit".to_string());
+                    }
+
+                    let mut apply_btn = Button::new("bench-apply")
+                        .small()
+                        .disabled(is_streaming)
+                        .label(if applied {
+                            t.recommendation_applied
+                        } else {
+                            t.apply_recommendation
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.apply_benchmark_recommendation(rec);
+                                cx.notify();
+                            });
+                        }));
+                    apply_btn = if applied {
+                        apply_btn.success()
+                    } else {
+                        apply_btn.primary()
+                    };
+
+                    card = card
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(rgb(q_bg))
+                                        .border_1()
+                                        .border_color(rgb(q_border))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(q_text))
+                                        .child(res.quality.localize(lang)),
+                                )
+                                .child(
+                                    Button::new("bench-dismiss")
+                                        .xsmall()
+                                        .outline()
+                                        .label(t.dismiss)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.clear_benchmark_state();
+                                                cx.notify();
+                                            });
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .child(format!("{}  •  {}", res.target_name, res.target_ip)),
+                        )
+                        .child(
+                            h_flex().w_full().flex_wrap().gap_2().children(
                                 [
-                                    (t.metric_bandwidth, format!("{:.0} Mbps", res.throughput_mbps)),
+                                    (
+                                        t.metric_bandwidth,
+                                        format!("{:.0} Mbps", res.throughput_mbps),
+                                    ),
                                     (
                                         t.metric_latency,
                                         format!("{:.1} / {:.1} ms", res.rtt_ms, res.rtt_p95_ms),
@@ -1807,113 +1960,125 @@ impl Render for LocalCastView {
                                         )
                                 }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(res.reason.localize(lang)),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(BG_APP))
-                            .border_1()
-                            .border_color(rgb(BORDER_SUBTLE))
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ACCENT_TEAL_LIGHT))
-                                    .child(t.recommended_settings),
-                            )
-                            .child(h_flex().w_full().flex_wrap().gap_1().children(
-                                rec_chips.into_iter().map(|chip| {
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(res.reason.localize(lang)),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p_2()
+                                .rounded_md()
+                                .bg(rgb(BG_APP))
+                                .border_1()
+                                .border_color(rgb(BORDER_SUBTLE))
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ACCENT_TEAL_LIGHT))
+                                        .child(t.recommended_settings),
+                                )
+                                .child(h_flex().w_full().flex_wrap().gap_1().children(
+                                    rec_chips.into_iter().map(|chip| {
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(rgb(BG_ELEVATED))
+                                            .border_1()
+                                            .border_color(rgb(BORDER_SUBTLE))
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(chip)
+                                    }),
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(apply_btn)
+                                .child(
+                                    Button::new("bench-retest")
+                                        .small()
+                                        .outline()
+                                        .disabled(is_streaming)
+                                        .label(t.retest)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let ip = retest_ip.clone();
+                                            let name = retest_name.clone();
+                                            this.state.update(cx, |s, cx| {
+                                                s.start_network_test_for(
+                                                    ip,
+                                                    retest_port,
+                                                    name,
+                                                    retest_caps,
+                                                );
+                                                cx.notify();
+                                            });
+                                        })),
+                                ),
+                        );
+                } else if let Some(ref err) = bench_snap.error {
+                    card = card
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
                                     div()
                                         .flex_shrink_0()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(BG_ELEVATED))
-                                        .border_1()
-                                        .border_color(rgb(BORDER_SUBTLE))
                                         .text_xs()
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .child(chip)
-                                }),
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(apply_btn)
-                            .child(
-                                Button::new("bench-retest")
-                                    .small()
-                                    .outline()
-                                    .disabled(is_streaming)
-                                    .label(t.retest)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let ip = retest_ip.clone();
-                                        let name = retest_name.clone();
-                                        this.state.update(cx, |s, cx| {
-                                            s.start_network_test_for(
-                                                ip,
-                                                retest_port,
-                                                name,
-                                                retest_caps,
-                                            );
-                                            cx.notify();
-                                        });
-                                    })),
-                            ),
-                    );
-            } else if let Some(ref err) = bench_snap.error {
-                card = card
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xFCA5A5))
-                                    .child(t.lan_test),
-                            )
-                            .child(
-                                Button::new("bench-err-dismiss")
-                                    .xsmall()
-                                    .outline()
-                                    .label(t.dismiss)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.update(cx, |s, cx| {
-                                            s.clear_benchmark_state();
-                                            cx.notify();
-                                        });
-                                    })),
-                            ),
-                    )
-                    .child(div().w_full().text_xs().text_color(rgb(0xFCA5A5)).child(err.clone()));
-            }
-            Some(card)
-        } else {
-            None
-        };
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xFCA5A5))
+                                        .child(t.lan_test),
+                                )
+                                .child(
+                                    Button::new("bench-err-dismiss")
+                                        .xsmall()
+                                        .outline()
+                                        .label(t.dismiss)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.clear_benchmark_state();
+                                                cx.notify();
+                                            });
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_color(rgb(0xFCA5A5))
+                                .child(err.clone()),
+                        );
+                }
+                Some(card)
+            } else {
+                None
+            };
 
         // Manual IP Card
-        let can_manual_cast = !is_streaming && !manual_ip.trim().is_empty();
-        let can_manual_test = !is_streaming && !bench_snap.running && !manual_ip.trim().is_empty();
+        let manual_valid = {
+            let trimmed = manual_ip.trim();
+            !trimmed.is_empty()
+                && (trimmed.parse::<std::net::IpAddr>().is_ok()
+                    || trimmed.parse::<std::net::SocketAddr>().is_ok())
+        };
+        let can_manual_cast = !is_streaming && manual_valid;
+        let can_manual_test = !is_streaming && !bench_snap.running && manual_valid;
         let manual_card = v_flex()
             .w_full()
             .min_w_0()
@@ -1963,18 +2128,7 @@ impl Render for LocalCastView {
                             .label(t.connect_and_cast)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.update(cx, |s, cx| {
-                                    let ip = s.manual_ip.trim().to_string();
-                                    if !ip.is_empty() {
-                                        s.start_cast_to(
-                                            ip.clone(),
-                                            STREAM_PORT,
-                                            format!("TV ({})", ip),
-                                            false,
-                                            false,
-                                            false,
-                                            false,
-                                            false,
-                                        );
+                                    if s.start_cast_manual() {
                                         cx.notify();
                                     }
                                 });
@@ -2004,45 +2158,46 @@ impl Render for LocalCastView {
         });
 
         // Quick Presets Card
-        let make_preset = |title: &'static str,
-                           sub: &'static str,
-                           on_press: Box<dyn Fn(&mut AppState) + 'static>| {
-            v_flex()
-                .flex_1()
-                .min_w(px(120.0))
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(rgb(BG_ELEVATED))
-                .border_1()
-                .border_color(rgb(BORDER_SUBTLE))
-                .gap_1()
-                .when(!is_streaming, |el| {
-                    el.cursor_pointer()
-                        .hover(|s| s.border_color(rgb(ACCENT_TEAL)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    on_press(s);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                })
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(if is_streaming {
-                            TEXT_DIM
-                        } else {
-                            ACCENT_TEAL_LIGHT
-                        }))
-                        .child(title),
-                )
-                .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(sub))
-        };
+        let make_preset =
+            |title: &'static str,
+             sub: &'static str,
+             on_press: Box<dyn Fn(&mut AppState) + 'static>| {
+                v_flex()
+                    .flex_1()
+                    .min_w(px(120.0))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(BG_ELEVATED))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .gap_1()
+                    .when(!is_streaming, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.border_color(rgb(ACCENT_TEAL)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        on_press(s);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(if is_streaming {
+                                TEXT_DIM
+                            } else {
+                                ACCENT_TEAL_LIGHT
+                            }))
+                            .child(title),
+                    )
+                    .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(sub))
+            };
 
         let presets_card = v_flex()
             .w_full()
@@ -2149,56 +2304,74 @@ impl Render for LocalCastView {
                                 .flex_1()
                                 .min_w(px(210.0))
                                 .gap_1()
-                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.stream_mode))
-                                .child(h_flex().flex_wrap().gap_1().children(
-                                    [
-                                        ("mode-game", StreamMode::Game, t.mode_game),
-                                        ("mode-smooth", StreamMode::Smooth, t.mode_smooth),
-                                    ]
-                                    .into_iter()
-                                    .map(|(id, m, lbl)| {
-                                        Self::pill_button(
-                                            id,
-                                            lbl,
-                                            mode == m,
-                                            is_streaming,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.state.update(cx, |s, cx| {
-                                                    s.set_mode(m);
-                                                    cx.notify();
-                                                });
-                                            }),
-                                        )
-                                    }),
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child(t.stream_mode),
+                                )
+                                .child(
+                                    h_flex().flex_wrap().gap_1().children(
+                                        [
+                                            ("mode-game", StreamMode::Game, t.mode_game),
+                                            ("mode-smooth", StreamMode::Smooth, t.mode_smooth),
+                                        ]
+                                        .into_iter()
+                                        .map(
+                                            |(id, m, lbl)| {
+                                                Self::pill_button(
+                                                    id,
+                                                    lbl,
+                                                    mode == m,
+                                                    is_streaming,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_mode(m);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                ),
                         )
                         .child(
                             v_flex()
                                 .flex_1()
                                 .min_w(px(180.0))
                                 .gap_1()
-                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.transport))
-                                .child(h_flex().flex_wrap().gap_1().children(
-                                    [
-                                        ("tr-udp", TransportChoice::Udp, t.transport_udp),
-                                        ("tr-tcp", TransportChoice::Tcp, t.transport_tcp),
-                                    ]
-                                    .into_iter()
-                                    .map(|(id, tr, lbl)| {
-                                        Self::pill_button(
-                                            id,
-                                            lbl,
-                                            transport == tr,
-                                            is_streaming,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.state.update(cx, |s, cx| {
-                                                    s.set_transport(tr);
-                                                    cx.notify();
-                                                });
-                                            }),
-                                        )
-                                    }),
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child(t.transport),
+                                )
+                                .child(
+                                    h_flex().flex_wrap().gap_1().children(
+                                        [
+                                            ("tr-udp", TransportChoice::Udp, t.transport_udp),
+                                            ("tr-tcp", TransportChoice::Tcp, t.transport_tcp),
+                                        ]
+                                        .into_iter()
+                                        .map(
+                                            |(id, tr, lbl)| {
+                                                Self::pill_button(
+                                                    id,
+                                                    lbl,
+                                                    transport == tr,
+                                                    is_streaming,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_transport(tr);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                ),
                         ),
                 )
                 .child(
@@ -2210,54 +2383,76 @@ impl Render for LocalCastView {
                                 .flex_1()
                                 .min_w(px(230.0))
                                 .gap_1()
-                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.resolution))
-                                .child(h_flex().flex_wrap().gap_1().children(
-                                    [
-                                        ("res-native", ResolutionPreset::Native),
-                                        ("res-720", ResolutionPreset::Hd720),
-                                        ("res-1080", ResolutionPreset::Fhd1080),
-                                        ("res-1440", ResolutionPreset::Qhd1440),
-                                        ("res-4k", ResolutionPreset::Uhd4k),
-                                    ]
-                                    .into_iter()
-                                    .map(|(id, preset)| {
-                                        Self::pill_button(
-                                            id,
-                                            preset.short_label(),
-                                            resolution == preset,
-                                            is_streaming,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.state.update(cx, |s, cx| {
-                                                    s.set_resolution(preset);
-                                                    cx.notify();
-                                                });
-                                            }),
-                                        )
-                                    }),
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child(t.resolution),
+                                )
+                                .child(
+                                    h_flex().flex_wrap().gap_1().children(
+                                        [
+                                            ("res-native", ResolutionPreset::Native),
+                                            ("res-720", ResolutionPreset::Hd720),
+                                            ("res-1080", ResolutionPreset::Fhd1080),
+                                            ("res-1440", ResolutionPreset::Qhd1440),
+                                            ("res-4k", ResolutionPreset::Uhd4k),
+                                        ]
+                                        .into_iter()
+                                        .map(
+                                            |(id, preset)| {
+                                                Self::pill_button(
+                                                    id,
+                                                    preset.short_label(),
+                                                    resolution == preset,
+                                                    is_streaming,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_resolution(preset);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                ),
                         )
                         .child(
                             v_flex()
                                 .gap_1()
-                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.framerate))
-                                .child(h_flex().gap_1().children(
-                                    [("fps-30", 30u32, "30"), ("fps-60", 60, "60"), ("fps-120", 120, "120")]
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child(t.framerate),
+                                )
+                                .child(
+                                    h_flex().gap_1().children(
+                                        [
+                                            ("fps-30", 30u32, "30"),
+                                            ("fps-60", 60, "60"),
+                                            ("fps-120", 120, "120"),
+                                        ]
                                         .into_iter()
-                                        .map(|(id, fps_val, lbl)| {
-                                            Self::pill_button(
-                                                id,
-                                                lbl,
-                                                fps == fps_val,
-                                                is_streaming,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.state.update(cx, |s, cx| {
-                                                        s.set_fps(fps_val);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            )
-                                        }),
-                                )),
+                                        .map(
+                                            |(id, fps_val, lbl)| {
+                                                Self::pill_button(
+                                                    id,
+                                                    lbl,
+                                                    fps == fps_val,
+                                                    is_streaming,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_fps(fps_val);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                ),
                         ),
                 )
                 .child(
@@ -2270,30 +2465,34 @@ impl Render for LocalCastView {
                                 .min_w(px(210.0))
                                 .gap_1()
                                 .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.bitrate))
-                                .child(h_flex().flex_wrap().gap_1().children(
-                                    [
-                                        ("br-6", 6u32, "6M"),
-                                        ("br-12", 12, "12M"),
-                                        ("br-18", 18, "18M"),
-                                        ("br-25", 25, "25M"),
-                                        ("br-40", 40, "40M"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(id, mbps, lbl)| {
-                                        Self::pill_button(
-                                            id,
-                                            lbl,
-                                            bitrate_mbps == mbps,
-                                            false,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.state.update(cx, |s, cx| {
-                                                    s.set_bitrate_mbps(mbps);
-                                                    cx.notify();
-                                                });
-                                            }),
-                                        )
-                                    }),
-                                )),
+                                .child(
+                                    h_flex().flex_wrap().gap_1().children(
+                                        [
+                                            ("br-6", 6u32, "6M"),
+                                            ("br-12", 12, "12M"),
+                                            ("br-18", 18, "18M"),
+                                            ("br-25", 25, "25M"),
+                                            ("br-40", 40, "40M"),
+                                        ]
+                                        .into_iter()
+                                        .map(
+                                            |(id, mbps, lbl)| {
+                                                Self::pill_button(
+                                                    id,
+                                                    lbl,
+                                                    bitrate_mbps == mbps,
+                                                    false,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_bitrate_mbps(mbps);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                ),
                         )
                         .child(
                             v_flex()
@@ -2301,58 +2500,64 @@ impl Render for LocalCastView {
                                 .min_w(px(200.0))
                                 .gap_1()
                                 .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.codec))
-                                .child(h_flex().flex_wrap().gap_1().children(
-                                    [
-                                        ("c-auto", CodecChoice::Auto, t.codec_auto),
-                                        ("c-av1", CodecChoice::Av1, "AV1"),
-                                        ("c-h265", CodecChoice::H265, "H.265"),
-                                        ("c-h264", CodecChoice::H264, "H.264"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(id, c, lbl)| {
-                                        Self::pill_button(
-                                            id,
-                                            lbl,
-                                            codec == c,
-                                            is_streaming,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.state.update(cx, |s, cx| {
-                                                    s.set_codec(c);
-                                                    cx.notify();
-                                                });
-                                            }),
-                                        )
-                                    }),
-                                )),
+                                .child(
+                                    h_flex().flex_wrap().gap_1().children(
+                                        [
+                                            ("c-auto", CodecChoice::Auto, t.codec_auto),
+                                            ("c-av1", CodecChoice::Av1, "AV1"),
+                                            ("c-h265", CodecChoice::H265, "H.265"),
+                                            ("c-h264", CodecChoice::H264, "H.264"),
+                                        ]
+                                        .into_iter()
+                                        .map(
+                                            |(id, c, lbl)| {
+                                                Self::pill_button(
+                                                    id,
+                                                    lbl,
+                                                    codec == c,
+                                                    is_streaming,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.set_codec(c);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                ),
                         ),
                 )
                 .child(
                     v_flex()
                         .gap_1()
                         .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.encoder))
-                        .child(h_flex().flex_wrap().gap_1().children(
-                            [
-                                ("e-auto", EncoderChoice::Auto, t.enc_auto),
-                                ("e-nvenc", EncoderChoice::Nvenc, t.enc_nvenc),
-                                ("e-vaapi", EncoderChoice::Vaapi, t.enc_vaapi),
-                                ("e-x264", EncoderChoice::X264, t.enc_x264),
-                            ]
-                            .into_iter()
-                            .map(|(id, enc, lbl)| {
-                                Self::pill_button(
-                                    id,
-                                    lbl,
-                                    encoder == enc,
-                                    is_streaming,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.state.update(cx, |s, cx| {
-                                            s.set_encoder(enc);
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                            }),
-                        )),
+                        .child(
+                            h_flex().flex_wrap().gap_1().children(
+                                [
+                                    ("e-auto", EncoderChoice::Auto, t.enc_auto),
+                                    ("e-nvenc", EncoderChoice::Nvenc, t.enc_nvenc),
+                                    ("e-vaapi", EncoderChoice::Vaapi, t.enc_vaapi),
+                                    ("e-x264", EncoderChoice::X264, t.enc_x264),
+                                ]
+                                .into_iter()
+                                .map(|(id, enc, lbl)| {
+                                    Self::pill_button(
+                                        id,
+                                        lbl,
+                                        encoder == enc,
+                                        is_streaming,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.set_encoder(enc);
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                }),
+                            ),
+                        ),
                 )
                 .child(
                     v_flex()
@@ -2447,29 +2652,36 @@ impl Render for LocalCastView {
                 .child(
                     v_flex()
                         .gap_1()
-                        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.audio_codec))
-                        .child(h_flex().flex_wrap().gap_1().children(
-                            [
-                                ("ac-auto", AudioCodecChoice::Auto, t.codec_auto),
-                                ("ac-opus", AudioCodecChoice::Opus, "Opus"),
-                                ("ac-pcm", AudioCodecChoice::Pcm, "PCM"),
-                            ]
-                            .into_iter()
-                            .map(|(id, ac, lbl)| {
-                                Self::pill_button(
-                                    id,
-                                    lbl,
-                                    audio_codec == ac,
-                                    is_streaming,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.state.update(cx, |s, cx| {
-                                            s.set_audio_codec(ac);
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(t.audio_codec),
+                        )
+                        .child(
+                            h_flex().flex_wrap().gap_1().children(
+                                [
+                                    ("ac-auto", AudioCodecChoice::Auto, t.codec_auto),
+                                    ("ac-opus", AudioCodecChoice::Opus, "Opus"),
+                                    ("ac-pcm", AudioCodecChoice::Pcm, "PCM"),
+                                ]
+                                .into_iter()
+                                .map(|(id, ac, lbl)| {
+                                    Self::pill_button(
+                                        id,
+                                        lbl,
+                                        audio_codec == ac,
+                                        is_streaming,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| {
+                                                s.set_audio_codec(ac);
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                }),
+                            ),
+                        ),
                 )
                 .child(
                     v_flex()
@@ -2519,26 +2731,28 @@ impl Render for LocalCastView {
                                         });
                                     }),
                                 ))
-                                .children(available_audio_apps.into_iter().take(10).enumerate().map(
-                                    |(i, app_name)| {
-                                        let selected =
-                                            audio_app_filter.eq_ignore_ascii_case(&app_name);
-                                        let app_click = app_name.clone();
-                                        Self::pill_button(
-                                            ("audio-app", i),
-                                            app_name,
-                                            selected,
-                                            is_streaming,
-                                            cx.listener(move |this, _, _, cx| {
-                                                let app_click = app_click.clone();
-                                                this.state.update(cx, |s, cx| {
-                                                    s.set_audio_app_filter(app_click);
-                                                    cx.notify();
-                                                });
-                                            }),
-                                        )
-                                    },
-                                )),
+                                .children(
+                                    available_audio_apps.into_iter().take(10).enumerate().map(
+                                        |(i, app_name)| {
+                                            let selected =
+                                                audio_app_filter.eq_ignore_ascii_case(&app_name);
+                                            let app_click = app_name.clone();
+                                            Self::pill_button(
+                                                ("audio-app", i),
+                                                app_name,
+                                                selected,
+                                                is_streaming,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let app_click = app_click.clone();
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.set_audio_app_filter(app_click);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                        },
+                                    ),
+                                ),
                         ),
                 ),
 
@@ -2644,11 +2858,7 @@ impl Render for LocalCastView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(if is_streaming {
-                                    TEXT_DIM
-                                } else {
-                                    TEXT_PRIMARY
-                                }))
+                                .text_color(rgb(if is_streaming { TEXT_DIM } else { TEXT_PRIMARY }))
                                 .child(t.remember_screen),
                         )
                         .child(
@@ -2927,23 +3137,43 @@ impl Render for LocalCastView {
                             })),
                     ),
             )
-            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.adb_hint))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(t.adb_hint),
+            )
             .child(adb_devices_el)
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.adb_tv_ip))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(t.adb_tv_ip),
+                    )
                     .child(Input::new(&self.adb_ip_input).small()),
             )
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t.adb_apk_path))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(t.adb_apk_path),
+                    )
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.adb_apk_input).small()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.adb_apk_input).small()),
+                            )
                             .child(
                                 Button::new("adb-browse")
                                     .small()
@@ -3013,7 +3243,11 @@ impl Render for LocalCastView {
                     div()
                         .p_2()
                         .rounded_md()
-                        .bg(rgb(if adb_snap.is_error { 0x331618 } else { 0x0E2F2C }))
+                        .bg(rgb(if adb_snap.is_error {
+                            0x331618
+                        } else {
+                            0x0E2F2C
+                        }))
                         .text_xs()
                         .text_color(rgb(if adb_snap.is_error {
                             0xFCA5A5
@@ -3124,6 +3358,10 @@ fn configure_theme(cx: &mut App) {
 }
 
 fn open_main_window(state: Entity<AppState>, cx: &mut App) {
+    if state.read(cx).window_opening {
+        return;
+    }
+    state.update(cx, |s, _| s.window_opening = true);
     let bounds = Bounds::centered(None, size(px(1060.0), px(640.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -3147,14 +3385,17 @@ fn open_main_window(state: Entity<AppState>, cx: &mut App) {
     });
 
     cx.spawn(async move |cx| {
-        if let Err(err) = opening.await {
-            log::error!("Failed to open LocalCast GPUI window: {}", err);
-        } else {
-            cx.update(|cx| {
-                cx.activate(true);
-                state.update(cx, |s, _| s.sync_tray(true));
-            });
-        }
+        let res = opening.await;
+        cx.update(|cx| {
+            state.update(cx, |s, _| s.window_opening = false);
+            match res {
+                Err(err) => log::error!("Failed to open LocalCast GPUI window: {}", err),
+                Ok(_) => {
+                    cx.activate(true);
+                    state.update(cx, |s, _| s.sync_tray(true));
+                }
+            }
+        });
     })
     .detach();
 }
@@ -3199,6 +3440,7 @@ pub fn run_gui(opts: GuiLaunchOptions) {
                         if has_tray {
                             state.update(cx, |s, _| s.sync_tray(false));
                         } else {
+                            state.update(cx, |s, _| s.shutdown_and_cleanup());
                             cx.quit();
                         }
                     }
@@ -3222,10 +3464,7 @@ pub fn run_gui(opts: GuiLaunchOptions) {
                         if termination_requested() {
                             cx.update(|cx| {
                                 state.update(cx, |s, _| {
-                                    s.stop_cast();
-                                    if let Some(ref tray) = s.tray {
-                                        tray.shutdown();
-                                    }
+                                    s.shutdown_and_cleanup();
                                 });
                                 cx.quit();
                             });
@@ -3253,8 +3492,7 @@ pub fn run_gui(opts: GuiLaunchOptions) {
                                         state.update(cx, |s, cx| {
                                             if !s.try_cast_by_query(&target) {
                                                 s.trigger_tv_scan();
-                                                s.pending_cli_cast =
-                                                    Some((target, Instant::now()));
+                                                s.pending_cli_cast = Some((target, Instant::now()));
                                             }
                                             cx.notify();
                                         });
@@ -3267,10 +3505,7 @@ pub fn run_gui(opts: GuiLaunchOptions) {
                                     }
                                     InstanceCommand::Quit => {
                                         state.update(cx, |s, _| {
-                                            s.stop_cast();
-                                            if let Some(ref tray) = s.tray {
-                                                tray.shutdown();
-                                            }
+                                            s.shutdown_and_cleanup();
                                         });
                                         cx.quit();
                                         should_quit = true;
@@ -3458,10 +3693,7 @@ pub fn run_gui(opts: GuiLaunchOptions) {
                                     }
                                     TrayCommand::Quit => {
                                         state.update(cx, |s, _| {
-                                            s.stop_cast();
-                                            if let Some(ref tray) = s.tray {
-                                                tray.shutdown();
-                                            }
+                                            s.shutdown_and_cleanup();
                                         });
                                         cx.quit();
                                         should_quit = true;
@@ -3511,6 +3743,14 @@ pub fn run_gui(opts: GuiLaunchOptions) {
                                             s.portal_restore_token = Some(new_tok);
                                             s.save_settings();
                                         }
+                                    }
+                                }
+                                s.flush_dirty_settings(false);
+                                if let Ok(mut pending) = s.pending_audio_apps.lock() {
+                                    if let Some(apps) = pending.take() {
+                                        drop(pending);
+                                        s.available_audio_apps = apps;
+                                        cx.notify();
                                     }
                                 }
                                 if !s.is_streaming()

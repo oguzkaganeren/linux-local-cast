@@ -66,15 +66,19 @@ fn main() -> Result<()> {
         let mut i = 0;
         while i < args.len() {
             if args[i] == "--network-test" {
-                if let Some(next) = args.get(i + 1) {
-                    network_test_ip = Some(next.clone());
-                    break;
+                match args.get(i + 1) {
+                    Some(next) if !next.starts_with('-') => {
+                        network_test_ip = Some(next.clone());
+                        break;
+                    }
+                    _ => anyhow::bail!("--network-test requires a TV IP address"),
                 }
             } else if let Some(rest) = args[i].strip_prefix("--network-test=") {
                 if !rest.trim().is_empty() {
                     network_test_ip = Some(rest.trim().to_string());
                     break;
                 }
+                anyhow::bail!("--network-test requires a TV IP address");
             }
             i += 1;
         }
@@ -90,10 +94,13 @@ fn main() -> Result<()> {
     let mut idx = 0;
     while idx < args.len() {
         if args[idx] == "--cast" {
-            if let Some(next) = args.get(idx + 1) {
-                cast_target = Some(next.clone());
-                idx += 2;
-                continue;
+            match args.get(idx + 1) {
+                Some(next) if !next.starts_with('-') => {
+                    cast_target = Some(next.clone());
+                    idx += 2;
+                    continue;
+                }
+                _ => anyhow::bail!("--cast requires a TV IP address or name"),
             }
         } else if let Some(rest) = args[idx].strip_prefix("--cast=") {
             if !rest.trim().is_empty() {
@@ -124,15 +131,20 @@ fn main() -> Result<()> {
         InstanceCommand::ShowWindow
     };
     if try_send_to_running(&ipc_cmd) {
-        log::info!("Forwarded command {:?} to existing LocalCast instance", ipc_cmd);
+        log::info!(
+            "Forwarded command {:?} to existing LocalCast instance",
+            ipc_cmd
+        );
         return Ok(());
     }
 
-    // Recover from any orphaned virtual audio null-sinks left behind by a prior crash/SIGKILL
-    audio::cleanup_orphaned_null_sinks();
     install_signal_handlers();
 
     let instance_guard = SingleInstanceGuard::bind();
+    // Recover from orphaned virtual audio null-sinks & Hyprland headless outputs after binding
+    // the single-instance socket so two racing launches cannot both run cleanup concurrently.
+    audio::cleanup_orphaned_null_sinks();
+    virtual_display::cleanup_orphaned_virtual_display();
     gstreamer::init()?;
 
     gui::run_gui(GuiLaunchOptions {
@@ -153,15 +165,24 @@ fn run_cli_network_test(ip: &str) -> Result<()> {
         saved.client_id
     };
 
-    let (host, port) = if let Some((h, p)) = ip.rsplit_once(':') {
+    let trimmed = ip.trim();
+    let (host, port) = if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        (sa.ip().to_string(), sa.port())
+    } else if let Ok(addr) = trimmed.parse::<std::net::IpAddr>() {
+        (addr.to_string(), protocol::STREAM_PORT)
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
         if let Ok(port_num) = p.parse::<u16>() {
-            (h, port_num)
+            (
+                h.trim_start_matches('[').trim_end_matches(']').to_string(),
+                port_num,
+            )
         } else {
-            (ip, protocol::STREAM_PORT)
+            (trimmed.to_string(), protocol::STREAM_PORT)
         }
     } else {
-        (ip, protocol::STREAM_PORT)
+        (trimmed.to_string(), protocol::STREAM_PORT)
     };
+    let host = host.as_str();
 
     println!("{} -> {}:{}", t.lan_test, host, port);
     let res = benchmark::run_benchmark_blocking(
@@ -227,7 +248,11 @@ fn run_cli_network_test(ip: &str) -> Result<()> {
     println!(
         "  {:<14}: {}",
         "ABR",
-        if rec.adaptive_bitrate { t.abr_on } else { t.abr_off }
+        if rec.adaptive_bitrate {
+            t.abr_on
+        } else {
+            t.abr_off
+        }
     );
     println!(
         "  {:<14}: {}",

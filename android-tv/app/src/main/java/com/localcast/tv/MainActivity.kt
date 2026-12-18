@@ -4,6 +4,7 @@ import android.app.AlertDialog
 import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
+import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
 import android.os.CombinedVibration
@@ -28,8 +29,9 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.security.MessageDigest
+import java.security.SecureRandom
 import kotlin.math.abs
-import kotlin.random.Random
 
 private enum class ScaleMode { FIT, FILL, STRETCH }
 
@@ -41,6 +43,7 @@ private class PadSlot(val padId: Int, val deviceId: Int) {
     var ry: Int = 0
     var lt: Int = 0
     var rt: Int = 0
+    var hatWasActive: Boolean = false
 }
 
 class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallbacks {
@@ -80,19 +83,28 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
     @Volatile
     private var quickMenuVisible: Boolean = false
 
+    @Volatile
     private var scaleMode: ScaleMode = ScaleMode.FIT
+    @Volatile
     private var lastVideoWidth: Int = 1920
+    @Volatile
     private var lastVideoHeight: Int = 1080
+    @Volatile
     private var audioDelayMs: Int = 0
     @Volatile
     private var deviceDisplayName: String = ""
+    private var renameDialog: AlertDialog? = null
+    private val settingsLock = Any()
 
     // Optional PIN pairing state (OFF by default)
     @Volatile
     private var pinEnabled: Boolean = false
     @Volatile
     private var currentPin: String = "0000"
-    private val trustedSenders = mutableSetOf<String>()
+    private val trustedTokens = mutableMapOf<String, String>()
+    private val pinRandom = SecureRandom()
+    private var failedPinAttempts: Int = 0
+    private var pinLockoutUntilMs: Long = 0L
 
     // Up to 4 simultaneous Bluetooth gamepads mapped by InputDevice.id -> padId (0..3)
     private val padSlots = LinkedHashMap<Int, PadSlot>()
@@ -100,14 +112,33 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
     private var activeGamepadCount: Int = 0
 
     // Relative mouse tracking for connected USB/BT mice
+    @Volatile
     private var lastMouseX: Float = Float.NaN
+    @Volatile
     private var lastMouseY: Float = Float.NaN
+    @Volatile
     private var lastMouseButtons: Int = 0
+
+    private val inputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) {}
+        override fun onInputDeviceChanged(deviceId: Int) {}
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            val removed = synchronized(padSlots) {
+                padSlots.remove(deviceId).also { activeGamepadCount = padSlots.size }
+            }
+            if (removed != null && isStreaming) {
+                streamReceiver?.sendGamepadInput(
+                    encodeGamepadPayload(0, 0, 0, 0, 0, 0, 0, removed.padId)
+                )
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
+        (getSystemService(Context.INPUT_SERVICE) as? InputManager)
+            ?.registerInputDeviceListener(inputDeviceListener, null)
 
         rootContainer = findViewById(R.id.rootContainer)
         videoSurface = findViewById(R.id.videoSurface)
@@ -149,8 +180,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         }
 
         pinClearTrustedBtn.setOnClickListener {
-            synchronized(trustedSenders) {
-                trustedSenders.clear()
+            synchronized(trustedTokens) {
+                trustedTokens.clear()
+                failedPinAttempts = 0
+                pinLockoutUntilMs = 0L
             }
             currentPin = generateFourDigitPin()
             saveSettings()
@@ -215,6 +248,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
 
     override fun onDestroy() {
         super.onDestroy()
+        (getSystemService(Context.INPUT_SERVICE) as? InputManager)
+            ?.unregisterInputDeviceListener(inputDeviceListener)
+        renameDialog?.dismiss()
+        renameDialog = null
         streamReceiver?.stop()
         discoveryService?.stop()
     }
@@ -232,7 +269,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
             setSelection(text.length)
             isSingleLine = true
         }
-        AlertDialog.Builder(this)
+        renameDialog?.dismiss()
+        renameDialog = AlertDialog.Builder(this)
             .setTitle(R.string.rename_dialog_title)
             .setView(input)
             .setPositiveButton(R.string.rename_save) { _, _ ->
@@ -284,7 +322,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
 
     // --- Settings & Optional PIN Pairing Storage ---
     private fun generateFourDigitPin(): String =
-        String.format(java.util.Locale.US, "%04d", Random.nextInt(1000, 10000))
+        String.format(java.util.Locale.US, "%04d", 1000 + pinRandom.nextInt(9000))
 
     private fun loadSettings() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -299,23 +337,36 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
             else -> ScaleMode.FIT
         }
         val savedTrusted = prefs.getStringSet(KEY_TRUSTED_SENDERS, emptySet()) ?: emptySet()
-        synchronized(trustedSenders) {
-            trustedSenders.clear()
-            trustedSenders.addAll(savedTrusted)
+        synchronized(trustedTokens) {
+            trustedTokens.clear()
+            for (entry in savedTrusted) {
+                val sep = entry.indexOf(':')
+                if (sep > 0 && sep < entry.length - 1) {
+                    val id = entry.substring(0, sep)
+                    val tok = entry.substring(sep + 1)
+                    if (tok.length >= 32) {
+                        trustedTokens[id] = tok
+                    }
+                }
+            }
         }
     }
 
     private fun saveSettings() {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val trustedCopy = synchronized(trustedSenders) { HashSet(trustedSenders) }
-        prefs.edit()
-            .putBoolean(KEY_PIN_ENABLED, pinEnabled)
-            .putString(KEY_PIN_CODE, currentPin)
-            .putString(KEY_DEVICE_NAME, deviceDisplayName)
-            .putInt(KEY_AUDIO_DELAY_MS, audioDelayMs)
-            .putString(KEY_SCALE_MODE, scaleMode.name)
-            .putStringSet(KEY_TRUSTED_SENDERS, trustedCopy)
-            .apply()
+        synchronized(settingsLock) {
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val trustedCopy = synchronized(trustedTokens) {
+                trustedTokens.entries.mapTo(HashSet()) { "${it.key}:${it.value}" }
+            }
+            prefs.edit()
+                .putBoolean(KEY_PIN_ENABLED, pinEnabled)
+                .putString(KEY_PIN_CODE, currentPin)
+                .putString(KEY_DEVICE_NAME, deviceDisplayName)
+                .putInt(KEY_AUDIO_DELAY_MS, audioDelayMs)
+                .putString(KEY_SCALE_MODE, scaleMode.name)
+                .putStringSet(KEY_TRUSTED_SENDERS, trustedCopy)
+                .apply()
+        }
     }
 
     private fun updatePinUi() {
@@ -331,32 +382,57 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         }
     }
 
-    override fun verifyPairing(senderId: String, pin: String): Boolean {
-        if (!pinEnabled) return true
-        synchronized(trustedSenders) {
-            if (senderId.isNotEmpty() && trustedSenders.contains(senderId)) {
-                return true
+    override fun isPinEnabled(): Boolean = pinEnabled
+
+    override fun verifyAuthProof(
+        senderId: String,
+        shared: ByteArray,
+        clientPk: ByteArray,
+        serverPk: ByteArray,
+        clientNonce: ByteArray,
+        serverNonce: ByteArray,
+        proof: ByteArray
+    ): AuthVerifyResult {
+        if (!pinEnabled) return AuthVerifyResult(ok = true, secret = ByteArray(0))
+        val now = android.os.SystemClock.elapsedRealtime()
+        synchronized(trustedTokens) {
+            if (now < pinLockoutUntilMs) {
+                return AuthVerifyResult(ok = false, lockedOut = true)
             }
-            if (pin.isNotEmpty() && pin == currentPin) {
+            if (senderId.isNotEmpty()) {
+                val storedTok = trustedTokens[senderId]
+                if (storedTok != null) {
+                    val expected = Crypto.computeAuthProof(
+                        shared, clientPk, serverPk, clientNonce, serverNonce, storedTok.toByteArray(Charsets.UTF_8)
+                    )
+                    if (MessageDigest.isEqual(expected, proof)) {
+                        failedPinAttempts = 0
+                        return AuthVerifyResult(ok = true, secret = storedTok.toByteArray(Charsets.UTF_8))
+                    }
+                }
+            }
+            val pinBytes = currentPin.toByteArray(Charsets.UTF_8)
+            val expectedPinProof = Crypto.computeAuthProof(
+                shared, clientPk, serverPk, clientNonce, serverNonce, pinBytes
+            )
+            if (MessageDigest.isEqual(expectedPinProof, proof)) {
+                failedPinAttempts = 0
+                var newTok: String? = null
                 if (senderId.isNotEmpty()) {
-                    trustedSenders.add(senderId)
+                    newTok = Crypto.encodeHex(Crypto.generateRandomBytes(32))
+                    trustedTokens[senderId] = newTok
                     saveSettings()
                 }
-                return true
+                return AuthVerifyResult(ok = true, secret = pinBytes, newPairTokenHex = newTok)
             }
-        }
-        return false
-    }
-
-    override fun getEncryptionSecret(senderId: String, pin: String): String? {
-        if (!pinEnabled) return null
-        if (pin.isNotEmpty() && pin == currentPin) return currentPin
-        synchronized(trustedSenders) {
-            if (senderId.isNotEmpty() && trustedSenders.contains(senderId)) {
-                return if (pin.isNotEmpty()) pin else senderId
+            failedPinAttempts++
+            if (failedPinAttempts >= 5) {
+                pinLockoutUntilMs = now + 30_000L
+                failedPinAttempts = 0
+                return AuthVerifyResult(ok = false, lockedOut = true)
             }
+            return AuthVerifyResult(ok = false)
         }
-        return null
     }
 
     // --- Multi-Gamepad (up to 4), Rumble, Mouse & Keyboard Input ---
@@ -434,11 +510,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
                 } else {
                     val ids = vm.vibratorIds
                     if (ids.size >= 2) {
-                        val combined = CombinedVibration.startParallel()
-                            .addVibrator(ids[0], VibrationEffect.createOneShot(dur, ampStrong.coerceAtLeast(1)))
-                            .addVibrator(ids[1], VibrationEffect.createOneShot(dur, ampWeak.coerceAtLeast(1)))
-                            .combine()
-                        vm.vibrate(combined)
+                        val builder = CombinedVibration.startParallel()
+                        if (ampStrong > 0) {
+                            builder.addVibrator(ids[0], VibrationEffect.createOneShot(dur, ampStrong))
+                        }
+                        if (ampWeak > 0) {
+                            builder.addVibrator(ids[1], VibrationEffect.createOneShot(dur, ampWeak))
+                        }
+                        vm.vibrate(builder.combine())
                     } else {
                         vm.vibrate(CombinedVibration.createParallel(VibrationEffect.createOneShot(dur, ampMax)))
                     }
@@ -607,11 +686,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
                     return true
                 }
             }
-            if (!quickMenuVisible && isPhysicalKeyboard(event.device)) {
+            if (isPhysicalKeyboard(event.device)) {
                 val linuxKc = mapAndroidKeyToLinuxEvdev(keyCode)
                 if (linuxKc > 0) {
                     streamReceiver?.sendRemoteInput(encodeKeyEventPayload(linuxKc, false))
-                    return true
+                    return !quickMenuVisible
                 }
             }
         }
@@ -663,14 +742,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
 
                 val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
                 val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
-                var newBtns = slot.buttons and (
-                    Protocol.GP_DPAD_UP or Protocol.GP_DPAD_DOWN or
-                        Protocol.GP_DPAD_LEFT or Protocol.GP_DPAD_RIGHT
-                    ).inv()
-                if (hatX < -0.5f) newBtns = newBtns or Protocol.GP_DPAD_LEFT
-                if (hatX > 0.5f) newBtns = newBtns or Protocol.GP_DPAD_RIGHT
-                if (hatY < -0.5f) newBtns = newBtns or Protocol.GP_DPAD_UP
-                if (hatY > 0.5f) newBtns = newBtns or Protocol.GP_DPAD_DOWN
+                var newBtns = slot.buttons
+                val hatActive = abs(hatX) > 0.5f || abs(hatY) > 0.5f || slot.hatWasActive
+                if (hatActive) {
+                    newBtns = newBtns and (
+                        Protocol.GP_DPAD_UP or Protocol.GP_DPAD_DOWN or
+                            Protocol.GP_DPAD_LEFT or Protocol.GP_DPAD_RIGHT
+                        ).inv()
+                    if (hatX < -0.5f) newBtns = newBtns or Protocol.GP_DPAD_LEFT
+                    if (hatX > 0.5f) newBtns = newBtns or Protocol.GP_DPAD_RIGHT
+                    if (hatY < -0.5f) newBtns = newBtns or Protocol.GP_DPAD_UP
+                    if (hatY > 0.5f) newBtns = newBtns or Protocol.GP_DPAD_DOWN
+                    slot.hatWasActive = abs(hatX) > 0.5f || abs(hatY) > 0.5f
+                }
 
                 if (newBtns != slot.buttons || newLx != slot.lx || newLy != slot.ly ||
                     newRx != slot.rx || newRy != slot.ry || newLt != slot.lt || newRt != slot.rt
@@ -721,6 +805,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         }
         discoveryService?.stop()
         runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             lastErrorText.visibility = View.GONE
             applyVideoAspectRatio(width, height)
             videoSurface.visibility = View.VISIBLE
@@ -783,18 +869,21 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         videoSurface.layoutParams = lp
     }
 
-    override fun onStreamStopped(reason: String) {
+    override fun onStreamStopped(reason: String, isError: Boolean) {
         isStreaming = false
         quickMenuVisible = false
         synchronized(padSlots) {
             padSlots.clear()
             activeGamepadCount = 0
         }
+        if (isDestroyed || isFinishing) {
+            return
+        }
         discoveryService?.start()
-        val showErr = reason.isNotBlank() &&
-            !reason.equals("Stream ended", ignoreCase = true) &&
-            !reason.equals("Sender stopped the stream", ignoreCase = true)
+        val showErr = isError && reason.isNotBlank()
         runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             hudOverlay.visibility = View.GONE
             quickMenuOverlay.visibility = View.GONE
             idleOverlay.visibility = View.VISIBLE

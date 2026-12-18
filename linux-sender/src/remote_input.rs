@@ -169,7 +169,12 @@ impl VirtualRemoteInput {
                 pressed,
             } => {
                 if (1..=248).contains(&linux_keycode) {
-                    push(&mut events, EV_KEY, linux_keycode, if pressed { 1 } else { 0 });
+                    push(
+                        &mut events,
+                        EV_KEY,
+                        linux_keycode,
+                        if pressed { 1 } else { 0 },
+                    );
                 }
             }
         }

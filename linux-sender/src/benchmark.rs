@@ -1,12 +1,16 @@
+use crate::crypto::{
+    compute_auth_proof, decode_hex, encode_hex, generate_random_nonce_hex, x25519, x25519_keypair,
+    zeroize,
+};
 use crate::protocol::{
-    read_bounded_line, read_frame, write_frame, BenchAckPacket, HandshakeReply, StartHandshake,
-    FRAME_TYPE_BENCH, FRAME_TYPE_BENCH_ACK, FRAME_TYPE_PING, FRAME_TYPE_PONG, FRAME_TYPE_STOP,
-    MAX_HANDSHAKE_LINE_SIZE, PROTOCOL_VERSION,
+    read_bounded_line, read_frame, write_frame, AuthResponse, BenchAckPacket, HandshakeReply,
+    StartHandshake, FRAME_TYPE_BENCH, FRAME_TYPE_BENCH_ACK, FRAME_TYPE_PING, FRAME_TYPE_PONG,
+    FRAME_TYPE_STOP, MAX_HANDSHAKE_LINE_SIZE, PROTOCOL_VERSION,
 };
 use crate::settings::ResolutionPreset;
 use crate::streamer::{AudioCodecChoice, CodecChoice, StreamMode, TransportChoice};
 use std::io::{BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -159,19 +163,20 @@ pub fn recommend_stream_profile(
     };
 
     // Game mode (tight VBV, ultra-low latency) when link is responsive and stable
-    let mode = if rtt_avg_ms <= 12.0 && jitter_ms <= 5.0 && spike_count <= 2 && throughput_mbps >= 25.0
-    {
-        StreamMode::Game
-    } else {
-        StreamMode::Smooth
-    };
+    let mode =
+        if rtt_avg_ms <= 12.0 && jitter_ms <= 5.0 && spike_count <= 2 && throughput_mbps >= 25.0 {
+            StreamMode::Game
+        } else {
+            StreamMode::Smooth
+        };
 
     let tv_is_4k = caps.width >= 3200 || caps.height >= 1800;
     let tv_is_1440p = caps.width >= 2400 || caps.height >= 1300;
     let tv_is_1080p = caps.width >= 1600 || caps.height >= 900;
     let efficient_codec = caps.supports_h265 || caps.supports_av1;
 
-    let resolution = if throughput_mbps < 18.0 || (quality == NetworkQuality::Weak && bitrate_mbps <= 6)
+    let resolution = if throughput_mbps < 18.0
+        || (quality == NetworkQuality::Weak && bitrate_mbps <= 6)
     {
         ResolutionPreset::Hd720
     } else if efficient_codec {
@@ -206,7 +211,10 @@ pub fn recommend_stream_profile(
 
     // Prioritize H.265 when receiver supports it and bandwidth or 4K resolution benefits from HEVC;
     // otherwise use Auto so the sender picks the best mutually supported hardware codec.
-    let codec = if caps.supports_h265 && !caps.supports_av1 && (bitrate_mbps <= 18 || resolution == ResolutionPreset::Uhd4k) {
+    let codec = if caps.supports_h265
+        && !caps.supports_av1
+        && (bitrate_mbps <= 18 || resolution == ResolutionPreset::Uhd4k)
+    {
         CodecChoice::H265
     } else {
         CodecChoice::Auto
@@ -223,9 +231,8 @@ pub fn recommend_stream_profile(
     let adaptive_bitrate = true;
 
     // 10-bit color only on pristine, high-bandwidth links when TV supports Main10
-    let color_10bit = quality == NetworkQuality::Excellent
-        && caps.supports_h265_10bit
-        && bitrate_mbps >= 25;
+    let color_10bit =
+        quality == NetworkQuality::Excellent && caps.supports_h265_10bit && bitrate_mbps >= 25;
 
     let reason = match quality {
         NetworkQuality::Excellent => RecommendationReason::ExcellentLink,
@@ -334,15 +341,25 @@ where
 {
     on_phase(BenchmarkPhase::Connecting);
 
-    let addr: SocketAddr = format!("{}:{}", target_ip, target_port)
+    let raw_ip = target_ip
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let ip: IpAddr = raw_ip
         .parse()
         .map_err(|e| format!("Invalid address: {}", e))?;
+    let addr = SocketAddr::new(ip, target_port);
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4))
         .map_err(|e| format!("Connect failed: {}", e))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
 
+    let (mut client_sk, client_pk) =
+        x25519_keypair().map_err(|e| format!("CSPRNG failed: {}", e))?;
+    let client_nonce_hex =
+        generate_random_nonce_hex().map_err(|e| format!("CSPRNG failed: {}", e))?;
+    let client_nonce = decode_hex(&client_nonce_hex).ok_or_else(|| "Invalid nonce".to_string())?;
     let hs = StartHandshake {
         msg_type: "start".to_string(),
         version: PROTOCOL_VERSION,
@@ -356,7 +373,8 @@ where
         diag_log: false,
         hdr: false,
         encrypt: false,
-        enc_nonce: None,
+        enc_nonce: Some(client_nonce_hex),
+        enc_pubkey: Some(encode_hex(&client_pk)),
         benchmark: true,
         audio_enabled: false,
         audio_sample_rate: 48000,
@@ -364,7 +382,7 @@ where
         audio_format: "pcm_s16le".to_string(),
         sender_name: "LocalCast Network Test".to_string(),
         sender_id: sender_id.to_string(),
-        pin: pin.filter(|p| !p.trim().is_empty()),
+        pin: None,
     };
 
     let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
@@ -381,12 +399,75 @@ where
 
     let reply_line = read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_SIZE)
         .map_err(|e| format!("No response from TV: {}", e))?;
-    let reply: HandshakeReply = serde_json::from_str(reply_line.trim())
-        .map_err(|e| format!("Invalid TV reply: {}", e))?;
+    let mut reply: HandshakeReply =
+        serde_json::from_str(reply_line.trim()).map_err(|e| format!("Invalid TV reply: {}", e))?;
+    if reply.msg_type == "auth_challenge" {
+        let s_pk_vec = reply
+            .enc_pubkey
+            .as_deref()
+            .and_then(decode_hex)
+            .filter(|v| v.len() == 32)
+            .ok_or_else(|| "Invalid server auth pubkey".to_string())?;
+        let s_pk: [u8; 32] = s_pk_vec.try_into().unwrap();
+        let s_nonce = reply
+            .enc_nonce
+            .as_deref()
+            .and_then(decode_hex)
+            .filter(|v| v.len() >= 8)
+            .ok_or_else(|| "Invalid server auth nonce".to_string())?;
+        let mut shared =
+            x25519(&client_sk, &s_pk).ok_or_else(|| "Invalid X25519 peer key".to_string())?;
+        let secret = crate::settings::get_pair_token(target_ip)
+            .or_else(|| pin.filter(|p| !p.trim().is_empty()))
+            .ok_or_else(|| "PIN required for network test".to_string())?;
+        let proof = compute_auth_proof(
+            &shared,
+            &client_pk,
+            &s_pk,
+            &client_nonce,
+            &s_nonce,
+            secret.as_bytes(),
+        );
+        zeroize(&mut shared);
+        let auth_resp = AuthResponse {
+            msg_type: "auth_response".to_string(),
+            auth_proof: encode_hex(&proof),
+            sender_id: sender_id.to_string(),
+        };
+        let resp_line = format!(
+            "{}\n",
+            serde_json::to_string(&auth_resp).map_err(|e| e.to_string())?
+        );
+        writer
+            .write_all(resp_line.as_bytes())
+            .and_then(|_| writer.flush())
+            .map_err(|e| format!("Auth response write failed: {}", e))?;
+        let reply2 = read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_SIZE)
+            .map_err(|e| format!("No auth reply from TV: {}", e))?;
+        reply = serde_json::from_str(reply2.trim())
+            .map_err(|e| format!("Invalid TV auth reply: {}", e))?;
+    }
+    zeroize(&mut client_sk);
     if reply.msg_type != "ok" {
         return Err(reply
             .reason
             .unwrap_or_else(|| format!("TV rejected network test ({})", reply.msg_type)));
+    }
+
+    // Helper that skips unrelated stray frames (e.g. STATS) until the expected frame arrives.
+    fn read_until_frame(
+        reader: &mut BufReader<TcpStream>,
+        expected_type: u8,
+        expected_pts: Option<u64>,
+    ) -> Result<Vec<u8>, String> {
+        for _ in 0..64 {
+            let (ft, pts, payload) =
+                read_frame(reader).map_err(|e| format!("Frame read failed: {}", e))?;
+            if ft == expected_type && expected_pts.is_none_or(|p| p == pts) {
+                return Ok(payload);
+            }
+        }
+        Err("Timed out waiting for expected benchmark frame".to_string())
     }
 
     // Phase 1: 2 warmup probes (wake Wi-Fi radio) + 16 spaced Ping/Pong probes for RTT, p95, jitter & spikes
@@ -395,26 +476,29 @@ where
         write_frame(&mut writer, FRAME_TYPE_PING, seq, &[])
             .and_then(|_| writer.flush())
             .map_err(|e| format!("Warmup ping failed: {}", e))?;
-        let _ = read_frame(&mut reader).map_err(|e| format!("Warmup pong failed: {}", e))?;
+        let _ = read_until_frame(&mut reader, FRAME_TYPE_PONG, Some(seq))
+            .map_err(|e| format!("Warmup pong failed: {}", e))?;
     }
 
     const PROBE_COUNT: usize = 16;
     let mut rtts_ms: Vec<f64> = Vec::with_capacity(PROBE_COUNT);
     for seq in 1u64..=(PROBE_COUNT as u64) {
+        let token = 100 + seq;
         let t0 = Instant::now();
-        write_frame(&mut writer, FRAME_TYPE_PING, 100 + seq, &[])
+        write_frame(&mut writer, FRAME_TYPE_PING, token, &[])
             .and_then(|_| writer.flush())
             .map_err(|e| format!("Ping write failed: {}", e))?;
-        let (ft, _pts, _payload) =
-            read_frame(&mut reader).map_err(|e| format!("Pong read failed: {}", e))?;
-        if ft == FRAME_TYPE_PONG {
-            rtts_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
+        read_until_frame(&mut reader, FRAME_TYPE_PONG, Some(token))
+            .map_err(|e| format!("Pong read failed: {}", e))?;
+        rtts_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         if seq < PROBE_COUNT as u64 {
             thread::sleep(Duration::from_millis(12));
         }
     }
 
+    if rtts_ms.is_empty() {
+        return Err("No latency samples received from TV".to_string());
+    }
     let (rtt_min_ms, rtt_ms, rtt_p95_ms, rtt_max_ms, mut jitter_ms, spike_count) =
         summarize_rtt_samples(&rtts_ms);
 
@@ -439,7 +523,7 @@ where
 
     // Read TV's BenchAck summary for true receiver-verified throughput
     let mut throughput_mbps = (sent_bytes as f64 * 8.0) / (local_elapsed * 1_000_000.0);
-    if let Ok((FRAME_TYPE_BENCH_ACK, _, payload)) = read_frame(&mut reader) {
+    if let Ok(payload) = read_until_frame(&mut reader, FRAME_TYPE_BENCH_ACK, None) {
         if let Some(ack) = BenchAckPacket::decode(&payload) {
             if ack.duration_ms > 50 && ack.bytes_received > 0 {
                 throughput_mbps = (ack.bytes_received as f64 * 8.0)
@@ -541,8 +625,7 @@ mod tests {
 
     #[test]
     fn excellent_lan_recommends_high_res_udp_and_10bit_on_4k_tv() {
-        let (q, reason, rec) =
-            recommend_stream_profile(140.0, 2.0, 3.5, 0.6, 0, caps_4k_full());
+        let (q, reason, rec) = recommend_stream_profile(140.0, 2.0, 3.5, 0.6, 0, caps_4k_full());
         assert_eq!(q, NetworkQuality::Excellent);
         assert_eq!(reason, RecommendationReason::ExcellentLink);
         assert_eq!(rec.resolution, ResolutionPreset::Uhd4k);
@@ -627,6 +710,8 @@ mod tests {
                 udp_port: None,
                 encrypted: false,
                 enc_nonce: None,
+                enc_pubkey: None,
+                pair_token_enc: None,
             };
             writer
                 .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())

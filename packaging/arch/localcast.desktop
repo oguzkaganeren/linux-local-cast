@@ -9,3 +9,5 @@ Terminal=false
 Type=Application
 Categories=AudioVideo;Network;Utility;
 Keywords=mirror;cast;tv;screen;wayland;localsend;
+StartupWMClass=localcast
+SingleMainWindow=true

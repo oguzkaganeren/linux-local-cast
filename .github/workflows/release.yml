@@ -16,9 +16,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Build and Release (Linux + Android TV APK)
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
 
     steps:
@@ -43,18 +48,23 @@ jobs:
 
       - name: Bump version
         id: version
+        env:
+          BUMP_TYPE: ${{ github.event.inputs.bump }}
         run: |
+          set -euo pipefail
           CURRENT=$(grep '^version = ' linux-sender/Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
+          test -n "$CURRENT"
           echo "Current version: $CURRENT"
 
           MAJOR=$(echo "$CURRENT" | cut -d. -f1)
           MINOR=$(echo "$CURRENT" | cut -d. -f2)
           PATCH=$(echo "$CURRENT" | cut -d. -f3)
 
-          case "${{ github.event.inputs.bump }}" in
+          case "$BUMP_TYPE" in
             major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
             minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
             patch) PATCH=$((PATCH + 1)) ;;
+            *) echo "Invalid bump type: $BUMP_TYPE" >&2; exit 1 ;;
           esac
 
           NEW_VERSION="$MAJOR.$MINOR.$PATCH"
@@ -67,6 +77,7 @@ jobs:
 
           # Update Android TV versionName & increment versionCode
           CURRENT_CODE=$(grep 'versionCode = ' android-tv/app/build.gradle.kts | head -1 | sed 's/.*versionCode = \([0-9]*\).*/\1/')
+          test -n "$CURRENT_CODE"
           NEW_CODE=$((CURRENT_CODE + 1))
           sed -i "s/versionCode = [0-9]*/versionCode = $NEW_CODE/" android-tv/app/build.gradle.kts
           sed -i "s/versionName = \"[^\"]*\"/versionName = \"$NEW_VERSION\"/" android-tv/app/build.gradle.kts
@@ -80,7 +91,6 @@ jobs:
           sudo apt-get install -y \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
-            libdbus-1-dev \
             libfontconfig1-dev \
             libfreetype-dev \
             libxkbcommon-dev \
@@ -114,34 +124,39 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > localcast-upload.jks
-            cat > keystore.properties <<EOF
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "ERROR: Missing Android release keystore secrets; refusing to publish an unsigned/debug APK." >&2
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > localcast-upload.jks
+          cat > keystore.properties <<EOF
           storeFile=localcast-upload.jks
           storePassword=$STORE_PASSWORD
           keyAlias=$KEY_ALIAS
           keyPassword=$KEY_PASSWORD
           EOF
-            gradle assembleRelease
-            echo "apk_path=android-tv/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_OUTPUT"
-          else
-            echo "Release keystore secrets not configured; building debug APK fallback"
-            gradle assembleDebug
-            echo "apk_path=android-tv/app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_OUTPUT"
-          fi
+          gradle assembleRelease
+          echo "apk_path=android-tv/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up Android keystore files
+        if: always()
+        run: rm -f android-tv/localcast-upload.jks android-tv/keystore.properties
 
       - name: Package release artifacts
         id: package
         run: |
+          set -euo pipefail
           VERSION="${{ steps.version.outputs.new_version }}"
-          mkdir -p dist
+          STAGE="dist/localcast-v${VERSION}"
+          mkdir -p "$STAGE"
 
-          # Linux tarball
-          cp linux-sender/target/release/localcast dist/
-          cp packaging/arch/localcast.desktop dist/
-          cp README.md dist/
+          # Linux tarball (with top-level directory)
+          cp linux-sender/target/release/localcast "$STAGE/"
+          cp packaging/arch/localcast.desktop "$STAGE/"
+          cp README.md LICENSE "$STAGE/"
           TARBALL="dist/localcast-v${VERSION}-linux-x86_64.tar.gz"
-          tar -czf "$TARBALL" -C dist localcast localcast.desktop README.md
+          tar -czf "$TARBALL" -C dist "localcast-v${VERSION}"
 
           # Android TV APK (signed release if keystore secrets configured, else debug)
           APK="dist/localcast-tv-v${VERSION}.apk"
@@ -192,7 +207,7 @@ jobs:
 
             ### Requirements (Arch / CachyOS)
             ```bash
-            sudo pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-plugin-pipewire xdg-desktop-portal android-tools
+            sudo pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-plugin-pipewire xdg-desktop-portal libpulse libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader fontconfig android-tools
             ```
 
             ## Android TV Installation

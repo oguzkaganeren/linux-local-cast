@@ -25,6 +25,25 @@ pub fn is_autostart_enabled() -> bool {
         .unwrap_or(false)
 }
 
+fn escape_desktop_exec_arg(arg: &str) -> String {
+    // Per XDG Desktop Entry Spec (double-quoted Exec argument):
+    // escape `"`, `` ` ``, `$`, `\` with `\`, then escape `\` for general desktop string parsing.
+    let mut out = String::with_capacity(arg.len() + 4);
+    for ch in arg.chars() {
+        match ch {
+            '"' | '`' | '$' => {
+                out.push_str("\\\\");
+                out.push(ch);
+            }
+            '\\' => out.push_str("\\\\\\\\"),
+            '%' => out.push_str("%%"),
+            '\n' | '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn set_autostart_enabled(enabled: bool) -> std::io::Result<()> {
     let Some(path) = autostart_desktop_path() else {
         return Err(std::io::Error::new(
@@ -44,10 +63,11 @@ pub fn set_autostart_enabled(enabled: bool) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
 
-    let exec = std::env::current_exe()
+    let exec_raw = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "localcast".to_string());
+    let exec = escape_desktop_exec_arg(&exec_raw);
 
     let content = format!(
         "[Desktop Entry]\n\

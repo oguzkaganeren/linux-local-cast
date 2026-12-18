@@ -1,16 +1,27 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+const MAX_DIAG_LINE_BYTES: usize = 4096;
+const MAX_DIAG_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const DIAG_QUEUE_CAPACITY: usize = 512;
+
+enum DiagMsg {
+    Line(String),
+    Flush,
+}
+
 /// Optional per-session diagnostic logger that writes synchronized PC + Android TV
-/// frame-pacing, drop-reason, encode, and network metrics into `<project>/logs/`.
+/// frame-pacing, drop-reason, encode, and network metrics into XDG data logs.
 /// Zero overhead when disabled (`Option<Arc<DiagLogger>>` is `None`).
 pub struct DiagLogger {
     path: PathBuf,
     start: Instant,
-    writer: Mutex<BufWriter<File>>,
+    tx: Mutex<Option<mpsc::SyncSender<DiagMsg>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DiagLogger {
@@ -23,13 +34,29 @@ impl DiagLogger {
             log::warn!("Failed to create logs dir {}: {}", log_dir.display(), e);
             return None;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o700));
+        }
 
-        let ts = SystemTime::now()
+        let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let path = log_dir.join(format!("localcast-diag-{}.log", ts));
-        let file = match File::create(&path) {
+            .unwrap_or_default();
+        let path = log_dir.join(format!(
+            "localcast-diag-{}-{}-{}.log",
+            now.as_secs(),
+            std::process::id(),
+            now.subsec_nanos()
+        ));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = match opts.open(&path) {
             Ok(f) => f,
             Err(e) => {
                 log::warn!("Failed to create diagnostic log {}: {}", path.display(), e);
@@ -37,7 +64,7 @@ impl DiagLogger {
             }
         };
 
-        // Also update `latest.log` symlink inside logs/ for convenient inspection
+        // Also update `latest.log` symlink inside our private logs directory
         let latest = log_dir.join("latest.log");
         let _ = fs::remove_file(&latest);
         #[cfg(unix)]
@@ -45,11 +72,35 @@ impl DiagLogger {
             let _ = std::os::unix::fs::symlink(&path, &latest);
         }
 
+        let (tx, rx) = mpsc::sync_channel::<DiagMsg>(DIAG_QUEUE_CAPACITY);
+        let worker = thread::spawn(move || {
+            let mut writer = BufWriter::with_capacity(32 * 1024, file);
+            let mut written_bytes = 0u64;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    DiagMsg::Line(line) => {
+                        if written_bytes >= MAX_DIAG_FILE_BYTES {
+                            continue;
+                        }
+                        let bytes = line.as_bytes();
+                        if writer.write_all(bytes).is_ok() {
+                            written_bytes = written_bytes.saturating_add(bytes.len() as u64);
+                        }
+                    }
+                    DiagMsg::Flush => {
+                        let _ = writer.flush();
+                    }
+                }
+            }
+            let _ = writer.flush();
+        });
+
         log::info!("Diagnostic logging enabled -> {}", path.display());
         Some(Arc::new(Self {
             path,
             start: Instant::now(),
-            writer: Mutex::new(BufWriter::with_capacity(32 * 1024, file)),
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(worker)),
         }))
     }
 
@@ -61,48 +112,51 @@ impl DiagLogger {
         let elapsed_ms = self.start.elapsed().as_millis();
         let secs = elapsed_ms / 1000;
         let ms = elapsed_ms % 1000;
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = writeln!(w, "[+{:4}.{:03}s] {} {}", secs, ms, tag, msg);
+        let clean_tag = sanitize_diag_field(tag, 64);
+        let clean_msg = sanitize_diag_field(msg, MAX_DIAG_LINE_BYTES);
+        let formatted = format!("[+{:4}.{:03}s] {} {}\n", secs, ms, clean_tag, clean_msg);
+        if let Ok(guard) = self.tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.try_send(DiagMsg::Line(formatted));
+            }
         }
     }
 
     pub fn flush(&self) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.flush();
+        if let Ok(guard) = self.tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.try_send(DiagMsg::Flush);
+            }
         }
     }
 }
 
 impl Drop for DiagLogger {
     fn drop(&mut self) {
-        self.flush();
-    }
-}
-
-fn find_project_root_from(start: &Path) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        if dir.join("PROTOCOL.md").is_file() || dir.join(".git").exists() {
-            return Some(dir.to_path_buf());
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
         }
-        cur = dir.parent();
-    }
-    None
-}
-
-pub fn resolve_logs_dir() -> PathBuf {
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(root) = find_project_root_from(&cwd) {
-            return root.join("logs");
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            if let Some(root) = find_project_root_from(exe_dir) {
-                return root.join("logs");
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(h) = guard.take() {
+                let _ = h.join();
             }
         }
     }
+}
+
+fn sanitize_diag_field(input: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_bytes));
+    for ch in input.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if out.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
+}
+
+pub fn resolve_logs_dir() -> PathBuf {
     if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
         let trimmed = xdg_data.trim();
         if !trimmed.is_empty() {
@@ -113,13 +167,30 @@ pub fn resolve_logs_dir() -> PathBuf {
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("localcast")
-            .join("logs");
+        if !home.is_empty() {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("localcast")
+                .join("logs");
+        }
     }
-    std::env::temp_dir().join("localcast-logs")
+    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = runtime.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return p.join("localcast-logs");
+            }
+        }
+    }
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    std::env::temp_dir()
+        .join(format!("localcast-run-{}", uid))
+        .join("logs")
 }
 
 #[cfg(test)]

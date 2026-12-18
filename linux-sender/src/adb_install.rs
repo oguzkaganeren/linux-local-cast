@@ -33,8 +33,11 @@ pub fn find_default_apk_path() -> String {
         if let Some(dir) = exe.parent() {
             // Dev build: linux-sender/target/{debug,release}/localcast -> repo root
             for ancestor in dir.ancestors().take(4) {
-                candidates.push(ancestor.join("android-tv/app/build/outputs/apk/release/app-release.apk"));
-                candidates.push(ancestor.join("android-tv/app/build/outputs/apk/debug/app-debug.apk"));
+                candidates.push(
+                    ancestor.join("android-tv/app/build/outputs/apk/release/app-release.apk"),
+                );
+                candidates
+                    .push(ancestor.join("android-tv/app/build/outputs/apk/debug/app-debug.apk"));
             }
         }
     }
@@ -71,10 +74,9 @@ pub fn scan_adb_tvs(state: Arc<Mutex<AdbInstallState>>) {
             Err(_) => Vec::new(),
         };
 
-        if let Ok(mut s) = state.lock() {
-            s.discovered = found;
-            s.scanning = false;
-        }
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        s.discovered = found;
+        s.scanning = false;
     });
 }
 
@@ -96,9 +98,12 @@ async fn scan_subnets_async() -> Vec<AdbDevice> {
         }
     }
 
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
     let mut handles = Vec::with_capacity(targets.len());
     for ip in targets {
+        let sem = sem.clone();
         handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
             let addr = SocketAddrV4::new(ip, 5555);
             let res = tokio::time::timeout(
                 Duration::from_millis(280),
@@ -127,11 +132,7 @@ async fn scan_subnets_async() -> Vec<AdbDevice> {
     devices
 }
 
-pub fn install_apk_over_adb(
-    tv_ip: String,
-    apk_path: String,
-    state: Arc<Mutex<AdbInstallState>>,
-) {
+pub fn install_apk_over_adb(tv_ip: String, apk_path: String, state: Arc<Mutex<AdbInstallState>>) {
     {
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         if s.in_progress {
@@ -168,7 +169,12 @@ fn update_status(state: &Arc<Mutex<AdbInstallState>>, status: AdbStatus) {
 }
 
 fn find_adb_binary() -> Option<String> {
-    if Command::new("adb").arg("version").output().is_ok() {
+    if Command::new("adb")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
         return Some("adb".to_string());
     }
     if let Ok(home) = std::env::var("HOME") {
@@ -196,6 +202,7 @@ fn run_command_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> std::io::Result<Output> {
+    use std::io::Read;
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -203,21 +210,55 @@ fn run_command_with_timeout(
         .stderr(Stdio::piped())
         .spawn()?;
 
+    // Drain stdout/stderr concurrently so >64 KiB output cannot deadlock the child on a full pipe.
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            buf
+        })
+    });
+
     let start = Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("Command timed out after {}s", timeout.as_secs()),
             ));
         }
         thread::sleep(Duration::from_millis(50));
-    }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,11 +337,7 @@ fn adb_connect_once(adb_bin: &str, target: &str) -> Result<String, AdbStatus> {
 /// Automatically flushes stale `offline` transports (a common ADB TCP/IP quirk where
 /// `adb connect` says "already connected" while the transport is stuck offline) and
 /// waits for the TV's USB/Network debugging authorization prompt if `unauthorized`.
-fn ensure_adb_online(
-    adb_bin: &str,
-    target: &str,
-    force_reconnect: bool,
-) -> Result<(), AdbStatus> {
+fn ensure_adb_online(adb_bin: &str, target: &str, force_reconnect: bool) -> Result<(), AdbStatus> {
     let initial_state = query_adb_target_state(adb_bin, target);
     if !force_reconnect && initial_state == AdbTargetState::Online {
         return Ok(());
@@ -482,7 +519,7 @@ fn run_adb_flow(
         });
     }
 
-    let _ = run_command_with_timeout(
+    let launch_res = run_command_with_timeout(
         &adb_bin,
         &[
             "-s",
@@ -495,6 +532,13 @@ fn run_adb_flow(
         ],
         Duration::from_secs(10),
     );
+    if !matches!(launch_res, Ok(ref o) if o.status.success()) {
+        log::warn!(
+            "APK installed on {}, but auto-launch returned: {:?}",
+            target,
+            launch_res
+        );
+    }
 
     Ok(AdbStatus::InstalledAndLaunched {
         tv_ip: tv_ip.to_string(),
@@ -507,7 +551,10 @@ mod tests {
 
     #[test]
     fn adb_target_validation_blocks_flags_and_accepts_ipv4() {
-        assert_eq!(parse_adb_target("192.168.1.50").unwrap(), "192.168.1.50:5555");
+        assert_eq!(
+            parse_adb_target("192.168.1.50").unwrap(),
+            "192.168.1.50:5555"
+        );
         assert_eq!(
             parse_adb_target("192.168.1.50:5556").unwrap(),
             "192.168.1.50:5556"
@@ -543,8 +590,12 @@ List of devices attached
         );
 
         assert!(is_transient_offline_error("adb: device offline"));
-        assert!(is_transient_offline_error("error: device '192.168.1.50:5555' not found"));
+        assert!(is_transient_offline_error(
+            "error: device '192.168.1.50:5555' not found"
+        ));
         assert!(is_transient_offline_error("adb: error: closed"));
-        assert!(!is_transient_offline_error("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]"));
+        assert!(!is_transient_offline_error(
+            "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]"
+        ));
     }
 }

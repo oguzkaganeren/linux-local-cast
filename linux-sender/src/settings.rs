@@ -127,11 +127,52 @@ fn default_diag_log() -> bool {
 }
 
 pub fn generate_client_id() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("lc-{:x}-{:x}", nanos, std::process::id())
+    let mut bytes = [0u8; 16];
+    let mut filled: bool;
+    #[cfg(not(target_os = "linux"))]
+    {
+        filled = false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let rc = unsafe {
+                libc::getrandom(
+                    bytes[offset..].as_mut_ptr() as *mut libc::c_void,
+                    bytes.len() - offset,
+                    0,
+                )
+            };
+            if rc > 0 {
+                offset += rc as usize;
+            } else {
+                break;
+            }
+        }
+        filled = offset == bytes.len();
+    }
+    if !filled {
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            filled = f.read_exact(&mut bytes).is_ok();
+        }
+    }
+    if filled {
+        let mut hex = String::with_capacity(3 + bytes.len() * 2);
+        hex.push_str("lc-");
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{:02x}", b);
+        }
+        hex
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("lc-{:x}-{:x}", nanos, std::process::id())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +232,8 @@ pub struct AppSettings {
     pub adb_tv_ip: String,
     #[serde(default)]
     pub adb_apk_path: String,
+    #[serde(default)]
+    pub pair_tokens: std::collections::HashMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -223,6 +266,7 @@ impl Default for AppSettings {
             manual_ip: String::new(),
             adb_tv_ip: String::new(),
             adb_apk_path: String::new(),
+            pair_tokens: std::collections::HashMap::new(),
         }
     }
 }
@@ -303,31 +347,76 @@ pub fn save(settings: &AppSettings) {
 }
 
 pub fn save_to(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let tmp_name = format!(
-        "{}.tmp.{}",
+        "{}.tmp.{}.{}.{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("settings.json"),
-        std::process::id()
+        std::process::id(),
+        seq,
+        nanos
     );
     let tmp_path = path.with_file_name(tmp_name);
 
-    {
-        let mut file = fs::File::create(&tmp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(json.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
+}
+
+pub fn get_pair_token(target_ip: &str) -> Option<String> {
+    load().pair_tokens.get(target_ip.trim()).cloned()
+}
+
+pub fn save_pair_token(target_ip: &str, token: &str) {
+    let key = target_ip.trim();
+    if key.is_empty() || token.is_empty() {
+        return;
+    }
+    let mut s = load();
+    s.pair_tokens.insert(key.to_string(), token.to_string());
+    save(&s);
 }
 
 #[cfg(test)]
@@ -341,7 +430,12 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir()
-            .join(format!("localcast-test-{}-{}-{}", tag, std::process::id(), nanos))
+            .join(format!(
+                "localcast-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                nanos
+            ))
             .join("settings.json")
     }
 
@@ -376,6 +470,7 @@ mod tests {
             manual_ip: "192.168.1.42".to_string(),
             adb_tv_ip: "192.168.1.50".to_string(),
             adb_apk_path: "/tmp/localcast-tv.apk".to_string(),
+            pair_tokens: std::collections::HashMap::new(),
         };
 
         save_to(&path, &saved).expect("save settings");

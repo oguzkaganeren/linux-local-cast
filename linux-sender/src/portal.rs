@@ -34,7 +34,7 @@ pub async fn request_screen_cast(
         .await
         .map_err(|e| StreamError::PortalUnavailable(e.to_string()))?;
 
-    let session = proxy
+    let mut session = proxy
         .create_session()
         .await
         .map_err(|e| StreamError::PortalSessionFailed(e.to_string()))?;
@@ -63,13 +63,18 @@ pub async fn request_screen_cast(
         )
         .await
     {
+        let _ = session.close().await;
         if virtual_display {
-            // Some portals reject SourceType::Virtual; retry cleanly with Monitor | Window
+            // Some portals reject SourceType::Virtual; open a fresh session per spec and retry
             log::warn!(
                 "Portal rejected SourceType::Virtual ({}); retrying with Monitor | Window",
                 first_err
             );
-            proxy
+            session = proxy
+                .create_session()
+                .await
+                .map_err(|e| StreamError::PortalSessionFailed(e.to_string()))?;
+            if let Err(e) = proxy
                 .select_sources(
                     &session,
                     CursorMode::Embedded,
@@ -79,25 +84,38 @@ pub async fn request_screen_cast(
                     persist_mode,
                 )
                 .await
-                .map_err(|e| StreamError::PortalSelectSourcesFailed(e.to_string()))?;
+            {
+                let _ = session.close().await;
+                return Err(StreamError::PortalSelectSourcesFailed(e.to_string()));
+            }
         } else {
-            return Err(StreamError::PortalSelectSourcesFailed(first_err.to_string()));
+            return Err(StreamError::PortalSelectSourcesFailed(
+                first_err.to_string(),
+            ));
         }
     }
 
-    let response = proxy
-        .start(&session, &WindowIdentifier::default())
-        .await
-        .map_err(|e| StreamError::PortalCancelled(e.to_string()))?
-        .response()
-        .map_err(|e| StreamError::PortalDenied(e.to_string()))?;
+    let start_req = match proxy.start(&session, &WindowIdentifier::default()).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(StreamError::PortalCancelled(e.to_string()));
+        }
+    };
+    let response = match start_req.response() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(StreamError::PortalDenied(e.to_string()));
+        }
+    };
 
     let new_restore_token = response.restore_token().map(ToOwned::to_owned);
 
-    let stream = response
-        .streams()
-        .first()
-        .ok_or(StreamError::PortalNoStream)?;
+    let Some(stream) = response.streams().first() else {
+        let _ = session.close().await;
+        return Err(StreamError::PortalNoStream);
+    };
 
     let node_id = stream.pipe_wire_node_id();
     let (width, height) = match stream.size() {
@@ -105,10 +123,13 @@ pub async fn request_screen_cast(
         None => (None, None),
     };
 
-    let pipewire_fd = proxy
-        .open_pipe_wire_remote(&session)
-        .await
-        .map_err(|e| StreamError::PipeWireFdOpenFailed(e.to_string()))?;
+    let pipewire_fd = match proxy.open_pipe_wire_remote(&session).await {
+        Ok(fd) => fd,
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(StreamError::PipeWireFdOpenFailed(e.to_string()));
+        }
+    };
 
     Ok(PortalScreenCast {
         pipewire_fd,

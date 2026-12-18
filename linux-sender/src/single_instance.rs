@@ -1,5 +1,7 @@
+use crate::protocol::read_bounded_line;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,7 +54,34 @@ pub fn socket_path() -> PathBuf {
         }
     }
     let uid = unsafe { libc::geteuid() };
-    std::env::temp_dir().join(format!("localcast-{}.sock", uid))
+    let fallback_dir = std::env::temp_dir().join(format!("localcast-run-{}", uid));
+    let _ = fs::create_dir_all(&fallback_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&fallback_dir, fs::Permissions::from_mode(0o700));
+    }
+    fallback_dir.join("localcast.sock")
+}
+
+#[cfg(target_os = "linux")]
+fn peer_matches_euid(stream: &UnixStream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    rc == 0 && cred.uid == unsafe { libc::geteuid() }
 }
 
 /// Attempts to send a command to an already-running LocalCast instance.
@@ -84,27 +113,86 @@ impl SingleInstanceGuard {
     }
 
     fn bind_at(path: PathBuf) -> Option<Self> {
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            use std::os::unix::fs::MetadataExt;
+            let euid = unsafe { libc::geteuid() };
+            if let Ok(meta) = fs::metadata(parent) {
+                let is_temp_root = parent == std::env::temp_dir();
+                if !is_temp_root && meta.uid() != euid {
+                    log::warn!(
+                        "Refusing to bind single-instance socket in directory not owned by current user: {}",
+                        parent.display()
+                    );
+                    return None;
+                }
+            }
+        }
+
         if path.exists() {
-            let _ = fs::remove_file(&path);
+            match UnixStream::connect(&path) {
+                Ok(_) => {
+                    // Another live instance owns this socket.
+                    return None;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ConnectionRefused
+                        || e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    let _ = fs::remove_file(&path);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Existing single-instance socket {} could not be probed ({}); refusing to overwrite",
+                        path.display(),
+                        e
+                    );
+                    return None;
+                }
+            }
         }
         let listener = match UnixListener::bind(&path) {
             Ok(l) => l,
             Err(e) => {
-                log::warn!("Single-instance socket unavailable ({}): {}", path.display(), e);
+                log::warn!(
+                    "Single-instance socket unavailable ({}): {}",
+                    path.display(),
+                    e
+                );
                 return None;
             }
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
 
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             for conn in listener.incoming() {
-                let Ok(stream) = conn else {
-                    break;
+                let stream = match conn {
+                    Ok(s) => s,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
                 };
+                #[cfg(target_os = "linux")]
+                if !peer_matches_euid(&stream) {
+                    log::warn!("Rejected single-instance IPC connection from different UID");
+                    continue;
+                }
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_ok() {
+                if let Ok(line) = read_bounded_line(&mut reader, 1024) {
                     if let Some(cmd) = decode_command(&line) {
                         if tx.send(cmd).is_err() {
                             break;
@@ -164,7 +252,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let sock = std::env::temp_dir().join(format!("lc-ipc-{}-{}.sock", std::process::id(), nanos));
+        let sock =
+            std::env::temp_dir().join(format!("lc-ipc-{}-{}.sock", std::process::id(), nanos));
         let guard = SingleInstanceGuard::bind_at(sock.clone()).expect("bind ipc socket");
 
         assert!(try_send_to_path(&sock, &InstanceCommand::ShowWindow));

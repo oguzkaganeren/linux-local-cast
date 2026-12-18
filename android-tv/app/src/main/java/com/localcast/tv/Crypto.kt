@@ -2,7 +2,10 @@ package com.localcast.tv
 
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Arrays
+import javax.crypto.Cipher
 import javax.crypto.Mac
+import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
@@ -14,10 +17,207 @@ object Crypto {
     const val NONCE_LEN = 12
     const val TAG_LEN = 16
 
-    fun generateRandomNonceHex(): String {
-        val bytes = ByteArray(16)
-        SecureRandom().nextBytes(bytes)
-        return encodeHex(bytes)
+    private val X25519_BASEPOINT = ByteArray(32).apply { this[0] = 9 }
+    private val secureRandom = SecureRandom()
+
+    fun generateRandomBytes(len: Int): ByteArray = ByteArray(len).also { secureRandom.nextBytes(it) }
+
+    fun generateRandomNonceHex(): String = encodeHex(generateRandomBytes(16))
+
+    private fun feCar(o: LongArray) {
+        for (i in 0 until 16) {
+            o[i] += 1L shl 16
+            val c = o[i] shr 16
+            if (i < 15) {
+                o[i + 1] += c - 1L
+            } else {
+                o[0] += (c - 1L) * 38L
+            }
+            o[i] -= c shl 16
+        }
+    }
+
+    private fun feSel(p: LongArray, q: LongArray, b: Long) {
+        val c = (b - 1L).inv()
+        for (i in 0 until 16) {
+            val t = c and (p[i] xor q[i])
+            p[i] = p[i] xor t
+            q[i] = q[i] xor t
+        }
+    }
+
+    private fun feUnpack(o: LongArray, n: ByteArray) {
+        for (i in 0 until 16) {
+            o[i] = (n[2 * i].toLong() and 0xFFL) + ((n[2 * i + 1].toLong() and 0xFFL) shl 8)
+        }
+        o[15] = o[15] and 0x7FFFL
+    }
+
+    private fun fePack(o: ByteArray, n: LongArray) {
+        val t = n.copyOf()
+        val m = LongArray(16)
+        feCar(t); feCar(t); feCar(t)
+        repeat(2) {
+            m[0] = t[0] - 0xFFEDL
+            for (i in 1 until 15) {
+                m[i] = t[i] - 0xFFFFL - ((m[i - 1] shr 16) and 1L)
+                m[i - 1] = m[i - 1] and 0xFFFFL
+            }
+            m[15] = t[15] - 0x7FFFL - ((m[14] shr 16) and 1L)
+            val b = (m[15] shr 16) and 1L
+            m[14] = m[14] and 0xFFFFL
+            feSel(t, m, 1L - b)
+        }
+        for (i in 0 until 16) {
+            o[2 * i] = (t[i] and 0xFFL).toByte()
+            o[2 * i + 1] = ((t[i] shr 8) and 0xFFL).toByte()
+        }
+    }
+
+    private fun feAdd(o: LongArray, a: LongArray, b: LongArray) {
+        for (i in 0 until 16) o[i] = a[i] + b[i]
+    }
+
+    private fun feSub(o: LongArray, a: LongArray, b: LongArray) {
+        for (i in 0 until 16) o[i] = a[i] - b[i]
+    }
+
+    private fun feMul(o: LongArray, a: LongArray, b: LongArray) {
+        val t = LongArray(31)
+        for (i in 0 until 16) {
+            val ai = a[i]
+            for (j in 0 until 16) {
+                t[i + j] += ai * b[j]
+            }
+        }
+        for (i in 0 until 15) {
+            t[i] += 38L * t[i + 16]
+        }
+        System.arraycopy(t, 0, o, 0, 16)
+        feCar(o); feCar(o)
+    }
+
+    private fun feSq(o: LongArray, a: LongArray) = feMul(o, a, a)
+
+    private fun feInv(o: LongArray, input: LongArray) {
+        val c = input.copyOf()
+        for (a in 253 downTo 0) {
+            feSq(c, c)
+            if (a != 2 && a != 4) feMul(c, c, input)
+        }
+        System.arraycopy(c, 0, o, 0, 16)
+    }
+
+    /** Constant-time RFC 7748 X25519; returns null for all-zero low-order shared secret. */
+    fun x25519(scalar: ByteArray, point: ByteArray): ByteArray? {
+        if (scalar.size != 32 || point.size != 32) return null
+        val z = scalar.copyOf()
+        z[31] = ((z[31].toInt() and 127) or 64).toByte()
+        z[0] = (z[0].toInt() and 248).toByte()
+
+        val x = LongArray(16).also { feUnpack(it, point) }
+        val a = LongArray(16).apply { this[0] = 1L }
+        val b = x.copyOf()
+        val c = LongArray(16)
+        val d = LongArray(16).apply { this[0] = 1L }
+        val e = LongArray(16)
+        val f = LongArray(16)
+        val c121665 = LongArray(16).apply { this[0] = 0xDB41L; this[1] = 1L }
+
+        for (i in 254 downTo 0) {
+            val r = ((z[i ushr 3].toInt() ushr (i and 7)) and 1).toLong()
+            feSel(a, b, r)
+            feSel(c, d, r)
+            feAdd(e, a, c)
+            feSub(a, a, c)
+            feAdd(c, b, d)
+            feSub(b, b, d)
+            feSq(d, e)
+            feSq(f, a)
+            feMul(a, c, a)
+            feMul(c, b, e)
+            feAdd(e, a, c)
+            feSub(a, a, c)
+            feSq(b, a)
+            feSub(c, d, f)
+            feMul(a, c, c121665)
+            feAdd(a, a, d)
+            feMul(c, c, a)
+            feMul(a, d, f)
+            feMul(d, b, x)
+            feSq(b, e)
+            feSel(a, b, r)
+            feSel(c, d, r)
+        }
+        val inv = LongArray(16)
+        feInv(inv, c)
+        feMul(a, a, inv)
+        val out = ByteArray(32)
+        fePack(out, a)
+        Arrays.fill(z, 0.toByte())
+
+        var acc = 0
+        for (byte in out) acc = acc or (byte.toInt() and 0xFF)
+        return if (acc == 0) null else out
+    }
+
+    fun x25519Keypair(): Pair<ByteArray, ByteArray> {
+        val sk = generateRandomBytes(32)
+        val pk = x25519(sk, X25519_BASEPOINT)
+            ?: throw IllegalStateException("X25519 basepoint multiplication failed")
+        return Pair(sk, pk)
+    }
+
+    fun computeAuthProof(
+        shared: ByteArray,
+        clientPk: ByteArray,
+        serverPk: ByteArray,
+        clientNonce: ByteArray,
+        serverNonce: ByteArray,
+        secret: ByteArray
+    ): ByteArray {
+        val label = "LocalCast-Auth-v2".toByteArray(Charsets.US_ASCII)
+        val msg = ByteArray(label.size + 64 + clientNonce.size + serverNonce.size + secret.size)
+        var pos = 0
+        System.arraycopy(label, 0, msg, pos, label.size); pos += label.size
+        System.arraycopy(clientPk, 0, msg, pos, 32); pos += 32
+        System.arraycopy(serverPk, 0, msg, pos, 32); pos += 32
+        System.arraycopy(clientNonce, 0, msg, pos, clientNonce.size); pos += clientNonce.size
+        System.arraycopy(serverNonce, 0, msg, pos, serverNonce.size); pos += serverNonce.size
+        System.arraycopy(secret, 0, msg, pos, secret.size)
+        return try {
+            hmacSha256(shared, msg)
+        } finally {
+            Arrays.fill(msg, 0.toByte())
+        }
+    }
+
+    fun deriveSessionKeyV2(
+        shared: ByteArray,
+        secret: ByteArray,
+        clientNonce: ByteArray,
+        serverNonce: ByteArray
+    ): ByteArray {
+        val label = "LocalCast-v2-Salt".toByteArray(Charsets.US_ASCII)
+        val salt = ByteArray(label.size + clientNonce.size + serverNonce.size)
+        System.arraycopy(label, 0, salt, 0, label.size)
+        System.arraycopy(clientNonce, 0, salt, label.size, clientNonce.size)
+        System.arraycopy(serverNonce, 0, salt, label.size + clientNonce.size, serverNonce.size)
+
+        val ikm = ByteArray(shared.size + secret.size)
+        System.arraycopy(shared, 0, ikm, 0, shared.size)
+        System.arraycopy(secret, 0, ikm, shared.size, secret.size)
+        val prk = hmacSha256(salt, ikm)
+        Arrays.fill(ikm, 0.toByte())
+        val infoPrefix = "LocalCast-AEAD-Key-v2".toByteArray(Charsets.US_ASCII)
+        val info = ByteArray(infoPrefix.size + 1)
+        System.arraycopy(infoPrefix, 0, info, 0, infoPrefix.size)
+        info[infoPrefix.size] = 0x01
+        return try {
+            hmacSha256(prk, info)
+        } finally {
+            Arrays.fill(prk, 0.toByte())
+        }
     }
 
     fun encodeHex(bytes: ByteArray): String {
@@ -63,9 +263,12 @@ object Crypto {
         System.arraycopy(clientNonce, 0, salt, prefix.size, clientNonce.size)
         System.arraycopy(serverNonce, 0, salt, prefix.size + clientNonce.size, serverNonce.size)
 
-        var prk = hmacSha256(salt, secret.toByteArray(Charsets.UTF_8))
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(salt, "HmacSHA256"))
+        var prk = mac.doFinal(secret.toByteArray(Charsets.UTF_8))
         for (i in 0 until 4096) {
-            prk = hmacSha256(prk, salt)
+            mac.init(SecretKeySpec(prk, "HmacSHA256"))
+            prk = mac.doFinal(salt)
         }
 
         val infoPrefix = "LocalCast-AEAD-Key-v1".toByteArray(Charsets.US_ASCII)
@@ -339,11 +542,9 @@ object Crypto {
         if (totalLen < TAG_LEN) return -1
         val ctLen = totalLen - TAG_LEN
         val expected = poly1305AeadTag(key, nonce, aad, aadLen, buf, offset, ctLen)
-        var diff = 0
-        for (i in 0 until TAG_LEN) {
-            diff = diff or (expected[i].toInt() xor buf[offset + ctLen + i].toInt())
-        }
-        if (diff != 0) return -1
+        val actual = ByteArray(TAG_LEN)
+        System.arraycopy(buf, offset + ctLen, actual, 0, TAG_LEN)
+        if (!MessageDigest.isEqual(expected, actual)) return -1
         chacha20Xor(key, 1, nonce, buf, offset, ctLen)
         return ctLen
     }
@@ -373,17 +574,60 @@ object Crypto {
     }
 }
 
-class StreamCipher(val key: ByteArray) {
+class StreamCipher(rawKey: ByteArray) {
+    private val key: ByteArray = rawKey.copyOf()
+    private val keySpec = SecretKeySpec(key, "ChaCha20")
+    private val nativeRxCipher: Cipher? = try {
+        Cipher.getInstance("ChaCha20-Poly1305")
+    } catch (_: Exception) {
+        null
+    }
+    private val nativeTxCipher: Cipher? = try {
+        Cipher.getInstance("ChaCha20-Poly1305")
+    } catch (_: Exception) {
+        null
+    }
     private var rxSeq: Long = 0L
     private var txSeq: Long = 0L
 
     fun decryptTcpInPlace(headerAad: ByteArray, buf: ByteArray, totalLen: Int): Int {
-        val nonce = Crypto.tcpNonce(0x01, rxSeq++)
-        return Crypto.decryptInPlace(key, nonce, headerAad, 13, buf, 0, totalLen)
+        val nonce = Crypto.tcpNonce(0x01, rxSeq)
+        val cipher = nativeRxCipher
+        val plainLen = if (cipher != null) {
+            if (totalLen < Crypto.TAG_LEN) return -1
+            try {
+                cipher.init(Cipher.DECRYPT_MODE, keySpec, IvParameterSpec(nonce))
+                cipher.updateAAD(headerAad, 0, 13)
+                cipher.doFinal(buf, 0, totalLen, buf, 0)
+            } catch (_: Exception) {
+                -1
+            }
+        } else {
+            Crypto.decryptInPlace(key, nonce, headerAad, 13, buf, 0, totalLen)
+        }
+        if (plainLen >= 0) {
+            rxSeq++
+        }
+        return plainLen
     }
 
     fun encryptTcp(headerAad: ByteArray, plaintext: ByteArray): ByteArray {
         val nonce = Crypto.tcpNonce(0x02, txSeq++)
-        return Crypto.encrypt(key, nonce, headerAad, plaintext)
+        val cipher = nativeTxCipher
+        return if (cipher != null) {
+            try {
+                cipher.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(nonce))
+                cipher.updateAAD(headerAad, 0, 13)
+                cipher.doFinal(plaintext)
+            } catch (_: Exception) {
+                Crypto.encrypt(key, nonce, headerAad, plaintext)
+            }
+        } else {
+            Crypto.encrypt(key, nonce, headerAad, plaintext)
+        }
+    }
+
+    fun clear() {
+        Arrays.fill(key, 0.toByte())
     }
 }
