@@ -158,6 +158,8 @@ pub struct HandshakeReply {
     pub enc_pubkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_token_enc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -699,5 +701,51 @@ mod tests {
             read_bounded_line(&mut ok_reader, MAX_HANDSHAKE_LINE_SIZE).unwrap(),
             ok_line
         );
+    }
+
+    #[test]
+    fn incremental_frame_reader_survives_partial_would_block() {
+        struct TrickleReader {
+            data: Vec<u8>,
+            pos: usize,
+            toggle: bool,
+        }
+        impl Read for TrickleReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.toggle = !self.toggle;
+                if self.toggle && self.pos < self.data.len() {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "wait"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = 3.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        let mut wire = Vec::new();
+        let payload = b"hello incremental frame reader!".to_vec();
+        write_frame(&mut wire, FRAME_TYPE_STATS, 42_000, &payload).unwrap();
+        let mut trickle = TrickleReader {
+            data: wire,
+            pos: 0,
+            toggle: false,
+        };
+        let mut fr = IncrementalFrameReader::new();
+        loop {
+            match fr.read_next(&mut trickle, None) {
+                Ok((ft, pts, got)) => {
+                    assert_eq!(ft, FRAME_TYPE_STATS);
+                    assert_eq!(pts, 42_000);
+                    assert_eq!(got, payload);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("unexpected error: {}", e),
+            }
+        }
     }
 }

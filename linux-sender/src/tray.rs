@@ -39,6 +39,7 @@ pub struct TraySnapshot {
     pub virtual_display: bool,
     pub adaptive_bitrate: bool,
     pub audio_enabled: bool,
+    pub audio_live_toggleable: bool,
     pub remember_screen: bool,
     pub mute_pc_while_casting: bool,
     pub auto_reconnect: bool,
@@ -237,6 +238,7 @@ impl Tray for LocalCastTray {
             CheckmarkItem {
                 label: t.system_audio.into(),
                 checked: self.state.audio_enabled,
+                enabled: !self.state.is_streaming || self.state.audio_live_toggleable,
                 activate: Box::new(|this: &mut Self| {
                     this.send(TrayCommand::ToggleAudio);
                 }),
@@ -257,7 +259,7 @@ impl Tray for LocalCastTray {
             .into(),
         );
 
-        let bitrates = [6u32, 12, 18, 25, 40];
+        let bitrates = crate::settings::BITRATE_OPTIONS;
         let bitrate_selected = bitrates
             .iter()
             .position(|&b| b == self.state.bitrate_mbps)
@@ -324,7 +326,7 @@ impl Tray for LocalCastTray {
             .into(),
         );
 
-        let fps_values = [30u32, 60, 120];
+        let fps_values = crate::settings::FPS_OPTIONS;
         let fps_selected = fps_values
             .iter()
             .position(|&f| f == self.state.fps)
@@ -904,6 +906,6 @@ mod tests {
         assert_eq!(idle.data.len(), 32 * 32 * 4);
         assert_eq!(active.data.len(), 32 * 32 * 4);
         assert_ne!(idle.data, active.data);
-        assert!(idle.data.chunks_exact(4).any(|px| px[0] == 0xFF));
+        assert!(idle.data.as_chunks::<4>().0.iter().any(|px| px[0] == 0xFF));
     }
 }

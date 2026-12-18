@@ -37,7 +37,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
                 chunk[i * 4],
@@ -279,11 +279,11 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> Option<[u8; 32]> {
     let mut d = [0i64; 16];
     let mut e = [0i64; 16];
     let mut f = [0i64; 16];
-    let mut _121665 = [0i64; 16];
+    let mut a24 = [0i64; 16];
     a[0] = 1;
     d[0] = 1;
-    _121665[0] = 0xdb41;
-    _121665[1] = 1;
+    a24[0] = 0xdb41;
+    a24[1] = 1;
 
     for i in (0..=254).rev() {
         let r = ((z[i >> 3] >> (i & 7)) & 1) as i64;
@@ -316,7 +316,7 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> Option<[u8; 32]> {
         let f_in = f;
         fe_sub(&mut c, &d_in, &f_in);
         let c_in = c;
-        fe_mul(&mut a, &c_in, &_121665);
+        fe_mul(&mut a, &c_in, &a24);
         let a_in = a;
         fe_add(&mut a, &a_in, &d_in);
         let c_in = c;

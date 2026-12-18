@@ -38,6 +38,9 @@ package() {
   fi
   install -Dm755 "$root/localcast" "$pkgdir/usr/bin/localcast"
   install -Dm644 "$root/localcast.desktop" "$pkgdir/usr/share/applications/localcast.desktop"
+  if [ -f "$root/localcast.png" ]; then
+    install -Dm644 "$root/localcast.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/localcast.png"
+  fi
   if [ -f "$root/LICENSE" ]; then
     install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   fi

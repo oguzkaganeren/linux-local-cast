@@ -417,7 +417,7 @@ where
             .ok_or_else(|| "Invalid server auth nonce".to_string())?;
         let mut shared =
             x25519(&client_sk, &s_pk).ok_or_else(|| "Invalid X25519 peer key".to_string())?;
-        let secret = crate::settings::get_pair_token(target_ip)
+        let secret = crate::settings::get_pair_token_for(reply.device_id.as_deref(), target_ip)
             .or_else(|| pin.filter(|p| !p.trim().is_empty()))
             .ok_or_else(|| "PIN required for network test".to_string())?;
         let proof = compute_auth_proof(
@@ -712,6 +712,7 @@ mod tests {
                 enc_nonce: None,
                 enc_pubkey: None,
                 pair_token_enc: None,
+                device_id: None,
             };
             writer
                 .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())

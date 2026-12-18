@@ -5,6 +5,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub const FPS_OPTIONS: &[u32] = &[30, 60, 120];
+pub const BITRATE_OPTIONS: &[u32] = &[6, 12, 18, 25, 40];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionPreset {
     #[serde(rename = "native")]
@@ -273,10 +276,10 @@ impl Default for AppSettings {
 
 impl AppSettings {
     fn sanitized(mut self) -> Self {
-        if !matches!(self.fps, 30 | 60 | 120) {
+        if !FPS_OPTIONS.contains(&self.fps) {
             self.fps = default_fps();
         }
-        if !matches!(self.bitrate_mbps, 6 | 12 | 18 | 25 | 40) {
+        if !BITRATE_OPTIONS.contains(&self.bitrate_mbps) {
             self.bitrate_mbps = default_bitrate_mbps();
         }
         self
@@ -405,18 +408,66 @@ pub fn save_to(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn get_pair_token(target_ip: &str) -> Option<String> {
-    load().pair_tokens.get(target_ip.trim()).cloned()
+static HAS_PAIR_TOKENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HAS_PAIR_TOKENS_INIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn get_pair_token_for(device_id: Option<&str>, target_ip: &str) -> Option<String> {
+    let s = load();
+    HAS_PAIR_TOKENS.store(
+        !s.pair_tokens.is_empty(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    HAS_PAIR_TOKENS_INIT.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(id) = device_id.map(str::trim).filter(|id| !id.is_empty()) {
+        if let Some(tok) = s.pair_tokens.get(&format!("id:{}", id)) {
+            return Some(tok.clone());
+        }
+    }
+    s.pair_tokens.get(target_ip.trim()).cloned()
 }
 
-pub fn save_pair_token(target_ip: &str, token: &str) {
-    let key = target_ip.trim();
-    if key.is_empty() || token.is_empty() {
+pub fn save_pair_token_for(device_id: Option<&str>, target_ip: &str, token: &str) {
+    let ip_key = target_ip.trim();
+    if token.is_empty() {
         return;
     }
     let mut s = load();
-    s.pair_tokens.insert(key.to_string(), token.to_string());
+    if let Some(id) = device_id.map(str::trim).filter(|id| !id.is_empty()) {
+        s.pair_tokens
+            .insert(format!("id:{}", id), token.to_string());
+        if !ip_key.is_empty() {
+            s.pair_tokens.remove(ip_key);
+        }
+    } else if !ip_key.is_empty() {
+        s.pair_tokens.insert(ip_key.to_string(), token.to_string());
+    }
+    HAS_PAIR_TOKENS.store(
+        !s.pair_tokens.is_empty(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    HAS_PAIR_TOKENS_INIT.store(true, std::sync::atomic::Ordering::Release);
     save(&s);
+}
+
+pub fn clear_all_pair_tokens() {
+    let mut s = load();
+    if !s.pair_tokens.is_empty() {
+        s.pair_tokens.clear();
+        save(&s);
+    }
+    HAS_PAIR_TOKENS.store(false, std::sync::atomic::Ordering::Relaxed);
+    HAS_PAIR_TOKENS_INIT.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn has_pair_tokens() -> bool {
+    if !HAS_PAIR_TOKENS_INIT.load(std::sync::atomic::Ordering::Acquire) {
+        let has = !load().pair_tokens.is_empty();
+        HAS_PAIR_TOKENS.store(has, std::sync::atomic::Ordering::Relaxed);
+        HAS_PAIR_TOKENS_INIT.store(true, std::sync::atomic::Ordering::Release);
+        return has;
+    }
+    HAS_PAIR_TOKENS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -510,6 +561,23 @@ mod tests {
         let loaded = load_from(&path);
         assert_eq!(loaded, AppSettings::default());
 
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_enforces_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_settings_path("perms");
+        save_to(&path, &AppSettings::default()).expect("save settings");
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(dir_mode, 0o700);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

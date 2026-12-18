@@ -28,7 +28,34 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
     }
 
     private val active = LinkedHashMap<Int, FrameSlot>()
+    private val chunkPool = ArrayDeque<ByteArray>(CHUNK_POOL_MAX)
+    private var assembledBuf = ByteArray(256 * 1024)
     private var lastDeliveredId = 0
+
+    private fun borrowChunk(minLen: Int): ByteArray {
+        if (minLen <= CHUNK_BUF_SIZE) {
+            chunkPool.removeFirstOrNull()?.let { return it }
+            return ByteArray(CHUNK_BUF_SIZE)
+        }
+        return ByteArray(minLen)
+    }
+
+    private fun recycleSlot(slot: FrameSlot) {
+        for (i in slot.data.indices) {
+            val arr = slot.data[i]
+            if (arr != null && arr.size == CHUNK_BUF_SIZE && chunkPool.size < CHUNK_POOL_MAX) {
+                chunkPool.addLast(arr)
+            }
+            slot.data[i] = null
+        }
+        for (i in slot.parity.indices) {
+            val arr = slot.parity[i]
+            if (arr != null && arr.size == CHUNK_BUF_SIZE && chunkPool.size < CHUNK_POOL_MAX) {
+                chunkPool.addLast(arr)
+            }
+            slot.parity[i] = null
+        }
+    }
     var fecRecoveredPackets: Long = 0L
         private set
     var unrecoverableDroppedFrames: Long = 0L
@@ -95,7 +122,7 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
             while (active.size >= 6) {
                 val anchor = lastDeliveredId
                 val oldestKey = active.keys.minByOrNull { it - anchor } ?: break
-                active.remove(oldestKey)
+                active.remove(oldestKey)?.let { recycleSlot(it) }
             }
             slot = FrameSlot(frameId, ptsUs, fragCount, stride)
             active[frameId] = slot
@@ -107,7 +134,7 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
         if (flags == Protocol.UDP_FLAG_DATA) {
             if (fragIdx !in 0 until fragCount) return null
             if (slot.data[fragIdx] == null) {
-                val copy = ByteArray(bodyLen)
+                val copy = borrowChunk(bodyLen)
                 System.arraycopy(buf, Protocol.UDP_HEADER_LEN, copy, 0, bodyLen)
                 slot.data[fragIdx] = copy
                 slot.dataLen[fragIdx] = bodyLen
@@ -117,7 +144,7 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
         } else if (flags == Protocol.UDP_FLAG_PARITY) {
             if (fragIdx !in 0 until slot.stride || bodyLen < 2) return null
             if (slot.parity[fragIdx] == null) {
-                val copy = ByteArray(bodyLen)
+                val copy = borrowChunk(bodyLen)
                 System.arraycopy(buf, Protocol.UDP_HEADER_LEN, copy, 0, bodyLen)
                 slot.parity[fragIdx] = copy
                 slot.parityLen[fragIdx] = bodyLen
@@ -151,7 +178,7 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
                     j += slot.stride
                 }
                 if (recLen in 0..(pLen - 2)) {
-                    val rec = ByteArray(recLen)
+                    val rec = borrowChunk(recLen)
                     System.arraycopy(parity, 2, rec, 0, recLen)
                     var k = groupIdx
                     while (k < slot.fragCount) {
@@ -179,6 +206,7 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
             while (it.hasNext()) {
                 val entry = it.next()
                 if ((entry.key - frameId) <= 0) {
+                    recycleSlot(entry.value)
                     it.remove()
                 }
             }
@@ -201,22 +229,30 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
             for (i in 0 until slot.fragCount) {
                 totalLen += slot.dataLen[i]
                 if (totalLen > Protocol.MAX_FRAME_SIZE) {
+                    recycleSlot(slot)
                     unrecoverableDroppedFrames++
                     return null
                 }
             }
-            val assembled = ByteArray(totalLen)
+            if (totalLen > assembledBuf.size) {
+                assembledBuf = ByteArray(maxOf(totalLen, assembledBuf.size * 2).coerceAtMost(Protocol.MAX_FRAME_SIZE))
+            }
             var pos = 0
             for (i in 0 until slot.fragCount) {
                 val chunk = slot.data[i] ?: continue
                 val cLen = slot.dataLen[i]
-                System.arraycopy(chunk, 0, assembled, pos, cLen)
+                System.arraycopy(chunk, 0, assembledBuf, pos, cLen)
                 pos += cLen
+            }
+            recycleSlot(slot)
+            val resultBuf = assembledBuf
+            if (assembledBuf.size > 2 * 1024 * 1024 && totalLen <= 256 * 1024) {
+                assembledBuf = ByteArray(256 * 1024)
             }
             return CompletedFrame(
                 frameId = frameId,
                 ptsUs = slot.ptsUs,
-                data = assembled,
+                data = resultBuf,
                 length = totalLen,
                 hadUnrecoverableGap = hadGap
             )
@@ -228,5 +264,7 @@ class UdpFecReassembler(private val encryptionKey: ByteArray? = null) {
     companion object {
         const val MAX_STRIDE = 32
         const val MAX_FRAG_COUNT = (Protocol.MAX_FRAME_SIZE + 1199) / 1200
+        private const val CHUNK_BUF_SIZE = 2048
+        private const val CHUNK_POOL_MAX = 256
     }
 }

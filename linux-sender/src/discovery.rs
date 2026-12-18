@@ -97,6 +97,17 @@ impl DiscoveryManager {
             spawn_receiver_loop(sock, devices.clone(), "probe");
         }
 
+        // 2. Optional passive beacon listener on UDP 53318 + multicast group so periodic
+        //    1.5s TV beacons are received immediately without waiting for active probes.
+        match create_passive_beacon_socket() {
+            Ok(sock) => spawn_receiver_loop(Arc::new(sock), devices.clone(), "beacon"),
+            Err(e) => log::debug!(
+                "Passive discovery listener on UDP {} unavailable: {}",
+                DISCOVERY_PORT,
+                e
+            ),
+        }
+
         let mgr = Self {
             devices,
             probe_socket,
@@ -253,6 +264,23 @@ fn spawn_receiver_loop(
             }
         }
     });
+}
+
+fn create_passive_beacon_socket() -> std::io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    let _ = socket.set_reuse_port(true);
+    let _ = socket.set_broadcast(true);
+    let addr = SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT));
+    socket.bind(&addr.into())?;
+
+    let std_sock: UdpSocket = socket.into();
+    if let Ok(mcast) = MULTICAST_ADDR.parse::<Ipv4Addr>() {
+        let _ = std_sock.join_multicast_v4(&mcast, &Ipv4Addr::UNSPECIFIED);
+    }
+    std_sock.set_read_timeout(Some(Duration::from_millis(500)))?;
+    Ok(std_sock)
 }
 
 fn create_probe_socket() -> std::io::Result<UdpSocket> {

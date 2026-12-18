@@ -118,21 +118,18 @@ fn run_udp_beacon() -> Result<()> {
             last_beacon = std::time::Instant::now();
         }
 
-        match udp.recv_from(&mut buf) {
-            Ok((len, src)) => {
-                if let Ok(text) = std::str::from_utf8(&buf[..len]) {
-                    if let Ok(probe) = serde_json::from_str::<DiscoveryProbe>(text) {
-                        if probe.msg_type == "localcast_discover" {
-                            println!(
-                                "[Discovery] Received discovery probe from {}, replied.",
-                                src
-                            );
-                            let _ = udp.send_to(&beacon_bytes, src);
-                        }
+        if let Ok((len, src)) = udp.recv_from(&mut buf) {
+            if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+                if let Ok(probe) = serde_json::from_str::<DiscoveryProbe>(text) {
+                    if probe.msg_type == "localcast_discover" {
+                        println!(
+                            "[Discovery] Received discovery probe from {}, replied.",
+                            src
+                        );
+                        let _ = udp.send_to(&beacon_bytes, src);
                     }
                 }
             }
-            Err(_) => {}
         }
     }
 }
@@ -177,6 +174,7 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
             enc_nonce: None,
             enc_pubkey: None,
             pair_token_enc: None,
+            device_id: None,
         };
         writer.write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes())?;
         writer.flush()?;
@@ -220,11 +218,8 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
                         .map(|t| t.elapsed().as_millis() as u32)
                         .unwrap_or(1)
                         .max(1);
-                    let avg_jitter_us = if jitter_samples > 0 {
-                        (jitter_sum_us / jitter_samples) as u32
-                    } else {
-                        0
-                    };
+                    let avg_jitter_us =
+                        jitter_sum_us.checked_div(jitter_samples).unwrap_or(0) as u32;
                     let ack = BenchAckPacket {
                         bytes_received: bench_bytes,
                         duration_ms: dur_ms,
@@ -294,6 +289,7 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
         enc_nonce: server_nonce_hex,
         enc_pubkey: server_pubkey_hex,
         pair_token_enc: None,
+        device_id: None,
     };
     writer.write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes())?;
     writer.flush()?;
@@ -404,7 +400,7 @@ fn handle_client(stream: TcpStream, play_media: bool) -> Result<()> {
             Ok((ftype, pts_us, payload)) => match ftype {
                 FRAME_TYPE_VIDEO => {
                     let c = v_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if c % 60 == 0 {
+                    if c.is_multiple_of(60) {
                         println!("Received video frames: {} | audio chunks: {}", c, a_count);
                     }
                     if let Some((_, ref vsrc, _)) = pipeline_opt {

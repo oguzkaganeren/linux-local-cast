@@ -5,6 +5,10 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
 import android.hardware.input.InputManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.CombinedVibration
@@ -73,6 +77,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
     private var discoveryService: DiscoveryService? = null
     private var streamReceiver: StreamReceiver? = null
     private lateinit var touchGestureDetector: GestureDetector
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     private var currentSurface: Surface? = null
@@ -118,6 +123,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
     private var lastMouseY: Float = Float.NaN
     @Volatile
     private var lastMouseButtons: Int = 0
+    private var mouseRemX: Float = 0f
+    private var mouseRemY: Float = 0f
+    private var scrollRemV: Float = 0f
+    private var scrollRemH: Float = 0f
 
     private val inputDeviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {}
@@ -141,6 +150,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
             ?.registerInputDeviceListener(inputDeviceListener, null)
 
         rootContainer = findViewById(R.id.rootContainer)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            rootContainer.setOnCapturedPointerListener { _, event ->
+                if (isStreaming && event != null && !quickMenuVisible) {
+                    handleMouseEvent(event, captured = true)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
         videoSurface = findViewById(R.id.videoSurface)
         idleOverlay = findViewById(R.id.idleOverlay)
         hudOverlay = findViewById(R.id.hudOverlay)
@@ -244,10 +263,47 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
             it.setAudioDelayMs(audioDelayMs)
             it.start()
         }
+        registerNetworkCallback()
+    }
+
+    private fun refreshDisplayedIp() {
+        val localIp = getLocalIpv4Address() ?: getString(R.string.no_network)
+        ipAddressText.text = "$localIp:${Protocol.STREAM_PORT}"
+    }
+
+    private fun registerNetworkCallback() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = runOnUiThread { refreshDisplayedIp() }
+                override fun onLost(network: Network) = runOnUiThread { refreshDisplayedIp() }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                    runOnUiThread { refreshDisplayedIp() }
+            }
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        } catch (_: Exception) {}
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (isStreaming) {
+            videoSurface.post { applyVideoAspectRatio(lastVideoWidth, lastVideoHeight) }
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        networkCallback?.let { cb ->
+            try {
+                (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                    ?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {}
+        }
+        networkCallback = null
         (getSystemService(Context.INPUT_SERVICE) as? InputManager)
             ?.unregisterInputDeviceListener(inputDeviceListener)
         renameDialog?.dismiss()
@@ -287,6 +343,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         quickMenuVisible = !quickMenuVisible
         quickMenuOverlay.visibility = if (quickMenuVisible) View.VISIBLE else View.GONE
         if (quickMenuVisible) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try { rootContainer.releasePointerCapture() } catch (_: Exception) {}
+            }
             updateQuickMenuUi()
             menuScaleBtn.requestFocus()
         }
@@ -381,6 +440,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
             pinClearTrustedBtn.visibility = View.GONE
         }
     }
+
+    override fun getReceiverDeviceId(): String = discoveryService?.deviceId ?: ""
 
     override fun isPinEnabled(): Boolean = pinEnabled
 
@@ -552,18 +613,34 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         return super.onTouchEvent(event)
     }
 
-    private fun handleMouseEvent(event: MotionEvent) {
-        val x = event.x
-        val y = event.y
-        if (!lastMouseX.isNaN() && !lastMouseY.isNaN()) {
-            val dx = (x - lastMouseX).toInt()
-            val dy = (y - lastMouseY).toInt()
-            if (dx != 0 || dy != 0) {
-                streamReceiver?.sendRemoteInput(encodeMouseMovePayload(dx, dy))
-            }
+    private fun handleMouseEvent(event: MotionEvent, captured: Boolean = false) {
+        if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) {
+            lastMouseX = Float.NaN
+            lastMouseY = Float.NaN
+            mouseRemX = 0f
+            mouseRemY = 0f
+            return
         }
-        lastMouseX = x
-        lastMouseY = y
+        if (captured) {
+            mouseRemX += event.x
+            mouseRemY += event.y
+        } else {
+            val x = event.x
+            val y = event.y
+            if (!lastMouseX.isNaN() && !lastMouseY.isNaN()) {
+                mouseRemX += (x - lastMouseX)
+                mouseRemY += (y - lastMouseY)
+            }
+            lastMouseX = x
+            lastMouseY = y
+        }
+        val dx = mouseRemX.toInt()
+        val dy = mouseRemY.toInt()
+        if (dx != 0 || dy != 0) {
+            mouseRemX -= dx
+            mouseRemY -= dy
+            streamReceiver?.sendRemoteInput(encodeMouseMovePayload(dx, dy))
+        }
 
         val curButtons = event.buttonState
         val diff = curButtons xor lastMouseButtons
@@ -572,6 +649,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
                 streamReceiver?.sendRemoteInput(
                     encodeMouseButtonPayload(1, (curButtons and MotionEvent.BUTTON_PRIMARY) != 0)
                 )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !quickMenuVisible &&
+                    !captured &&
+                    (curButtons and MotionEvent.BUTTON_PRIMARY) != 0
+                ) {
+                    try {
+                        rootContainer.requestPointerCapture()
+                    } catch (_: Exception) {}
+                }
             }
             if ((diff and MotionEvent.BUTTON_SECONDARY) != 0) {
                 streamReceiver?.sendRemoteInput(
@@ -587,9 +673,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         }
 
         if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
-            val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL).toInt()
-            val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL).toInt()
+            scrollRemV += event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            scrollRemH += event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            val vScroll = scrollRemV.toInt()
+            val hScroll = scrollRemH.toInt()
             if (vScroll != 0 || hScroll != 0) {
+                scrollRemV -= vScroll
+                scrollRemH -= hScroll
                 streamReceiver?.sendRemoteInput(encodeMouseScrollPayload(vScroll, hScroll))
             }
         }
@@ -799,6 +889,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         lastMouseX = Float.NaN
         lastMouseY = Float.NaN
         lastMouseButtons = 0
+        mouseRemX = 0f
+        mouseRemY = 0f
+        scrollRemV = 0f
+        scrollRemH = 0f
         synchronized(padSlots) {
             padSlots.clear()
             activeGamepadCount = 0
@@ -884,6 +978,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
         runOnUiThread {
             if (isDestroyed || isFinishing) return@runOnUiThread
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try { rootContainer.releasePointerCapture() } catch (_: Exception) {}
+            }
             hudOverlay.visibility = View.GONE
             quickMenuOverlay.visibility = View.GONE
             idleOverlay.visibility = View.VISIBLE
@@ -945,17 +1042,25 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, StreamCallback
     private fun getLocalIpv4Address(): String? {
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            var fallback: String? = null
             for (ni in interfaces) {
                 if (!ni.isUp || ni.isLoopback) continue
+                val name = ni.name.lowercase()
+                val isVirtual = name.startsWith("tun") || name.startsWith("tap") ||
+                    name.startsWith("wg") || name.startsWith("ppp") ||
+                    name.startsWith("rmnet") || name.startsWith("dummy")
+                val isPreferred = name.startsWith("eth") || name.startsWith("en") ||
+                    name.startsWith("wlan") || name.startsWith("wl")
                 for (addr in ni.inetAddresses) {
                     if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                        val ip = addr.hostAddress
-                        if (ip != null && !ip.startsWith("169.254.")) {
-                            return ip
-                        }
+                        val ip = addr.hostAddress ?: continue
+                        if (ip.startsWith("169.254.")) continue
+                        if (isPreferred) return ip
+                        if (!isVirtual && fallback == null) fallback = ip
                     }
                 }
             }
+            if (fallback != null) return fallback
         } catch (_: Exception) {}
         return null
     }

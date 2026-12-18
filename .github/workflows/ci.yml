@@ -54,7 +54,7 @@ jobs:
 
       - name: Run Clippy
         working-directory: linux-sender
-        run: cargo clippy --no-deps --all-targets
+        run: cargo clippy --no-deps --all-targets -- -D warnings
 
       - name: Run unit tests
         working-directory: linux-sender
@@ -76,8 +76,8 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.11.1'
 
-      - name: Build debug APK
+      - name: Run unit tests and build debug APK
         working-directory: android-tv
-        run: gradle assembleDebug
+        run: ./gradlew testDebugUnitTest assembleDebug

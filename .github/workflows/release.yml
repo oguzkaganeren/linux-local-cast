@@ -44,7 +44,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.11.1'
 
       - name: Bump version
         id: version
@@ -136,7 +136,7 @@ jobs:
           keyAlias=$KEY_ALIAS
           keyPassword=$KEY_PASSWORD
           EOF
-          gradle assembleRelease
+          ./gradlew assembleRelease
           echo "apk_path=android-tv/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_OUTPUT"
 
       - name: Clean up Android keystore files
@@ -154,6 +154,7 @@ jobs:
           # Linux tarball (with top-level directory)
           cp linux-sender/target/release/localcast "$STAGE/"
           cp packaging/arch/localcast.desktop "$STAGE/"
+          cp play-store-assets/app-icon-512x512.png "$STAGE/localcast.png"
           cp README.md LICENSE "$STAGE/"
           TARBALL="dist/localcast-v${VERSION}-linux-x86_64.tar.gz"
           tar -czf "$TARBALL" -C dist "localcast-v${VERSION}"

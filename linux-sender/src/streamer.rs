@@ -161,6 +161,7 @@ pub struct ActiveStream {
     finished_flag: Arc<AtomicBool>,
     live_bitrate_kbps: Arc<AtomicU32>,
     live_audio_enabled: Arc<AtomicBool>,
+    audio_pipeline_enabled: bool,
     live_abr_enabled: Arc<AtomicBool>,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
     pub stats: Arc<Mutex<StreamStats>>,
@@ -209,6 +210,10 @@ impl ActiveStream {
             .lock()
             .ok()
             .and_then(|mut s| s.new_restore_token.take())
+    }
+
+    pub fn has_audio_pipeline(&self) -> bool {
+        self.audio_pipeline_enabled
     }
 
     pub fn is_running(&self) -> bool {
@@ -404,6 +409,7 @@ fn supports_gpu_preprocess(encoder: &str) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_video_preprocess_snippet(
     encoder: &str,
     width: u32,
@@ -692,6 +698,7 @@ pub fn start_streaming(config: StreamConfig) -> ActiveStream {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let finished_flag = Arc::new(AtomicBool::new(false));
     let live_bitrate_kbps = Arc::new(AtomicU32::new(config.bitrate_kbps));
+    let audio_pipeline_enabled = config.audio_enabled;
     let live_audio_enabled = Arc::new(AtomicBool::new(config.audio_enabled));
     let live_abr_enabled = Arc::new(AtomicBool::new(config.adaptive_bitrate));
     let stats = Arc::new(Mutex::new(StreamStats {
@@ -734,6 +741,7 @@ pub fn start_streaming(config: StreamConfig) -> ActiveStream {
         finished_flag,
         live_bitrate_kbps,
         live_audio_enabled,
+        audio_pipeline_enabled,
         live_abr_enabled,
         worker_handle: Mutex::new(Some(worker_handle)),
         stats,
@@ -778,6 +786,7 @@ struct ConnectedSession {
     session_key: Option<[u8; 32]>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connect_and_handshake(
     config: &StreamConfig,
     width: u32,
@@ -895,10 +904,13 @@ fn connect_and_handshake(
             StreamError::TvInvalidResponse("Invalid X25519 server key".to_string())
         })?;
 
+        let peer_device_id = reply.device_id.clone();
         // Prefer a user-entered PIN (explicit re-pair) if provided, else stored per-TV pair_token.
         let secret = if let Some(ref p) = pin_opt {
             p.clone()
-        } else if let Some(tok) = crate::settings::get_pair_token(&config.target_ip) {
+        } else if let Some(tok) =
+            crate::settings::get_pair_token_for(peer_device_id.as_deref(), &config.target_ip)
+        {
             tok
         } else {
             zeroize(&mut client_sk);
@@ -1003,7 +1015,11 @@ fn connect_and_handshake(
                     chacha20_poly1305_decrypt(&key, &pt_nonce, b"LocalCast-PairToken-v2", &tok_enc)
                 {
                     if let Ok(tok_str) = String::from_utf8(tok_bytes) {
-                        crate::settings::save_pair_token(&config.target_ip, &tok_str);
+                        crate::settings::save_pair_token_for(
+                            reply.device_id.as_deref(),
+                            &config.target_ip,
+                            &tok_str,
+                        );
                     }
                 }
             }
@@ -1170,10 +1186,18 @@ fn launch_and_probe_pipeline(
 }
 
 enum OutboundPacket {
-    Video { pts_us: u64, data: Vec<u8> },
-    Audio { pts_us: u64, data: Vec<u8> },
+    Video {
+        pts_us: u64,
+        data: gst::buffer::MappedBuffer<gst::buffer::Readable>,
+    },
+    Audio {
+        pts_us: u64,
+        data: gst::buffer::MappedBuffer<gst::buffer::Readable>,
+    },
     Rumble(RumblePacket),
-    Ping { sent_us: u64 },
+    Ping {
+        sent_us: u64,
+    },
     Stop,
 }
 
@@ -1198,6 +1222,7 @@ struct FeedbackState {
 enum ConnectionExit {
     CleanStop,
     Disconnected(StreamError),
+    FallbackToX264(StreamError),
     Fatal(StreamError),
 }
 
@@ -1213,7 +1238,7 @@ fn sleep_interruptible(duration: Duration, stop_flag: &Arc<AtomicBool>) -> bool 
 }
 
 fn run_stream_session(
-    config: StreamConfig,
+    mut config: StreamConfig,
     stop_flag: Arc<AtomicBool>,
     live_bitrate_kbps: Arc<AtomicU32>,
     live_audio_enabled: Arc<AtomicBool>,
@@ -1309,6 +1334,20 @@ fn run_stream_session(
         ) {
             ConnectionExit::CleanStop => break Ok(()),
             ConnectionExit::Fatal(err) => break Err(err),
+            ConnectionExit::FallbackToX264(err) => {
+                if config.encoder == EncoderChoice::X264 || stop_flag.load(Ordering::SeqCst) {
+                    break Err(err);
+                }
+                log::warn!(
+                    "Hardware encoder failed ({}); falling back to CPU x264enc (H.264 8-bit)",
+                    err
+                );
+                config.encoder = EncoderChoice::X264;
+                config.codec = CodecChoice::H264;
+                config.color_10bit = false;
+                config.hdr10 = false;
+                continue;
+            }
             ConnectionExit::Disconnected(err) => {
                 if !config.auto_reconnect || stop_flag.load(Ordering::SeqCst) {
                     break Err(err);
@@ -1616,9 +1655,13 @@ fn run_single_connection(
                 tx_cipher.as_mut(),
             );
             let _ = writer_stream.flush();
-            return ConnectionExit::Fatal(last_err.unwrap_or_else(|| {
+            let err = last_err.unwrap_or_else(|| {
                 StreamError::Internal("Failed to start GStreamer pipeline".to_string())
-            }));
+            });
+            if encoder_name != "x264enc" && config.encoder != EncoderChoice::X264 {
+                return ConnectionExit::FallbackToX264(err);
+            }
+            return ConnectionExit::Fatal(err);
         }
     };
 
@@ -2052,14 +2095,13 @@ fn run_single_connection(
             };
             match sample_opt {
                 Some(sample) => {
-                    if let Some(buffer) = sample.buffer() {
-                        if let Ok(map) = buffer.map_readable() {
+                    if let Some(buffer) = sample.buffer_owned() {
+                        let pts_us = buffer
+                            .pts()
+                            .map(|t| t.useconds())
+                            .unwrap_or_else(|| start_instant.elapsed().as_micros() as u64);
+                        if let Ok(data) = buffer.into_mapped_buffer_readable() {
                             let now_wall = Instant::now();
-                            let pts_us = buffer
-                                .pts()
-                                .map(|t| t.useconds())
-                                .unwrap_or_else(|| start_instant.elapsed().as_micros() as u64);
-                            let data = map.as_slice().to_vec();
                             let size_bytes = data.len() as u32;
                             v_size_max_w.fetch_max(size_bytes, Ordering::Relaxed);
 
@@ -2143,13 +2185,12 @@ fn run_single_connection(
                         if !a_enabled.load(Ordering::Relaxed) {
                             continue;
                         }
-                        if let Some(buffer) = sample.buffer() {
-                            if let Ok(map) = buffer.map_readable() {
-                                let pts_us = buffer
-                                    .pts()
-                                    .map(|t| t.useconds())
-                                    .unwrap_or_else(|| start_instant.elapsed().as_micros() as u64);
-                                let data = map.as_slice().to_vec();
+                        if let Some(buffer) = sample.buffer_owned() {
+                            let pts_us = buffer
+                                .pts()
+                                .map(|t| t.useconds())
+                                .unwrap_or_else(|| start_instant.elapsed().as_micros() as u64);
+                            if let Ok(data) = buffer.into_mapped_buffer_readable() {
                                 match a_tx.try_send(OutboundPacket::Audio { pts_us, data }) {
                                     Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
                                     Err(mpsc::TrySendError::Disconnected(_)) => {

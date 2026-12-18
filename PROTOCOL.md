@@ -7,7 +7,7 @@ LocalCast is a zero-internet, local-network screen mirroring protocol designed f
 LocalCast uses UDP broadcast (`255.255.255.255:53318`), IPv4 multicast (`224.0.0.167:53318`), and one-shot `/24` unicast probes for LocalSend-style automatic discovery without mDNS/Avahi or internet access.
 
 ### Receiver Beacon (TV -> LAN, every 1.5s & on probe)
-*(Note: the Linux sender currently listens on an ephemeral UDP port and discovers receivers via probe replies rather than listening passively on UDP `53318`.)*
+*(The Linux sender listens passively on UDP `53318` + multicast `224.0.0.167` when available, and also receives direct unicast probe replies on an ephemeral port.)*
 ```json
 {
   "type": "localcast_receiver",

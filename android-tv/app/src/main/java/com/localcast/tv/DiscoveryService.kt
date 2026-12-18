@@ -34,7 +34,7 @@ class DiscoveryService(
     @Volatile
     private var activeSocket: MulticastSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
-    private val deviceId: String = getOrCreateDeviceId()
+    val deviceId: String = getOrCreateDeviceId()
     private val appVersion: String = resolveAppVersion()
 
     private fun resolveAppVersion(): String = try {

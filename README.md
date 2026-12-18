@@ -88,7 +88,7 @@ localcast -h, --help               # Print help message
 
 ## 2. Installing the Android Receiver Over the Local Network (ADB)
 
-1. Build the APK (`cd android-tv && gradle assembleRelease` or `gradle assembleDebug` — requires **Android 7.0+ / minSdk 24**, **JDK 17**, **Gradle 8.9**, and **Android SDK 36**; no Gradle wrapper is bundled) or download it from GitHub Releases.
+1. Build the APK (`cd android-tv && ./gradlew assembleRelease` or `./gradlew assembleDebug` — requires **Android 7.0+ / minSdk 24**, **JDK 17**, and **Android SDK 36**; Gradle wrapper 8.11.1 is included) or download it from GitHub Releases.
    - For release builds, create `android-tv/keystore.properties` (gitignored) with `storeFile`, `storePassword`, `keyAlias`, and `keyPassword`.
 2. On Android TV, enable **Developer Options → USB / Network Debugging**.
 3. Open **LocalCast** on Linux, click **Scan ADB TVs** (or enter your TV IP), select the APK, and click **Install & Launch on TV**.

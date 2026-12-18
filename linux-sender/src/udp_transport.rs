@@ -505,7 +505,7 @@ mod tests {
         for pkt in packets {
             let flags = pkt[2];
             let frag_idx = u16::from_be_bytes([pkt[16], pkt[17]]);
-            if flags == UDP_FLAG_DATA && matches!(frag_idx, 5 | 6 | 7 | 8) {
+            if flags == UDP_FLAG_DATA && matches!(frag_idx, 5..=8) {
                 continue;
             }
             if let Some(done) = reassembler.push_packet(&pkt) {
@@ -570,5 +570,23 @@ mod tests {
         assert_eq!(fid, 7);
         assert_eq!(pts, 111);
         assert_eq!(recovered, original);
+    }
+
+    #[test]
+    fn rejects_invalid_chunk_and_stride_without_panic() {
+        let mut scratch = Vec::new();
+        assert!(build_interleaved_fec_packets(1, 0, b"abc", 0, 4, &mut scratch).is_err());
+        // max_stride > 32 must be clamped instead of panicking on large fragment counts
+        let big = vec![0u8; 40 * 100];
+        let pkts = build_interleaved_fec_packets(2, 0, &big, 100, 99, &mut scratch).unwrap();
+        assert!(!pkts.is_empty());
+
+        let mut reassembler = UdpFecReassembler::new(None);
+        let mut bad_stride = pkts[0].clone();
+        bad_stride[3] = 200; // > UDP_MAX_STRIDE
+        assert!(reassembler.push_packet(&bad_stride).is_none());
+        let mut bad_zero_id = pkts[0].clone();
+        bad_zero_id[4..8].copy_from_slice(&0u32.to_be_bytes());
+        assert!(reassembler.push_packet(&bad_zero_id).is_none());
     }
 }

@@ -46,6 +46,7 @@ interface StreamCallbacks {
     fun onHudStats(primaryLine: String, secondaryLine: String)
     fun onRumble(padId: Int, strong: Int, weak: Int, durationMs: Int)
     fun isPinEnabled(): Boolean = false
+    fun getReceiverDeviceId(): String = ""
     fun verifyAuthProof(
         senderId: String,
         shared: ByteArray,
@@ -149,7 +150,9 @@ class StreamReceiver(
     @Volatile
     private var activeFeedbackEnabled: Boolean = false
     private val activeControlLock = Any()
-    private val controlOutQueue = ArrayBlockingQueue<ControlPacket>(64)
+    private val highControlQueue = ArrayBlockingQueue<ControlPacket>(64)
+    private val lowControlQueue = ArrayBlockingQueue<ControlPacket>(32)
+    private val controlSignal = java.util.concurrent.Semaphore(0)
     private val audioDelayMs = AtomicInteger(0)
     private var serverThread: Thread? = null
 
@@ -172,10 +175,22 @@ class StreamReceiver(
     private fun enqueueControl(type: Byte, ptsUs: Long = 0L, payload: ByteArray = EMPTY_BYTES) {
         if (!sessionActive.get() || !activeFeedbackEnabled) return
         val pkt = ControlPacket(type, ptsUs, payload)
-        if (!controlOutQueue.offer(pkt)) {
-            controlOutQueue.poll()
-            controlOutQueue.offer(pkt)
+        val isLow = type == Protocol.FRAME_TYPE_DIAG || type == Protocol.FRAME_TYPE_STATS
+        val q = if (isLow) lowControlQueue else highControlQueue
+        var added = q.offer(pkt)
+        if (!added) {
+            q.poll()
+            added = q.offer(pkt)
         }
+        if (added) {
+            controlSignal.release()
+        }
+    }
+
+    private fun clearControlQueues() {
+        highControlQueue.clear()
+        lowControlQueue.clear()
+        controlSignal.drainPermits()
     }
 
     /**
@@ -321,7 +336,8 @@ class StreamReceiver(
         encrypted: Boolean = false,
         encNonce: String? = null,
         encPubkey: String? = null,
-        pairTokenEnc: String? = null
+        pairTokenEnc: String? = null,
+        deviceId: String? = null
     ) {
         val obj = JSONObject().put("type", type)
         if (reason != null) {
@@ -342,18 +358,27 @@ class StreamReceiver(
         if (!pairTokenEnc.isNullOrEmpty()) {
             obj.put("pair_token_enc", pairTokenEnc)
         }
+        if (!deviceId.isNullOrEmpty()) {
+            obj.put("device_id", deviceId)
+        }
         val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
         writer.write(obj.toString() + "\n")
         writer.flush()
     }
 
-    private fun findPreferredHardwareDecoderName(mimeType: String): String? {
+    private fun findPreferredHardwareDecoderName(
+        mimeType: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        requireHdr10: Boolean
+    ): String? {
         return try {
             val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            val hw = infos.firstOrNull { info ->
-                if (info.isEncoder) return@firstOrNull false
+            val candidates = infos.filter { info ->
+                if (info.isEncoder) return@filter false
                 if (!info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }) {
-                    return@firstOrNull false
+                    return@filter false
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     info.isHardwareAccelerated
@@ -362,7 +387,24 @@ class StreamReceiver(
                     !lower.startsWith("omx.google.") && !lower.startsWith("c2.android.") && !lower.contains("sw")
                 }
             }
-            hw?.name
+            val matchesCaps: (android.media.MediaCodecInfo) -> Boolean = { info ->
+                try {
+                    val caps = info.getCapabilitiesForType(mimeType)
+                    val vc = caps.videoCapabilities
+                    val sizeOk = vc == null || vc.areSizeAndRateSupported(width, height, fps.toDouble())
+                    val hdrOk = !requireHdr10 || (mimeType.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) &&
+                        caps.profileLevels.any {
+                            it.profile == android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                    it.profile == android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus) ||
+                                it.profile == android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                        }) || mimeType.equals("video/av01", true)
+                    sizeOk && hdrOk
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            (candidates.firstOrNull(matchesCaps) ?: candidates.firstOrNull())?.name
         } catch (e: Exception) {
             Log.w(TAG, "Decoder enumeration failed: ${e.message}")
             null
@@ -379,10 +421,10 @@ class StreamReceiver(
             hs.isHevc -> MediaFormat.MIMETYPE_VIDEO_HEVC
             else -> MediaFormat.MIMETYPE_VIDEO_AVC
         }
-        val preferredHwName = findPreferredHardwareDecoderName(mimeType)
+        val preferredHwName = findPreferredHardwareDecoderName(mimeType, hs.width, hs.height, hs.fps, hs.hdr)
 
         val opRate = if (hs.width * hs.height > 1920 * 1080) {
-            hs.fps.coerceIn(30, 60)
+            hs.fps.coerceIn(30, 120)
         } else {
             maxOf(hs.fps * 2, 120)
         }
@@ -641,7 +683,8 @@ class StreamReceiver(
                             "auth_challenge",
                             reason = "Enter the 4-digit PIN shown on TV",
                             encNonce = sNonceHex,
-                            encPubkey = sPkHex
+                            encPubkey = sPkHex,
+                            deviceId = callbacks.getReceiverDeviceId()
                         )
                         val respLine = readUtf8Line(bufferedIn)
                         if (respLine.isEmpty()) return
@@ -844,7 +887,8 @@ class StreamReceiver(
                 encrypted = sessionKey != null,
                 encNonce = serverNonceHex,
                 encPubkey = serverPubkeyHex,
-                pairTokenEnc = pairTokenEncHex
+                pairTokenEnc = pairTokenEncHex,
+                deviceId = callbacks.getReceiverDeviceId()
             )
             socket.soTimeout = STREAM_TIMEOUT_MS
 
@@ -854,16 +898,21 @@ class StreamReceiver(
             activeControlOut = controlOut
             activeControlCipher = streamCipher
             activeFeedbackEnabled = hs.feedback
-            controlOutQueue.clear()
+            clearControlQueues()
 
             if (controlOut != null) {
                 gamepadThread = Thread({
                     while (isAlive()) {
-                        val pkt = try {
-                            controlOutQueue.poll(50, TimeUnit.MILLISECONDS)
-                        } catch (_: InterruptedException) {
-                            break
-                        } ?: continue
+                        var pkt = highControlQueue.poll() ?: lowControlQueue.poll()
+                        if (pkt == null) {
+                            try {
+                                controlSignal.tryAcquire(50, TimeUnit.MILLISECONDS)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                            pkt = highControlQueue.poll() ?: lowControlQueue.poll()
+                        }
+                        if (pkt == null) continue
                         try {
                             synchronized(activeControlLock) {
                                 writeControlFrame(controlOut, pkt.type, pkt.ptsUs, pkt.payload, streamCipher)
@@ -1385,30 +1434,51 @@ class StreamReceiver(
                         .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
                         .build()
                 }
-                val builder = AudioTrack.Builder()
-                    .setAudioAttributes(audioAttrs)
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(hs.audioSampleRate)
-                            .setChannelMask(channelMask)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(targetAudioBuf)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                val buildAndPlayTrack: () -> AudioTrack = {
+                    val b = AudioTrack.Builder()
+                        .setAudioAttributes(audioAttrs)
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(hs.audioSampleRate)
+                                .setChannelMask(channelMask)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(targetAudioBuf)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        b.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    }
+                    val t = b.build()
+                    try {
+                        t.play()
+                    } catch (e: Exception) {
+                        try { t.release() } catch (_: Exception) {}
+                        throw e
+                    }
+                    t
                 }
 
-                val track = builder.build()
-                audioTrack = track
-                try {
-                    track.play()
-                } catch (e: Exception) {
-                    audioTrack = null
-                    try { track.release() } catch (_: Exception) {}
-                    throw e
+                var activeTrack = buildAndPlayTrack()
+                audioTrack = activeTrack
+                var currentAudioRate = hs.audioSampleRate
+                val recreateTrack: () -> Boolean = {
+                    Log.w(TAG, "AudioTrack dead object (route changed); recreating")
+                    try { activeTrack.stop() } catch (_: Exception) {}
+                    try { activeTrack.release() } catch (_: Exception) {}
+                    try {
+                        val next = buildAndPlayTrack()
+                        if (currentAudioRate != next.sampleRate && currentAudioRate in 8000..192000) {
+                            next.playbackRate = currentAudioRate
+                        }
+                        activeTrack = next
+                        audioTrack = next
+                        true
+                    } catch (e: Exception) {
+                        Log.w(TAG, "AudioTrack recreate failed: ${e.message}")
+                        audioTrack = null
+                        false
+                    }
                 }
                 val activeOpus = opusCodec
                 val queue = ArrayBlockingQueue<PooledPacket>(6)
@@ -1462,8 +1532,9 @@ class StreamReceiver(
                                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                                         val fmt = activeOpus.outputFormat
                                         val outRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                                        if (outRate in 8000..192000 && outRate != track.sampleRate) {
-                                            track.playbackRate = outRate
+                                        if (outRate in 8000..192000 && outRate != activeTrack.sampleRate) {
+                                            currentAudioRate = outRate
+                                            activeTrack.playbackRate = outRate
                                         }
                                         outIdx = activeOpus.dequeueOutputBuffer(outInfo, 0)
                                         continue
@@ -1472,19 +1543,22 @@ class StreamReceiver(
                                     if (outBuf != null && outInfo.size > 0) {
                                         outBuf.position(outInfo.offset)
                                         outBuf.limit(outInfo.offset + outInfo.size)
-                                        val written = track.write(outBuf, outInfo.size, AudioTrack.WRITE_BLOCKING)
+                                        val written = activeTrack.write(outBuf, outInfo.size, AudioTrack.WRITE_BLOCKING)
                                         if (written == AudioTrack.ERROR_DEAD_OBJECT) {
                                             activeOpus.releaseOutputBuffer(outIdx, false)
-                                            throw java.io.IOException("AudioTrack dead object (route changed)")
+                                            if (!recreateTrack()) {
+                                                throw java.io.IOException("AudioTrack dead object (recreate failed)")
+                                            }
+                                            break
                                         }
                                     }
                                     activeOpus.releaseOutputBuffer(outIdx, false)
                                     outIdx = activeOpus.dequeueOutputBuffer(outInfo, 0)
                                 }
                             } else {
-                                val written = track.write(pkt.data, 0, pkt.length)
-                                if (written == AudioTrack.ERROR_DEAD_OBJECT) {
-                                    throw java.io.IOException("AudioTrack dead object (route changed)")
+                                val written = activeTrack.write(pkt.data, 0, pkt.length)
+                                if (written == AudioTrack.ERROR_DEAD_OBJECT && !recreateTrack()) {
+                                    throw java.io.IOException("AudioTrack dead object (recreate failed)")
                                 }
                             }
                         } catch (e: Exception) {
@@ -1673,7 +1747,7 @@ class StreamReceiver(
                 activeControlOut = null
                 activeControlCipher = null
                 activeFeedbackEnabled = false
-                controlOutQueue.clear()
+                clearControlQueues()
             }
             if (udpSocket != null && activeUdpSocket === udpSocket) {
                 activeUdpSocket = null

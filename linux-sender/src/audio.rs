@@ -46,6 +46,57 @@ fn find_first_real_sink() -> Option<String> {
     None
 }
 
+fn orig_sink_state_path() -> Option<std::path::PathBuf> {
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        let t = rt.trim();
+        if !t.is_empty() {
+            let p = std::path::PathBuf::from(t);
+            if p.is_dir() {
+                return Some(p.join("localcast-orig-sink"));
+            }
+        }
+    }
+    crate::settings::config_path().and_then(|p| p.parent().map(|d| d.join("orig-sink")))
+}
+
+fn persist_original_sink(sink: &str) {
+    if let Some(path) = orig_sink_state_path() {
+        let _ = std::fs::write(path, sink);
+    }
+}
+
+fn take_persisted_original_sink() -> Option<String> {
+    let path = orig_sink_state_path()?;
+    let raw = std::fs::read_to_string(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    raw.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != SINK_SILENT && s != SINK_APP)
+}
+
+fn clear_persisted_original_sink() {
+    if let Some(path) = orig_sink_state_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn list_short_sinks() -> Vec<(String, String)> {
+    let Ok(output) = pactl().args(["list", "short", "sinks"]).output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let id = cols.next()?.to_string();
+            let name = cols.next()?.to_string();
+            Some((id, name))
+        })
+        .collect()
+}
+
 /// Cleans up orphaned LocalCast virtual null-sinks left behind after a crash or SIGKILL,
 /// ensuring PC speakers are never stuck muted on a dead virtual sink.
 pub fn cleanup_orphaned_null_sinks() {
@@ -67,20 +118,36 @@ pub fn cleanup_orphaned_null_sinks() {
         }
     }
     if orphan_ids.is_empty() {
+        clear_persisted_original_sink();
         return;
     }
 
-    let fallback_sink = find_first_real_sink();
+    let sinks = list_short_sinks();
+    let lc_sink_ids: Vec<String> = sinks
+        .iter()
+        .filter(|(_, name)| name == SINK_SILENT || name == SINK_APP)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let persisted =
+        take_persisted_original_sink().filter(|orig| sinks.iter().any(|(_, name)| name == orig));
+    let fallback_sink = persisted.or_else(find_first_real_sink);
     if let Some(ref real_sink) = fallback_sink {
         if let Some(cur_default) = get_default_sink() {
             if cur_default == SINK_SILENT || cur_default == SINK_APP {
                 let _ = pactl().args(["set-default-sink", real_sink]).status();
             }
         }
+        // Only move streams currently attached to a LocalCast virtual sink (leave other devices untouched).
         for inp in list_sink_inputs() {
-            let _ = pactl()
-                .args(["move-sink-input", &inp.id, real_sink])
-                .status();
+            let on_lc = inp
+                .sink_id
+                .as_ref()
+                .is_some_and(|sid| lc_sink_ids.contains(sid));
+            if on_lc || lc_sink_ids.is_empty() {
+                let _ = pactl()
+                    .args(["move-sink-input", &inp.id, real_sink])
+                    .status();
+            }
         }
     }
     for mod_id in &orphan_ids {
@@ -96,30 +163,49 @@ pub fn cleanup_orphaned_null_sinks() {
 struct SinkInputInfo {
     id: String,
     app_name: String,
+    sink_id: Option<String>,
 }
 
 fn parse_sink_inputs(text: &str) -> Vec<SinkInputInfo> {
     let mut results = Vec::new();
     let mut current_id: Option<String> = None;
     let mut current_app: Option<String> = None;
+    let mut current_sink: Option<String> = None;
 
-    let flush =
-        |id: &mut Option<String>, app: &mut Option<String>, out: &mut Vec<SinkInputInfo>| {
-            if let (Some(i), Some(a)) = (id.take(), app.take()) {
-                if !a.is_empty() {
-                    out.push(SinkInputInfo { id: i, app_name: a });
-                }
-            } else {
-                *id = None;
-                *app = None;
+    let flush = |id: &mut Option<String>,
+                 app: &mut Option<String>,
+                 sink: &mut Option<String>,
+                 out: &mut Vec<SinkInputInfo>| {
+        let s = sink.take();
+        if let (Some(i), Some(a)) = (id.take(), app.take()) {
+            if !a.is_empty() {
+                out.push(SinkInputInfo {
+                    id: i,
+                    app_name: a,
+                    sink_id: s,
+                });
             }
-        };
+        } else {
+            *id = None;
+            *app = None;
+        }
+    };
 
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
-            flush(&mut current_id, &mut current_app, &mut results);
+            flush(
+                &mut current_id,
+                &mut current_app,
+                &mut current_sink,
+                &mut results,
+            );
             current_id = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("Sink:") {
+            let sid = rest.trim().to_string();
+            if !sid.is_empty() {
+                current_sink = Some(sid);
+            }
         } else if let Some(rest) = trimmed.strip_prefix("application.name = ") {
             let clean = rest.trim().trim_matches('"').to_string();
             if !clean.is_empty() {
@@ -134,7 +220,12 @@ fn parse_sink_inputs(text: &str) -> Vec<SinkInputInfo> {
             }
         }
     }
-    flush(&mut current_id, &mut current_app, &mut results);
+    flush(
+        &mut current_id,
+        &mut current_app,
+        &mut current_sink,
+        &mut results,
+    );
     results
 }
 
@@ -357,6 +448,9 @@ impl AudioCaptureGuard {
                 }
             }));
         } else if mute_pc_speakers {
+            if let Some(ref orig) = original_sink {
+                persist_original_sink(orig);
+            }
             if pactl()
                 .args(["set-default-sink", sink_name])
                 .status()
@@ -427,8 +521,17 @@ impl Drop for AudioCaptureGuard {
                 let _ = pactl().args(["move-sink-input", id, orig_sink]).status();
             }
             if self.switched_default_sink {
+                let lc_sink_ids: Vec<String> = list_short_sinks()
+                    .into_iter()
+                    .filter(|(_, name)| name == SINK_SILENT || name == SINK_APP)
+                    .map(|(id, _)| id)
+                    .collect();
                 for inp in list_sink_inputs() {
-                    if !moved_ids.contains(&inp.id) {
+                    let on_lc = inp
+                        .sink_id
+                        .as_ref()
+                        .is_some_and(|sid| lc_sink_ids.contains(sid));
+                    if !moved_ids.contains(&inp.id) && (on_lc || lc_sink_ids.is_empty()) {
                         let _ = pactl()
                             .args(["move-sink-input", &inp.id, orig_sink])
                             .status();
@@ -436,6 +539,7 @@ impl Drop for AudioCaptureGuard {
                 }
             }
         }
+        clear_persisted_original_sink();
         if let Some(ref mod_id) = self.null_module_id {
             let _ = pactl().args(["unload-module", mod_id]).status();
             log::info!("Restored PC audio sink and unloaded temporary virtual sink");

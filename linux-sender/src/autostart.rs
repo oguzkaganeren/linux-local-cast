@@ -75,11 +75,24 @@ pub fn set_autostart_enabled(enabled: bool) -> std::io::Result<()> {
          Name=LocalCast\n\
          Comment=Zero-internet Linux to Android TV screen mirroring\n\
          Exec=\"{}\" --minimized\n\
-         Icon=video-display\n\
+         Icon=localcast\n\
          Terminal=false\n\
          Categories=AudioVideo;Network;\n\
          X-GNOME-Autostart-enabled=true\n",
         exec
     );
     fs::write(&path, content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_desktop_exec_special_chars() {
+        assert_eq!(
+            escape_desktop_exec_arg("/opt/a\"b$c`d\\e%f\ng"),
+            "/opt/a\\\\\"b\\\\$c\\\\`d\\\\\\\\e%%fg"
+        );
+    }
 }
