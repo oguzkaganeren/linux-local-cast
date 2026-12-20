@@ -25,6 +25,8 @@ jobs:
     name: Build and Release (Linux + Android TV APK)
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    outputs:
+      new_version: ${{ steps.version.outputs.new_version }}
 
     steps:
       - name: Checkout
@@ -222,3 +224,24 @@ jobs:
             ### Checksums (SHA-256)
             - `localcast-v${{ steps.version.outputs.new_version }}-linux-x86_64.tar.gz`: `${{ steps.package.outputs.tarball_sha256 }}`
             - `localcast-tv-v${{ steps.version.outputs.new_version }}.apk`: `${{ steps.package.outputs.apk_sha256 }}`
+
+  publish-aur:
+    name: Publish to AUR
+    needs: release
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.new_version }}
+
+      - name: Publish AUR package
+        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        with:
+          pkgname: localcast-bin
+          pkgbuild: ./packaging/arch/PKGBUILD
+          commit_username: Oguz Kagan Eren
+          commit_email: oguzkaganeren@gmail.com
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: "chore: release v${{ needs.release.outputs.new_version }}"
