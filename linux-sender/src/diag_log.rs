@@ -1,12 +1,13 @@
 use std::fs;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_DIAG_LINE_BYTES: usize = 4096;
 const MAX_DIAG_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DIAG_LOG_FILES: usize = 10;
 const DIAG_QUEUE_CAPACITY: usize = 512;
 
 enum DiagMsg {
@@ -71,6 +72,8 @@ impl DiagLogger {
         {
             let _ = std::os::unix::fs::symlink(&path, &latest);
         }
+
+        prune_old_diag_logs(&log_dir, MAX_DIAG_LOG_FILES);
 
         let (tx, rx) = mpsc::sync_channel::<DiagMsg>(DIAG_QUEUE_CAPACITY);
         let worker = thread::spawn(move || {
@@ -144,6 +147,37 @@ impl Drop for DiagLogger {
     }
 }
 
+fn prune_old_diag_logs(log_dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(log_dir) else {
+        return;
+    };
+    let mut logs: Vec<(SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("localcast-diag-") || !name.ends_with(".log") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            Some((mtime, name, entry.path()))
+        })
+        .collect();
+
+    if logs.len() <= keep {
+        return;
+    }
+
+    // Sort newest first (by mtime, then filename as deterministic tie-breaker).
+    logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_path) in logs.into_iter().skip(keep) {
+        let _ = fs::remove_file(old_path);
+    }
+}
+
 fn sanitize_diag_field(input: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_bytes));
     for ch in input.chars() {
@@ -203,5 +237,39 @@ mod tests {
         assert!(dir.ends_with("logs"));
 
         assert!(DiagLogger::create_if_enabled(false).is_none());
+    }
+
+    #[test]
+    fn prunes_oldest_diag_logs_and_keeps_unrelated_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "localcast-diag-prune-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        for i in 1..=5 {
+            let p = dir.join(format!("localcast-diag-100000000{i}-1-0.log"));
+            fs::write(&p, format!("log {i}")).unwrap();
+        }
+        let unrelated = dir.join("notes.txt");
+        fs::write(&unrelated, "keep me").unwrap();
+
+        prune_old_diag_logs(&dir, 2);
+
+        let remaining_logs: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("localcast-diag-"))
+            .collect();
+        assert_eq!(remaining_logs.len(), 2);
+        assert!(unrelated.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
