@@ -105,6 +105,8 @@ fn main() -> Result<()> {
         } else if let Some(rest) = args[idx].strip_prefix("--cast=") {
             if !rest.trim().is_empty() {
                 cast_target = Some(rest.trim().to_string());
+            } else {
+                anyhow::bail!("--cast requires a TV IP address or name");
             }
         }
         idx += 1;
@@ -155,6 +157,26 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn parse_host_port(input: &str, default_port: u16) -> (String, u16) {
+    let trimmed = input.trim();
+    if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        (sa.ip().to_string(), sa.port())
+    } else if let Ok(addr) = trimmed.parse::<std::net::IpAddr>() {
+        (addr.to_string(), default_port)
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if let Ok(port_num) = p.parse::<u16>() {
+            (
+                h.trim_start_matches('[').trim_end_matches(']').to_string(),
+                port_num,
+            )
+        } else {
+            (trimmed.to_string(), default_port)
+        }
+    } else {
+        (trimmed.to_string(), default_port)
+    }
+}
+
 fn run_cli_network_test(ip: &str) -> Result<()> {
     let saved = settings::load();
     let lang = saved.lang;
@@ -165,23 +187,7 @@ fn run_cli_network_test(ip: &str) -> Result<()> {
         saved.client_id
     };
 
-    let trimmed = ip.trim();
-    let (host, port) = if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
-        (sa.ip().to_string(), sa.port())
-    } else if let Ok(addr) = trimmed.parse::<std::net::IpAddr>() {
-        (addr.to_string(), protocol::STREAM_PORT)
-    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
-        if let Ok(port_num) = p.parse::<u16>() {
-            (
-                h.trim_start_matches('[').trim_end_matches(']').to_string(),
-                port_num,
-            )
-        } else {
-            (trimmed.to_string(), protocol::STREAM_PORT)
-        }
-    } else {
-        (trimmed.to_string(), protocol::STREAM_PORT)
-    };
+    let (host, port) = parse_host_port(ip, protocol::STREAM_PORT);
     let host = host.as_str();
 
     println!("{} -> {}:{}", t.lan_test, host, port);
@@ -260,4 +266,33 @@ fn run_cli_network_test(ip: &str) -> Result<()> {
         if rec.color_10bit { t.abr_on } else { t.abr_off }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_port_handles_ipv4_ipv6_and_hostnames() {
+        assert_eq!(
+            parse_host_port("192.168.1.50", 53320),
+            ("192.168.1.50".to_string(), 53320)
+        );
+        assert_eq!(
+            parse_host_port("192.168.1.50:60000", 53320),
+            ("192.168.1.50".to_string(), 60000)
+        );
+        assert_eq!(
+            parse_host_port("[::1]:54000", 53320),
+            ("::1".to_string(), 54000)
+        );
+        assert_eq!(
+            parse_host_port("livingroom-tv.local:55555", 53320),
+            ("livingroom-tv.local".to_string(), 55555)
+        );
+        assert_eq!(
+            parse_host_port("  livingroom-tv.local  ", 53320),
+            ("livingroom-tv.local".to_string(), 53320)
+        );
+    }
 }
