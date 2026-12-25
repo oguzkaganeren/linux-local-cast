@@ -36,6 +36,8 @@ fn print_help() {
            --cast <IP_OR_NAME>    Automatically cast to the given TV IP or name\n\
            --stop                 Stop active cast on a running LocalCast instance\n\
            --quit                 Quit a running LocalCast instance\n\
+           --discover [--json] [--timeout <SEC>]\n\
+                                  Scan the LAN for LocalCast TV receivers and print them\n\
            --network-test <IP>    Run a LAN network test against a TV IP and print recommended settings\n\
            --test-receiver        Run local PC receiver simulator (add --no-play for counters only)\n\
            -v, --version          Print version\n\
@@ -44,87 +46,202 @@ fn print_help() {
     );
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    TestReceiver {
+        play_media: bool,
+    },
+    Discover {
+        as_json: bool,
+        timeout_secs: u64,
+    },
+    NetworkTest(String),
+    Stop,
+    Quit,
+    LaunchGui {
+        start_minimized: bool,
+        cast_target: Option<String>,
+    },
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(CliAction::Help);
+    }
+    if args.iter().any(|a| a == "-v" || a == "--version") {
+        return Ok(CliAction::Version);
+    }
+
+    let mut test_receiver = false;
+    let mut no_play = false;
+    let mut discover = false;
+    let mut as_json = false;
+    let mut timeout_secs: u64 = 2;
+    let mut network_test_ip: Option<String> = None;
+    let mut start_minimized = false;
+    let mut stop_only = false;
+    let mut quit_only = false;
+    let mut cast_target: Option<String> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
+            "--test-receiver" => {
+                test_receiver = true;
+                idx += 1;
+            }
+            "--no-play" => {
+                no_play = true;
+                idx += 1;
+            }
+            "--discover" => {
+                discover = true;
+                idx += 1;
+            }
+            "--json" => {
+                as_json = true;
+                idx += 1;
+            }
+            "--timeout" => {
+                let next = args
+                    .get(idx + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--timeout requires a number of seconds"))?;
+                timeout_secs = next
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| anyhow::anyhow!("Invalid --timeout value '{}'", next))?
+                    .clamp(1, 15);
+                idx += 2;
+            }
+            "--network-test" => {
+                match args.get(idx + 1).map(|s| s.trim()) {
+                    Some(next) if !next.is_empty() && !next.starts_with('-') => {
+                        network_test_ip = Some(next.to_string());
+                        idx += 2;
+                    }
+                    _ => anyhow::bail!("--network-test requires a TV IP address"),
+                }
+            }
+            "--minimized" => {
+                start_minimized = true;
+                idx += 1;
+            }
+            "--stop" => {
+                stop_only = true;
+                idx += 1;
+            }
+            "--quit" => {
+                quit_only = true;
+                idx += 1;
+            }
+            "--cast" => {
+                match args.get(idx + 1).map(|s| s.trim()) {
+                    Some(next) if !next.is_empty() && !next.starts_with('-') => {
+                        cast_target = Some(next.to_string());
+                        idx += 2;
+                    }
+                    _ => anyhow::bail!("--cast requires a TV IP address or name"),
+                }
+            }
+            _ if arg.starts_with("--network-test=") => {
+                let rest = arg.trim_start_matches("--network-test=").trim();
+                if rest.is_empty() {
+                    anyhow::bail!("--network-test requires a TV IP address");
+                }
+                network_test_ip = Some(rest.to_string());
+                idx += 1;
+            }
+            _ if arg.starts_with("--cast=") => {
+                let rest = arg.trim_start_matches("--cast=").trim();
+                if rest.is_empty() {
+                    anyhow::bail!("--cast requires a TV IP address or name");
+                }
+                cast_target = Some(rest.to_string());
+                idx += 1;
+            }
+            _ if arg.starts_with("--timeout=") => {
+                let rest = arg.trim_start_matches("--timeout=").trim();
+                timeout_secs = rest
+                    .parse::<u64>()
+                    .map_err(|_| anyhow::anyhow!("Invalid --timeout value '{}'", rest))?
+                    .clamp(1, 15);
+                idx += 1;
+            }
+            other => {
+                anyhow::bail!("Unknown option '{}'. Run with --help for usage.", other);
+            }
+        }
+    }
+
+    if test_receiver {
+        return Ok(CliAction::TestReceiver {
+            play_media: !no_play,
+        });
+    }
+    if discover {
+        return Ok(CliAction::Discover {
+            as_json,
+            timeout_secs,
+        });
+    }
+    if let Some(ip) = network_test_ip {
+        return Ok(CliAction::NetworkTest(ip));
+    }
+    if stop_only {
+        return Ok(CliAction::Stop);
+    }
+    if quit_only {
+        return Ok(CliAction::Quit);
+    }
+    Ok(CliAction::LaunchGui {
+        start_minimized,
+        cast_target,
+    })
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        print_help();
-        return Ok(());
-    }
-    if args.iter().any(|a| a == "-v" || a == "--version") {
-        println!("localcast {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    if args.iter().any(|a| a == "--test-receiver") {
-        let play_media = !args.iter().any(|a| a == "--no-play");
-        return test_receiver::run_test_receiver(play_media);
-    }
-
-    let mut network_test_ip: Option<String> = None;
-    {
-        let mut i = 0;
-        while i < args.len() {
-            if args[i] == "--network-test" {
-                match args.get(i + 1) {
-                    Some(next) if !next.starts_with('-') => {
-                        network_test_ip = Some(next.clone());
-                        break;
-                    }
-                    _ => anyhow::bail!("--network-test requires a TV IP address"),
-                }
-            } else if let Some(rest) = args[i].strip_prefix("--network-test=") {
-                if !rest.trim().is_empty() {
-                    network_test_ip = Some(rest.trim().to_string());
-                    break;
-                }
-                anyhow::bail!("--network-test requires a TV IP address");
-            }
-            i += 1;
-        }
-    }
-    if let Some(ip) = network_test_ip {
-        return run_cli_network_test(&ip);
-    }
-
-    let start_minimized = args.iter().any(|a| a == "--minimized");
-    let stop_only = args.iter().any(|a| a == "--stop");
-    let quit_only = args.iter().any(|a| a == "--quit");
-    let mut cast_target: Option<String> = None;
-    let mut idx = 0;
-    while idx < args.len() {
-        if args[idx] == "--cast" {
-            match args.get(idx + 1) {
-                Some(next) if !next.starts_with('-') => {
-                    cast_target = Some(next.clone());
-                    idx += 2;
-                    continue;
-                }
-                _ => anyhow::bail!("--cast requires a TV IP address or name"),
-            }
-        } else if let Some(rest) = args[idx].strip_prefix("--cast=") {
-            if !rest.trim().is_empty() {
-                cast_target = Some(rest.trim().to_string());
-            } else {
-                anyhow::bail!("--cast requires a TV IP address or name");
-            }
-        }
-        idx += 1;
-    }
-
-    if stop_only {
-        if try_send_to_running(&InstanceCommand::StopCast) {
+    let (start_minimized, cast_target) = match parse_cli_args(&args)? {
+        CliAction::Help => {
+            print_help();
             return Ok(());
         }
-        eprintln!("No running LocalCast instance found.");
-        return Ok(());
-    }
-    if quit_only {
-        if try_send_to_running(&InstanceCommand::Quit) {
+        CliAction::Version => {
+            println!("localcast {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        return Ok(());
-    }
+        CliAction::TestReceiver { play_media } => {
+            return test_receiver::run_test_receiver(play_media);
+        }
+        CliAction::Discover {
+            as_json,
+            timeout_secs,
+        } => {
+            return run_cli_discover(as_json, timeout_secs);
+        }
+        CliAction::NetworkTest(ip) => {
+            return run_cli_network_test(&ip);
+        }
+        CliAction::Stop => {
+            if !try_send_to_running(&InstanceCommand::StopCast) {
+                eprintln!("No running LocalCast instance found.");
+            }
+            return Ok(());
+        }
+        CliAction::Quit => {
+            let _ = try_send_to_running(&InstanceCommand::Quit);
+            return Ok(());
+        }
+        CliAction::LaunchGui {
+            start_minimized,
+            cast_target,
+        } => (start_minimized, cast_target),
+    };
 
     // Forward CLI command or ShowWindow to an already-running instance instead of spawning a duplicate
     let ipc_cmd = if let Some(ref target) = cast_target {
@@ -154,6 +271,58 @@ fn main() -> Result<()> {
         initial_cast_target: cast_target,
         instance_guard,
     });
+    Ok(())
+}
+
+fn run_cli_discover(as_json: bool, timeout_secs: u64) -> Result<()> {
+    let mgr = discovery::DiscoveryManager::start();
+    let total_ms = timeout_secs.clamp(1, 15) * 1000;
+    let half = std::time::Duration::from_millis(total_ms / 2);
+    std::thread::sleep(half);
+    mgr.send_light_probe();
+    std::thread::sleep(std::time::Duration::from_millis(total_ms - total_ms / 2));
+
+    let devices = mgr.list_devices();
+    if as_json {
+        let items: Vec<_> = devices
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "model": d.model,
+                    "ip": d.ip,
+                    "stream_port": d.stream_port,
+                    "width": d.width,
+                    "height": d.height,
+                    "codecs": d.codecs,
+                    "audio_codecs": d.audio_codecs,
+                    "pin_required": d.pin_required,
+                    "app_version": d.app_version,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+        return Ok(());
+    }
+
+    if devices.is_empty() {
+        println!("No LocalCast receivers found on the local network.");
+        return Ok(());
+    }
+
+    for d in devices {
+        let res = if d.width > 0 && d.height > 0 {
+            format!("{}x{}", d.width, d.height)
+        } else {
+            "unknown".to_string()
+        };
+        let pin = if d.pin_required { " [PIN]" } else { "" };
+        println!(
+            "{:<24} {}:{}  {}  v{}{}",
+            d.name, d.ip, d.stream_port, res, d.app_version, pin
+        );
+    }
     Ok(())
 }
 
@@ -271,6 +440,50 @@ fn run_cli_network_test(ip: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_args_handles_discover_cast_and_errors() {
+        assert_eq!(
+            parse_cli_args(&s(&[])).unwrap(),
+            CliAction::LaunchGui {
+                start_minimized: false,
+                cast_target: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--discover", "--json", "--timeout", "5"])).unwrap(),
+            CliAction::Discover {
+                as_json: true,
+                timeout_secs: 5,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--discover", "--timeout=99"])).unwrap(),
+            CliAction::Discover {
+                as_json: false,
+                timeout_secs: 15,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--minimized", "--cast", "192.168.1.50"])).unwrap(),
+            CliAction::LaunchGui {
+                start_minimized: true,
+                cast_target: Some("192.168.1.50".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--test-receiver", "--no-play"])).unwrap(),
+            CliAction::TestReceiver { play_media: false }
+        );
+        assert!(parse_cli_args(&s(&["--cast", "   "])).is_err());
+        assert!(parse_cli_args(&s(&["--cast="])).is_err());
+        assert!(parse_cli_args(&s(&["--network-test", "   "])).is_err());
+        assert!(parse_cli_args(&s(&["--unknown-flag"])).is_err());
+    }
 
     #[test]
     fn parse_host_port_handles_ipv4_ipv6_and_hostnames() {
