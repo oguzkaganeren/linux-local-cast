@@ -282,6 +282,14 @@ impl AppSettings {
         if !BITRATE_OPTIONS.contains(&self.bitrate_mbps) {
             self.bitrate_mbps = default_bitrate_mbps();
         }
+        if self.hdr10 {
+            self.color_10bit = true;
+        }
+        self.client_id = self.client_id.trim().to_string();
+        self.manual_ip = self.manual_ip.trim().to_string();
+        self.adb_tv_ip = self.adb_tv_ip.trim().to_string();
+        self.adb_apk_path = self.adb_apk_path.trim().to_string();
+        self.audio_app_filter = self.audio_app_filter.trim().to_string();
         self
     }
 }
@@ -548,6 +556,27 @@ mod tests {
         assert_eq!(loaded.bitrate_mbps, 12);
         assert!(!loaded.audio_enabled);
         assert_eq!(loaded.encoder, EncoderChoice::Auto);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn sanitized_enforces_hdr10_10bit_and_trims_string_fields() {
+        let path = temp_settings_path("sanitize");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"hdr10":true,"color_10bit":false,"manual_ip":" 192.168.1.42 ","adb_tv_ip":" 192.168.1.50\n","client_id":"  lc-abc  ","audio_app_filter":"  Firefox  "}"#,
+        )
+        .unwrap();
+
+        let loaded = load_from(&path);
+        assert!(loaded.hdr10);
+        assert!(loaded.color_10bit);
+        assert_eq!(loaded.manual_ip, "192.168.1.42");
+        assert_eq!(loaded.adb_tv_ip, "192.168.1.50");
+        assert_eq!(loaded.client_id, "lc-abc");
+        assert_eq!(loaded.audio_app_filter, "Firefox");
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
