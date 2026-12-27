@@ -290,6 +290,25 @@ impl AppSettings {
         self.adb_tv_ip = self.adb_tv_ip.trim().to_string();
         self.adb_apk_path = self.adb_apk_path.trim().to_string();
         self.audio_app_filter = self.audio_app_filter.trim().to_string();
+        self.portal_restore_token = self
+            .portal_restore_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned);
+        self.pair_tokens = self
+            .pair_tokens
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let k = k.trim().to_string();
+                let v = v.trim().to_string();
+                if k.is_empty() || v.is_empty() {
+                    None
+                } else {
+                    Some((k, v))
+                }
+            })
+            .collect();
         self
     }
 }
@@ -566,7 +585,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            r#"{"hdr10":true,"color_10bit":false,"manual_ip":" 192.168.1.42 ","adb_tv_ip":" 192.168.1.50\n","client_id":"  lc-abc  ","audio_app_filter":"  Firefox  "}"#,
+            r#"{"hdr10":true,"color_10bit":false,"manual_ip":" 192.168.1.42 ","adb_tv_ip":" 192.168.1.50\n","client_id":"  lc-abc  ","audio_app_filter":"  Firefox  ","portal_restore_token":"   ","pair_tokens":{" id:tv1 ":" tok-1 ","":"bad","id:empty":"   "}}"#,
         )
         .unwrap();
 
@@ -577,6 +596,12 @@ mod tests {
         assert_eq!(loaded.adb_tv_ip, "192.168.1.50");
         assert_eq!(loaded.client_id, "lc-abc");
         assert_eq!(loaded.audio_app_filter, "Firefox");
+        assert_eq!(loaded.portal_restore_token, None);
+        assert_eq!(loaded.pair_tokens.len(), 1);
+        assert_eq!(
+            loaded.pair_tokens.get("id:tv1").map(String::as_str),
+            Some("tok-1")
+        );
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
