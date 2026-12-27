@@ -78,6 +78,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     let mut no_play = false;
     let mut discover = false;
     let mut as_json = false;
+    let mut has_timeout = false;
     let mut timeout_secs: u64 = 2;
     let mut network_test_ip: Option<String> = None;
     let mut start_minimized = false;
@@ -114,6 +115,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                     .parse::<u64>()
                     .map_err(|_| anyhow::anyhow!("Invalid --timeout value '{}'", next))?
                     .clamp(1, 15);
+                has_timeout = true;
                 idx += 2;
             }
             "--network-test" => {
@@ -168,12 +170,35 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                     .parse::<u64>()
                     .map_err(|_| anyhow::anyhow!("Invalid --timeout value '{}'", rest))?
                     .clamp(1, 15);
+                has_timeout = true;
                 idx += 1;
             }
             other => {
                 anyhow::bail!("Unknown option '{}'. Run with --help for usage.", other);
             }
         }
+    }
+
+    let gui_flags = start_minimized || cast_target.is_some();
+    let mode_count = usize::from(test_receiver)
+        + usize::from(discover)
+        + usize::from(network_test_ip.is_some())
+        + usize::from(stop_only)
+        + usize::from(quit_only)
+        + usize::from(gui_flags);
+    if mode_count > 1 {
+        anyhow::bail!(
+            "Conflicting CLI options specified. Run with --help for valid option combinations."
+        );
+    }
+    if no_play && !test_receiver {
+        anyhow::bail!("--no-play can only be used with --test-receiver");
+    }
+    if has_timeout && !discover {
+        anyhow::bail!("--timeout can only be used with --discover");
+    }
+    if as_json && !discover {
+        anyhow::bail!("--json can only be used with --discover");
     }
 
     if test_receiver {
@@ -329,14 +354,31 @@ fn run_cli_discover(as_json: bool, timeout_secs: u64) -> Result<()> {
 fn parse_host_port(input: &str, default_port: u16) -> (String, u16) {
     let trimmed = input.trim();
     if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
-        (sa.ip().to_string(), sa.port())
+        let port = if sa.port() == 0 {
+            default_port
+        } else {
+            sa.port()
+        };
+        (sa.ip().to_string(), port)
     } else if let Ok(addr) = trimmed.parse::<std::net::IpAddr>() {
         (addr.to_string(), default_port)
+    } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if let Ok(addr) = inner.parse::<std::net::IpAddr>() {
+            (addr.to_string(), default_port)
+        } else {
+            (inner.to_string(), default_port)
+        }
     } else if let Some((h, p)) = trimmed.rsplit_once(':') {
         if let Ok(port_num) = p.parse::<u16>() {
+            let port = if port_num == 0 {
+                default_port
+            } else {
+                port_num
+            };
             (
                 h.trim_start_matches('[').trim_end_matches(']').to_string(),
-                port_num,
+                port,
             )
         } else {
             (trimmed.to_string(), default_port)
@@ -483,6 +525,11 @@ mod tests {
         assert!(parse_cli_args(&s(&["--cast="])).is_err());
         assert!(parse_cli_args(&s(&["--network-test", "   "])).is_err());
         assert!(parse_cli_args(&s(&["--unknown-flag"])).is_err());
+        assert!(parse_cli_args(&s(&["--discover", "--stop"])).is_err());
+        assert!(parse_cli_args(&s(&["--stop", "--quit"])).is_err());
+        assert!(parse_cli_args(&s(&["--no-play"])).is_err());
+        assert!(parse_cli_args(&s(&["--timeout", "5"])).is_err());
+        assert!(parse_cli_args(&s(&["--json"])).is_err());
     }
 
     #[test]
@@ -496,9 +543,14 @@ mod tests {
             ("192.168.1.50".to_string(), 60000)
         );
         assert_eq!(
+            parse_host_port("192.168.1.50:0", 53320),
+            ("192.168.1.50".to_string(), 53320)
+        );
+        assert_eq!(
             parse_host_port("[::1]:54000", 53320),
             ("::1".to_string(), 54000)
         );
+        assert_eq!(parse_host_port("[::1]", 53320), ("::1".to_string(), 53320));
         assert_eq!(
             parse_host_port("livingroom-tv.local:55555", 53320),
             ("livingroom-tv.local".to_string(), 55555)
