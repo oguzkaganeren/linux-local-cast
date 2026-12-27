@@ -38,7 +38,8 @@ fn print_help() {
            --quit                 Quit a running LocalCast instance\n\
            --discover [--json] [--timeout <SEC>]\n\
                                   Scan the LAN for LocalCast TV receivers and print them\n\
-           --network-test <IP>    Run a LAN network test against a TV IP and print recommended settings\n\
+           --network-test <IP> [--json]\n\
+                                  Run a LAN network test against a TV IP and print recommended settings\n\
            --test-receiver        Run local PC receiver simulator (add --no-play for counters only)\n\
            -v, --version          Print version\n\
            -h, --help             Print this help message",
@@ -57,7 +58,10 @@ enum CliAction {
         as_json: bool,
         timeout_secs: u64,
     },
-    NetworkTest(String),
+    NetworkTest {
+        ip: String,
+        as_json: bool,
+    },
     Stop,
     Quit,
     LaunchGui {
@@ -197,8 +201,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     if has_timeout && !discover {
         anyhow::bail!("--timeout can only be used with --discover");
     }
-    if as_json && !discover {
-        anyhow::bail!("--json can only be used with --discover");
+    if as_json && !discover && network_test_ip.is_none() {
+        anyhow::bail!("--json can only be used with --discover or --network-test");
     }
 
     if test_receiver {
@@ -213,7 +217,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
         });
     }
     if let Some(ip) = network_test_ip {
-        return Ok(CliAction::NetworkTest(ip));
+        return Ok(CliAction::NetworkTest { ip, as_json });
     }
     if stop_only {
         return Ok(CliAction::Stop);
@@ -249,8 +253,8 @@ fn main() -> Result<()> {
         } => {
             return run_cli_discover(as_json, timeout_secs);
         }
-        CliAction::NetworkTest(ip) => {
-            return run_cli_network_test(&ip);
+        CliAction::NetworkTest { ip, as_json } => {
+            return run_cli_network_test(&ip, as_json);
         }
         CliAction::Stop => {
             if !try_send_to_running(&InstanceCommand::StopCast) {
@@ -388,7 +392,7 @@ fn parse_host_port(input: &str, default_port: u16) -> (String, u16) {
     }
 }
 
-fn run_cli_network_test(ip: &str) -> Result<()> {
+fn run_cli_network_test(ip: &str, as_json: bool) -> Result<()> {
     let saved = settings::load();
     let lang = saved.lang;
     let t = i18n::strings(lang);
@@ -401,7 +405,9 @@ fn run_cli_network_test(ip: &str) -> Result<()> {
     let (host, port) = parse_host_port(ip, protocol::STREAM_PORT);
     let host = host.as_str();
 
-    println!("{} -> {}:{}", t.lan_test, host, port);
+    if !as_json {
+        println!("{} -> {}:{}", t.lan_test, host, port);
+    }
     let res = benchmark::run_benchmark_blocking(
         host,
         port,
@@ -409,7 +415,11 @@ fn run_cli_network_test(ip: &str) -> Result<()> {
         benchmark::TargetCapabilities::default(),
         &sender_id,
         None,
-        |phase| println!("  ... {}", phase.localize(lang)),
+        |phase| {
+            if !as_json {
+                println!("  ... {}", phase.localize(lang));
+            }
+        },
     )
     .map_err(|e| anyhow::anyhow!(e))?;
 
@@ -433,6 +443,49 @@ fn run_cli_network_test(ip: &str) -> Result<()> {
         streamer::AudioCodecChoice::Opus => "Opus",
         streamer::AudioCodecChoice::Pcm => "PCM",
     };
+
+    if as_json {
+        let payload = serde_json::json!({
+            "host": host,
+            "port": port,
+            "quality": format!("{:?}", res.quality).to_ascii_lowercase(),
+            "throughput_mbps": res.throughput_mbps,
+            "rtt_ms": {
+                "avg": res.rtt_ms,
+                "min": res.rtt_min_ms,
+                "p95": res.rtt_p95_ms,
+                "max": res.rtt_max_ms,
+            },
+            "jitter_ms": res.jitter_ms,
+            "spike_count": res.spike_count,
+            "note": res.reason.localize(i18n::Language::En),
+            "recommended": {
+                "resolution": rec.resolution.short_label(),
+                "fps": rec.fps,
+                "bitrate_mbps": rec.bitrate_mbps,
+                "transport": tr,
+                "mode": match rec.mode {
+                    streamer::StreamMode::Game => "game",
+                    streamer::StreamMode::Smooth => "smooth",
+                },
+                "codec": match rec.codec {
+                    streamer::CodecChoice::Auto => "auto",
+                    streamer::CodecChoice::Av1 => "av1",
+                    streamer::CodecChoice::H265 => "h265",
+                    streamer::CodecChoice::H264 => "h264",
+                },
+                "audio_codec": match rec.audio_codec {
+                    streamer::AudioCodecChoice::Auto => "auto",
+                    streamer::AudioCodecChoice::Opus => "opus",
+                    streamer::AudioCodecChoice::Pcm => "pcm",
+                },
+                "adaptive_bitrate": rec.adaptive_bitrate,
+                "color_10bit": rec.color_10bit,
+            },
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
 
     println!();
     println!("{:<20}: {}", "Quality", res.quality.localize(lang));
@@ -520,6 +573,13 @@ mod tests {
         assert_eq!(
             parse_cli_args(&s(&["--test-receiver", "--no-play"])).unwrap(),
             CliAction::TestReceiver { play_media: false }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--network-test", "192.168.1.50", "--json"])).unwrap(),
+            CliAction::NetworkTest {
+                ip: "192.168.1.50".to_string(),
+                as_json: true,
+            }
         );
         assert!(parse_cli_args(&s(&["--cast", "   "])).is_err());
         assert!(parse_cli_args(&s(&["--cast="])).is_err());

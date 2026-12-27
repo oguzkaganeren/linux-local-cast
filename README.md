@@ -73,7 +73,8 @@ localcast --minimized              # Start hidden in the system tray
 localcast --cast "Living Room TV"  # Auto-cast by TV name or IP (works via running instance too)
 localcast --stop                   # Stop active cast on running instance
 localcast --quit                   # Quit a running LocalCast instance cleanly
-localcast --network-test <IP>      # Run LAN speed/latency test and print recommended settings
+localcast --discover [--json] [--timeout <SEC>] # Scan the LAN for receivers
+localcast --network-test <IP> [--json] # Run LAN speed/latency test and print recommended settings
 localcast --test-receiver          # Run local PC receiver simulator (add --no-play for counters only)
 localcast -v, --version            # Print version
 localcast -h, --help               # Print help message
