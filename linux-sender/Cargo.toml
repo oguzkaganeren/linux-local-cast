@@ -4,6 +4,7 @@ version = "2.1.1"
 edition = "2021"
 description = "LocalSend-inspired zero-internet Linux (Wayland/PipeWire) to Android TV screen mirroring"
 license = "MIT"
+repository = "https://github.com/oguzkaganeren/linux-local-cast"
 
 [dependencies]
 gpui-kit = "1.0.0"

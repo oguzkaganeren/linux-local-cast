@@ -3,7 +3,10 @@ use super::theme::{
     apply_locale, ACCENT_TEAL, ACCENT_TEAL_LIGHT, BG_APP, BG_CARD, BG_ELEVATED, BORDER_FOCUS,
     BORDER_SUBTLE, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY,
 };
-use crate::adb_install::{install_apk_over_adb, scan_adb_tvs};
+use crate::adb_install::{
+    current_apk_download_url, current_apk_filename, install_apk_over_adb, latest_releases_url,
+    scan_adb_tvs,
+};
 use crate::benchmark::{NetworkQuality, TargetCapabilities};
 use crate::i18n::{strings, Language, StreamError};
 use crate::settings::{self, ResolutionPreset};
@@ -12,13 +15,14 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    link::Link,
     switch::Switch,
     tab::{Tab, TabBar},
     v_flex, Disableable as _, Sizable as _,
 };
 use gpui_kit::{
-    div, prelude::*, px, rgb, App, Context, ElementId, Entity, FocusHandle, FontWeight,
-    MouseButton, PathPromptOptions, SharedString, Subscription, Window,
+    div, prelude::*, px, rgb, App, ClipboardItem, Context, ElementId, Entity, FocusHandle,
+    FontWeight, MouseButton, PathPromptOptions, SharedString, Subscription, Window,
 };
 use std::time::{Duration, Instant};
 
@@ -32,6 +36,7 @@ pub struct LocalCastView {
     pin_input: Entity<InputState>,
     adb_ip_input: Entity<InputState>,
     adb_apk_input: Entity<InputState>,
+    apk_url_copied_until: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -180,11 +185,18 @@ impl LocalCastView {
                             .lock()
                             .map(|g| g.is_some())
                             .unwrap_or(false);
+                        let copied_expired = view
+                            .apk_url_copied_until
+                            .is_some_and(|u| Instant::now() >= u);
+                        if copied_expired {
+                            view.apk_url_copied_until = None;
+                        }
                         if is_streaming
                             || tv_scan
                             || adb_busy
                             || bench_busy
                             || has_pending_audio
+                            || copied_expired
                             || dev_sig != last_dev_sig
                         {
                             last_dev_sig = dev_sig;
@@ -210,6 +222,7 @@ impl LocalCastView {
             pin_input,
             adb_ip_input,
             adb_apk_input,
+            apk_url_copied_until: None,
             _subscriptions: subscriptions,
         }
     }
@@ -717,6 +730,12 @@ impl Render for LocalCastView {
                 .as_deref()
                 .is_some_and(|e| e.to_lowercase().contains("pin"));
         let local_ver = env!("CARGO_PKG_VERSION");
+        let apk_download_url = current_apk_download_url();
+        let apk_filename = current_apk_filename();
+        let releases_url = latest_releases_url();
+        let apk_url_copied = self
+            .apk_url_copied_until
+            .is_some_and(|u| Instant::now() < u);
         let mut tv_list_container = v_flex().gap_2();
         if devices.is_empty() {
             tv_list_container = tv_list_container.child(
@@ -726,7 +745,7 @@ impl Render for LocalCastView {
                     .bg(rgb(BG_CARD))
                     .border_1()
                     .border_color(rgb(BORDER_SUBTLE))
-                    .gap_1()
+                    .gap_2()
                     .child(
                         div()
                             .text_sm()
@@ -739,6 +758,30 @@ impl Render for LocalCastView {
                             .text_xs()
                             .text_color(rgb(TEXT_MUTED))
                             .child(t.no_tv_hint),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .pt_1()
+                            .child(
+                                Link::new("cast-apk-download-link")
+                                    .href(apk_download_url.clone())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(format!("{} {} ↗", t.adb_download_apk, apk_filename)),
+                            )
+                            .child(
+                                Button::new("cast-open-adb")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(t.no_tv_install_adb)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.main_tab = MainTab::AdbInstall;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
         } else {
@@ -2389,6 +2432,73 @@ impl Render for LocalCastView {
                                         })
                                         .detach();
                                     })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .mt_1()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child(t.adb_need_apk),
+                                    )
+                                    .child(
+                                        Link::new("adb-apk-download-link")
+                                            .href(apk_download_url.clone())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("{} ↗", apk_filename)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("adb-copy-apk-url")
+                                            .xsmall()
+                                            .outline()
+                                            .label(if apk_url_copied {
+                                                t.adb_link_copied
+                                            } else {
+                                                t.adb_copy_link
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    apk_download_url.clone(),
+                                                ));
+                                                this.apk_url_copied_until =
+                                                    Some(Instant::now() + Duration::from_secs(2));
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Link::new("adb-releases-link")
+                                            .href(releases_url)
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child(format!("{} ↗", t.adb_all_releases)),
+                                    ),
                             ),
                     ),
             )

@@ -49,6 +49,7 @@ pub(super) fn configure_theme(cx: &mut App) {
         theme.colors.border = rgb(BORDER_SUBTLE).into();
         theme.colors.input = rgb(BORDER_SUBTLE).into();
         theme.colors.ring = rgb(BORDER_FOCUS).into();
+        theme.colors.link = rgb(ACCENT_TEAL_LIGHT).into();
         theme.colors.muted = rgb(BG_ELEVATED).into();
         theme.colors.muted_foreground = rgb(TEXT_MUTED).into();
         theme.colors.tab_bar = rgb(BG_APP).into();

@@ -7,6 +7,39 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// Returns the expected GitHub Release APK filename for the given semver string.
+pub fn apk_filename_for_version(version: &str) -> String {
+    let ver = version.trim().trim_start_matches(['v', 'V']);
+    format!("localcast-tv-v{}.apk", ver)
+}
+
+/// Builds the direct GitHub Release APK download URL for the given semver string.
+pub fn apk_download_url_for_version(version: &str) -> String {
+    let ver = version.trim().trim_start_matches(['v', 'V']);
+    let repo = REPO_URL.trim_end_matches('/');
+    format!(
+        "{}/releases/download/v{}/localcast-tv-v{}.apk",
+        repo, ver, ver
+    )
+}
+
+/// Returns the APK filename matching this compiled LocalCast version.
+pub fn current_apk_filename() -> String {
+    apk_filename_for_version(env!("CARGO_PKG_VERSION"))
+}
+
+/// Returns the direct GitHub Release APK download URL matching this compiled LocalCast version.
+pub fn current_apk_download_url() -> String {
+    apk_download_url_for_version(env!("CARGO_PKG_VERSION"))
+}
+
+/// Returns the GitHub Releases page URL pointing to the latest release.
+pub fn latest_releases_url() -> String {
+    format!("{}/releases/latest", REPO_URL.trim_end_matches('/'))
+}
+
 #[derive(Debug, Clone)]
 pub struct AdbDevice {
     pub ip: String,
@@ -597,5 +630,32 @@ List of devices attached
         assert!(!is_transient_offline_error(
             "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]"
         ));
+    }
+
+    #[test]
+    fn builds_dynamic_versioned_apk_download_urls() {
+        assert_eq!(apk_filename_for_version("2.1.1"), "localcast-tv-v2.1.1.apk");
+        assert_eq!(
+            apk_filename_for_version("v3.0.0"),
+            "localcast-tv-v3.0.0.apk"
+        );
+        assert_eq!(
+            apk_download_url_for_version("2.1.1"),
+            "https://github.com/oguzkaganeren/linux-local-cast/releases/download/v2.1.1/localcast-tv-v2.1.1.apk"
+        );
+        assert_eq!(
+            apk_download_url_for_version("V2.2.0"),
+            "https://github.com/oguzkaganeren/linux-local-cast/releases/download/v2.2.0/localcast-tv-v2.2.0.apk"
+        );
+        let ver = env!("CARGO_PKG_VERSION");
+        assert_eq!(current_apk_filename(), format!("localcast-tv-v{}.apk", ver));
+        assert!(current_apk_download_url().ends_with(&format!(
+            "/releases/download/v{}/localcast-tv-v{}.apk",
+            ver, ver
+        )));
+        assert_eq!(
+            latest_releases_url(),
+            "https://github.com/oguzkaganeren/linux-local-cast/releases/latest"
+        );
     }
 }
