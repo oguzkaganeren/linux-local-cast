@@ -38,7 +38,7 @@ fn print_help() {
            --quit                 Quit a running LocalCast instance\n\
            --discover [--json] [--timeout <SEC>]\n\
                                   Scan the LAN for LocalCast TV receivers and print them\n\
-           --network-test <IP> [--json]\n\
+           --network-test <IP> [--pin <PIN>] [--json]\n\
                                   Run a LAN network test against a TV IP and print recommended settings\n\
            --test-receiver        Run local PC receiver simulator (add --no-play for counters only)\n\
            -v, --version          Print version\n\
@@ -60,6 +60,7 @@ enum CliAction {
     },
     NetworkTest {
         ip: String,
+        pin: Option<String>,
         as_json: bool,
     },
     Stop,
@@ -85,6 +86,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     let mut has_timeout = false;
     let mut timeout_secs: u64 = 2;
     let mut network_test_ip: Option<String> = None;
+    let mut pin: Option<String> = None;
     let mut start_minimized = false;
     let mut stop_only = false;
     let mut quit_only = false;
@@ -131,6 +133,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                     _ => anyhow::bail!("--network-test requires a TV IP address"),
                 }
             }
+            "--pin" => match args.get(idx + 1).map(|s| s.trim()) {
+                Some(next) if !next.is_empty() && !next.starts_with('-') => {
+                    pin = Some(next.to_string());
+                    idx += 2;
+                }
+                _ => anyhow::bail!("--pin requires a non-empty PIN"),
+            },
             "--minimized" => {
                 start_minimized = true;
                 idx += 1;
@@ -158,6 +167,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                     anyhow::bail!("--network-test requires a TV IP address");
                 }
                 network_test_ip = Some(rest.to_string());
+                idx += 1;
+            }
+            _ if arg.starts_with("--pin=") => {
+                let rest = arg.trim_start_matches("--pin=").trim();
+                if rest.is_empty() {
+                    anyhow::bail!("--pin requires a non-empty PIN");
+                }
+                pin = Some(rest.to_string());
                 idx += 1;
             }
             _ if arg.starts_with("--cast=") => {
@@ -204,6 +221,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     if as_json && !discover && network_test_ip.is_none() {
         anyhow::bail!("--json can only be used with --discover or --network-test");
     }
+    if pin.is_some() && network_test_ip.is_none() {
+        anyhow::bail!("--pin can only be used with --network-test");
+    }
 
     if test_receiver {
         return Ok(CliAction::TestReceiver {
@@ -217,7 +237,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
         });
     }
     if let Some(ip) = network_test_ip {
-        return Ok(CliAction::NetworkTest { ip, as_json });
+        return Ok(CliAction::NetworkTest { ip, pin, as_json });
     }
     if stop_only {
         return Ok(CliAction::Stop);
@@ -253,8 +273,8 @@ fn main() -> Result<()> {
         } => {
             return run_cli_discover(as_json, timeout_secs);
         }
-        CliAction::NetworkTest { ip, as_json } => {
-            return run_cli_network_test(&ip, as_json);
+        CliAction::NetworkTest { ip, pin, as_json } => {
+            return run_cli_network_test(&ip, pin, as_json);
         }
         CliAction::Stop => {
             if !try_send_to_running(&InstanceCommand::StopCast) {
@@ -392,7 +412,7 @@ fn parse_host_port(input: &str, default_port: u16) -> (String, u16) {
     }
 }
 
-fn run_cli_network_test(ip: &str, as_json: bool) -> Result<()> {
+fn run_cli_network_test(ip: &str, pin: Option<String>, as_json: bool) -> Result<()> {
     let saved = settings::load();
     let lang = saved.lang;
     let t = i18n::strings(lang);
@@ -414,7 +434,7 @@ fn run_cli_network_test(ip: &str, as_json: bool) -> Result<()> {
         &format!("TV ({})", host),
         benchmark::TargetCapabilities::default(),
         &sender_id,
-        None,
+        pin,
         |phase| {
             if !as_json {
                 println!("  ... {}", phase.localize(lang));
@@ -578,12 +598,39 @@ mod tests {
             parse_cli_args(&s(&["--network-test", "192.168.1.50", "--json"])).unwrap(),
             CliAction::NetworkTest {
                 ip: "192.168.1.50".to_string(),
+                pin: None,
                 as_json: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&[
+                "--network-test",
+                "192.168.1.50",
+                "--pin",
+                "4821",
+                "--json"
+            ]))
+            .unwrap(),
+            CliAction::NetworkTest {
+                ip: "192.168.1.50".to_string(),
+                pin: Some("4821".to_string()),
+                as_json: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--network-test=192.168.1.50", "--pin=9001"])).unwrap(),
+            CliAction::NetworkTest {
+                ip: "192.168.1.50".to_string(),
+                pin: Some("9001".to_string()),
+                as_json: false,
             }
         );
         assert!(parse_cli_args(&s(&["--cast", "   "])).is_err());
         assert!(parse_cli_args(&s(&["--cast="])).is_err());
         assert!(parse_cli_args(&s(&["--network-test", "   "])).is_err());
+        assert!(parse_cli_args(&s(&["--network-test", "192.168.1.50", "--pin", "   "])).is_err());
+        assert!(parse_cli_args(&s(&["--network-test", "192.168.1.50", "--pin="])).is_err());
+        assert!(parse_cli_args(&s(&["--pin", "1234"])).is_err());
         assert!(parse_cli_args(&s(&["--unknown-flag"])).is_err());
         assert!(parse_cli_args(&s(&["--discover", "--stop"])).is_err());
         assert!(parse_cli_args(&s(&["--stop", "--quit"])).is_err());
