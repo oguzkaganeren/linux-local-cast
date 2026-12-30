@@ -10,7 +10,7 @@ use crate::protocol::{
 use crate::settings::ResolutionPreset;
 use crate::streamer::{AudioCodecChoice, CodecChoice, StreamMode, TransportChoice};
 use std::io::{BufReader, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -326,6 +326,26 @@ pub fn start_lan_benchmark(
     });
 }
 
+fn resolve_benchmark_addr(target: &str, port: u16) -> Result<SocketAddr, String> {
+    let raw_host = target.trim().trim_start_matches('[').trim_end_matches(']');
+    if raw_host.is_empty() {
+        return Err("Empty target address".to_string());
+    }
+    if let Ok(ip) = raw_host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let addrs: Vec<SocketAddr> = (raw_host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Failed to resolve '{}': {}", raw_host, e))?
+        .collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| format!("No addresses resolved for '{}'", raw_host))
+}
+
 /// Runs a blocking LAN network test against a LocalCast receiver (used by both GUI worker & CLI).
 pub fn run_benchmark_blocking<F>(
     target_ip: &str,
@@ -341,14 +361,7 @@ where
 {
     on_phase(BenchmarkPhase::Connecting);
 
-    let raw_ip = target_ip
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let ip: IpAddr = raw_ip
-        .parse()
-        .map_err(|e| format!("Invalid address: {}", e))?;
-    let addr = SocketAddr::new(ip, target_port);
+    let addr = resolve_benchmark_addr(target_ip, target_port)?;
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4))
         .map_err(|e| format!("Connect failed: {}", e))?;
     let _ = stream.set_nodelay(true);
@@ -781,5 +794,21 @@ mod tests {
         assert_eq!(res.recommendation.resolution, ResolutionPreset::Uhd4k);
         assert_eq!(res.recommendation.bitrate_mbps, 40);
         assert_eq!(res.recommendation.transport, TransportChoice::Udp);
+    }
+
+    #[test]
+    fn resolve_benchmark_addr_supports_ips_and_localhost() {
+        assert_eq!(
+            resolve_benchmark_addr("192.168.1.50", 53320).unwrap(),
+            "192.168.1.50:53320".parse().unwrap()
+        );
+        assert_eq!(
+            resolve_benchmark_addr("[::1]", 53320).unwrap(),
+            "[::1]:53320".parse().unwrap()
+        );
+        let local = resolve_benchmark_addr("localhost", 53320).unwrap();
+        assert_eq!(local.port(), 53320);
+        assert!(local.ip().is_loopback());
+        assert!(resolve_benchmark_addr("   ", 53320).is_err());
     }
 }
