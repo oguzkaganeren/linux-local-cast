@@ -221,13 +221,20 @@ fn find_adb_binary() -> Option<String> {
 
 fn parse_adb_target(tv_ip: &str) -> Result<String, String> {
     let trimmed = tv_ip.trim();
-    if let Ok(addr) = trimmed.parse::<SocketAddrV4>() {
-        return Ok(addr.to_string());
+    let addr = if let Ok(addr) = trimmed.parse::<SocketAddrV4>() {
+        addr
+    } else if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+        SocketAddrV4::new(ip, 5555)
+    } else {
+        return Err(format!("Invalid IPv4 address: '{}'", trimmed));
+    };
+    if addr.port() == 0 {
+        return Err(format!("Invalid ADB port 0 in '{}'", trimmed));
     }
-    if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
-        return Ok(SocketAddrV4::new(ip, 5555).to_string());
+    if addr.ip().is_unspecified() || addr.ip().is_broadcast() {
+        return Err(format!("Invalid target IPv4 address: '{}'", addr.ip()));
     }
-    Err(format!("Invalid IPv4 address: '{}'", trimmed))
+    Ok(addr.to_string())
 }
 
 fn run_command_with_timeout(
@@ -595,6 +602,9 @@ mod tests {
         assert!(parse_adb_target("-H 1.2.3.4").is_err());
         assert!(parse_adb_target("--help").is_err());
         assert!(parse_adb_target("192.168.1.50;id").is_err());
+        assert!(parse_adb_target("192.168.1.50:0").is_err());
+        assert!(parse_adb_target("0.0.0.0").is_err());
+        assert!(parse_adb_target("255.255.255.255:5555").is_err());
     }
 
     #[test]
