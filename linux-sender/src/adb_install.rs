@@ -231,7 +231,7 @@ fn parse_adb_target(tv_ip: &str) -> Result<String, String> {
     if addr.port() == 0 {
         return Err(format!("Invalid ADB port 0 in '{}'", trimmed));
     }
-    if addr.ip().is_unspecified() || addr.ip().is_broadcast() {
+    if addr.ip().is_unspecified() || addr.ip().is_broadcast() || addr.ip().is_multicast() {
         return Err(format!("Invalid target IPv4 address: '{}'", addr.ip()));
     }
     Ok(addr.to_string())
@@ -605,6 +605,7 @@ mod tests {
         assert!(parse_adb_target("192.168.1.50:0").is_err());
         assert!(parse_adb_target("0.0.0.0").is_err());
         assert!(parse_adb_target("255.255.255.255:5555").is_err());
+        assert!(parse_adb_target("224.0.0.167:5555").is_err());
     }
 
     #[test]

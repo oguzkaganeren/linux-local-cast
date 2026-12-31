@@ -375,41 +375,71 @@ fn run_cli_discover(as_json: bool, timeout_secs: u64) -> Result<()> {
     Ok(())
 }
 
-fn parse_host_port(input: &str, default_port: u16) -> (String, u16) {
+fn parse_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
     let trimmed = input.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Target host cannot be empty");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        anyhow::bail!("Invalid target host '{}'", trimmed);
+    }
     if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
         let port = if sa.port() == 0 {
             default_port
         } else {
             sa.port()
         };
-        (sa.ip().to_string(), port)
-    } else if let Ok(addr) = trimmed.parse::<std::net::IpAddr>() {
-        (addr.to_string(), default_port)
-    } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        if let Ok(addr) = inner.parse::<std::net::IpAddr>() {
-            (addr.to_string(), default_port)
-        } else {
-            (inner.to_string(), default_port)
-        }
-    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
-        if let Ok(port_num) = p.parse::<u16>() {
-            let port = if port_num == 0 {
-                default_port
-            } else {
-                port_num
-            };
-            (
-                h.trim_start_matches('[').trim_end_matches(']').to_string(),
-                port,
-            )
-        } else {
-            (trimmed.to_string(), default_port)
-        }
-    } else {
-        (trimmed.to_string(), default_port)
+        return Ok((sa.ip().to_string(), port));
     }
+    if let Ok(addr) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok((addr.to_string(), default_port));
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some((inside, rest)) = after_open.split_once(']') else {
+            anyhow::bail!("Unclosed IPv6 bracket in '{}'", trimmed);
+        };
+        if inside.is_empty() {
+            anyhow::bail!("Empty bracketed host in '{}'", trimmed);
+        }
+        let host = if let Ok(addr) = inside.parse::<std::net::IpAddr>() {
+            addr.to_string()
+        } else {
+            anyhow::bail!("Invalid bracketed IP address '{}'", trimmed);
+        };
+        if rest.is_empty() {
+            return Ok((host, default_port));
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            anyhow::bail!("Invalid target address '{}'", trimmed);
+        };
+        let port_num = port_str
+            .parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("Invalid port '{}' in '{}'", port_str, trimmed))?;
+        let port = if port_num == 0 {
+            default_port
+        } else {
+            port_num
+        };
+        return Ok((host, port));
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        anyhow::bail!("Invalid brackets in target '{}'", trimmed);
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            anyhow::bail!("Invalid target host '{}'", trimmed);
+        }
+        let port_num = p
+            .parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("Invalid port '{}' in '{}'", p, trimmed))?;
+        let port = if port_num == 0 {
+            default_port
+        } else {
+            port_num
+        };
+        return Ok((h.to_string(), port));
+    }
+    Ok((trimmed.to_string(), default_port))
 }
 
 fn run_cli_network_test(ip: &str, pin: Option<String>, as_json: bool) -> Result<()> {
@@ -422,7 +452,7 @@ fn run_cli_network_test(ip: &str, pin: Option<String>, as_json: bool) -> Result<
         saved.client_id
     };
 
-    let (host, port) = parse_host_port(ip, protocol::STREAM_PORT);
+    let (host, port) = parse_host_port(ip, protocol::STREAM_PORT)?;
     let host = host.as_str();
 
     if !as_json {
@@ -642,29 +672,39 @@ mod tests {
     #[test]
     fn parse_host_port_handles_ipv4_ipv6_and_hostnames() {
         assert_eq!(
-            parse_host_port("192.168.1.50", 53320),
+            parse_host_port("192.168.1.50", 53320).unwrap(),
             ("192.168.1.50".to_string(), 53320)
         );
         assert_eq!(
-            parse_host_port("192.168.1.50:60000", 53320),
+            parse_host_port("192.168.1.50:60000", 53320).unwrap(),
             ("192.168.1.50".to_string(), 60000)
         );
         assert_eq!(
-            parse_host_port("192.168.1.50:0", 53320),
+            parse_host_port("192.168.1.50:0", 53320).unwrap(),
             ("192.168.1.50".to_string(), 53320)
         );
         assert_eq!(
-            parse_host_port("[::1]:54000", 53320),
+            parse_host_port("[::1]:54000", 53320).unwrap(),
             ("::1".to_string(), 54000)
         );
-        assert_eq!(parse_host_port("[::1]", 53320), ("::1".to_string(), 53320));
         assert_eq!(
-            parse_host_port("livingroom-tv.local:55555", 53320),
+            parse_host_port("[::1]", 53320).unwrap(),
+            ("::1".to_string(), 53320)
+        );
+        assert_eq!(
+            parse_host_port("livingroom-tv.local:55555", 53320).unwrap(),
             ("livingroom-tv.local".to_string(), 55555)
         );
         assert_eq!(
-            parse_host_port("  livingroom-tv.local  ", 53320),
+            parse_host_port("  livingroom-tv.local  ", 53320).unwrap(),
             ("livingroom-tv.local".to_string(), 53320)
         );
+        assert!(parse_host_port("", 53320).is_err());
+        assert!(parse_host_port(":53320", 53320).is_err());
+        assert!(parse_host_port("192.168.1.50:99999", 53320).is_err());
+        assert!(parse_host_port("livingroom-tv.local:abc", 53320).is_err());
+        assert!(parse_host_port("[::1", 53320).is_err());
+        assert!(parse_host_port("[]", 53320).is_err());
+        assert!(parse_host_port("192.168.1.50 extra", 53320).is_err());
     }
 }
