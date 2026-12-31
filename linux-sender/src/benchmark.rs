@@ -346,6 +346,15 @@ fn resolve_benchmark_addr(target: &str, port: u16) -> Result<SocketAddr, String>
         .ok_or_else(|| format!("No addresses resolved for '{}'", raw_host))
 }
 
+/// Selects the authentication secret for a benchmark auth challenge:
+/// prefers an explicitly supplied non-empty PIN over a previously cached pair token.
+fn select_auth_secret(pin: Option<&str>, saved_token: Option<String>) -> Option<String> {
+    pin.map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| saved_token.filter(|t| !t.trim().is_empty()))
+}
+
 /// Runs a blocking LAN network test against a LocalCast receiver (used by both GUI worker & CLI).
 pub fn run_benchmark_blocking<F>(
     target_ip: &str,
@@ -415,52 +424,60 @@ where
     let mut reply: HandshakeReply =
         serde_json::from_str(reply_line.trim()).map_err(|e| format!("Invalid TV reply: {}", e))?;
     if reply.msg_type == "auth_challenge" {
-        let s_pk_vec = reply
-            .enc_pubkey
-            .as_deref()
-            .and_then(decode_hex)
-            .filter(|v| v.len() == 32)
-            .ok_or_else(|| "Invalid server auth pubkey".to_string())?;
-        let s_pk: [u8; 32] = s_pk_vec.try_into().unwrap();
-        let s_nonce = reply
-            .enc_nonce
-            .as_deref()
-            .and_then(decode_hex)
-            .filter(|v| v.len() >= 8)
-            .ok_or_else(|| "Invalid server auth nonce".to_string())?;
-        let mut shared =
-            x25519(&client_sk, &s_pk).ok_or_else(|| "Invalid X25519 peer key".to_string())?;
-        let secret = crate::settings::get_pair_token_for(reply.device_id.as_deref(), target_ip)
-            .or_else(|| pin.filter(|p| !p.trim().is_empty()))
-            .ok_or_else(|| "PIN required for network test".to_string())?;
-        let proof = compute_auth_proof(
-            &shared,
-            &client_pk,
-            &s_pk,
-            &client_nonce,
-            &s_nonce,
-            secret.as_bytes(),
-        );
-        zeroize(&mut shared);
-        let auth_resp = AuthResponse {
-            msg_type: "auth_response".to_string(),
-            auth_proof: encode_hex(&proof),
-            sender_id: sender_id.to_string(),
-        };
-        let resp_line = format!(
-            "{}\n",
-            serde_json::to_string(&auth_resp).map_err(|e| e.to_string())?
-        );
-        writer
-            .write_all(resp_line.as_bytes())
-            .and_then(|_| writer.flush())
-            .map_err(|e| format!("Auth response write failed: {}", e))?;
-        let reply2 = read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_SIZE)
-            .map_err(|e| format!("No auth reply from TV: {}", e))?;
-        reply = serde_json::from_str(reply2.trim())
-            .map_err(|e| format!("Invalid TV auth reply: {}", e))?;
+        let auth_result = (|| -> Result<HandshakeReply, String> {
+            let s_pk_vec = reply
+                .enc_pubkey
+                .as_deref()
+                .and_then(decode_hex)
+                .filter(|v| v.len() == 32)
+                .ok_or_else(|| "Invalid server auth pubkey".to_string())?;
+            let s_pk: [u8; 32] = s_pk_vec.try_into().unwrap();
+            let s_nonce = reply
+                .enc_nonce
+                .as_deref()
+                .and_then(decode_hex)
+                .filter(|v| v.len() >= 8)
+                .ok_or_else(|| "Invalid server auth nonce".to_string())?;
+            let mut shared =
+                x25519(&client_sk, &s_pk).ok_or_else(|| "Invalid X25519 peer key".to_string())?;
+            let saved_token =
+                crate::settings::get_pair_token_for(reply.device_id.as_deref(), target_ip);
+            let Some(secret) = select_auth_secret(pin.as_deref(), saved_token) else {
+                zeroize(&mut shared);
+                return Err("PIN required for network test".to_string());
+            };
+            let proof = compute_auth_proof(
+                &shared,
+                &client_pk,
+                &s_pk,
+                &client_nonce,
+                &s_nonce,
+                secret.as_bytes(),
+            );
+            zeroize(&mut shared);
+            let auth_resp = AuthResponse {
+                msg_type: "auth_response".to_string(),
+                auth_proof: encode_hex(&proof),
+                sender_id: sender_id.to_string(),
+            };
+            let resp_line = format!(
+                "{}\n",
+                serde_json::to_string(&auth_resp).map_err(|e| e.to_string())?
+            );
+            writer
+                .write_all(resp_line.as_bytes())
+                .and_then(|_| writer.flush())
+                .map_err(|e| format!("Auth response write failed: {}", e))?;
+            let reply2 = read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_SIZE)
+                .map_err(|e| format!("No auth reply from TV: {}", e))?;
+            serde_json::from_str(reply2.trim())
+                .map_err(|e| format!("Invalid TV auth reply: {}", e))
+        })();
+        zeroize(&mut client_sk);
+        reply = auth_result?;
+    } else {
+        zeroize(&mut client_sk);
     }
-    zeroize(&mut client_sk);
     if reply.msg_type != "ok" {
         return Err(reply
             .reason
@@ -810,5 +827,23 @@ mod tests {
         assert_eq!(local.port(), 53320);
         assert!(local.ip().is_loopback());
         assert!(resolve_benchmark_addr("   ", 53320).is_err());
+    }
+
+    #[test]
+    fn select_auth_secret_prefers_explicit_pin_over_cached_token() {
+        assert_eq!(
+            select_auth_secret(Some(" 4821 "), Some("cached-tok".to_string())).as_deref(),
+            Some("4821")
+        );
+        assert_eq!(
+            select_auth_secret(Some("   "), Some("cached-tok".to_string())).as_deref(),
+            Some("cached-tok")
+        );
+        assert_eq!(
+            select_auth_secret(None, Some("cached-tok".to_string())).as_deref(),
+            Some("cached-tok")
+        );
+        assert_eq!(select_auth_secret(None, Some("   ".to_string())), None);
+        assert_eq!(select_auth_secret(None, None), None);
     }
 }
