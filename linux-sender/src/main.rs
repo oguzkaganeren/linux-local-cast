@@ -38,6 +38,8 @@ fn print_help() {
            --quit                 Quit a running LocalCast instance\n\
            --discover [--json] [--timeout <SEC>]\n\
                                   Scan the LAN for LocalCast TV receivers and print them\n\
+           --adb-scan [--json]\n\
+                                  Scan the LAN for Android TVs listening on ADB TCP port 5555\n\
            --network-test <IP> [--pin <PIN>] [--json]\n\
                                   Run a LAN network test against a TV IP and print recommended settings\n\
            --test-receiver        Run local PC receiver simulator (add --no-play for counters only)\n\
@@ -57,6 +59,9 @@ enum CliAction {
     Discover {
         as_json: bool,
         timeout_secs: u64,
+    },
+    AdbScan {
+        as_json: bool,
     },
     NetworkTest {
         ip: String,
@@ -82,6 +87,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     let mut test_receiver = false;
     let mut no_play = false;
     let mut discover = false;
+    let mut adb_scan = false;
     let mut as_json = false;
     let mut has_timeout = false;
     let mut timeout_secs: u64 = 2;
@@ -106,6 +112,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
             }
             "--discover" => {
                 discover = true;
+                idx += 1;
+            }
+            "--adb-scan" => {
+                adb_scan = true;
                 idx += 1;
             }
             "--json" => {
@@ -203,6 +213,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     let gui_flags = start_minimized || cast_target.is_some();
     let mode_count = usize::from(test_receiver)
         + usize::from(discover)
+        + usize::from(adb_scan)
         + usize::from(network_test_ip.is_some())
         + usize::from(stop_only)
         + usize::from(quit_only)
@@ -218,8 +229,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     if has_timeout && !discover {
         anyhow::bail!("--timeout can only be used with --discover");
     }
-    if as_json && !discover && network_test_ip.is_none() {
-        anyhow::bail!("--json can only be used with --discover or --network-test");
+    if as_json && !discover && !adb_scan && network_test_ip.is_none() {
+        anyhow::bail!("--json can only be used with --discover, --adb-scan, or --network-test");
     }
     if pin.is_some() && network_test_ip.is_none() {
         anyhow::bail!("--pin can only be used with --network-test");
@@ -235,6 +246,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
             as_json,
             timeout_secs,
         });
+    }
+    if adb_scan {
+        return Ok(CliAction::AdbScan { as_json });
     }
     if let Some(ip) = network_test_ip {
         return Ok(CliAction::NetworkTest { ip, pin, as_json });
@@ -272,6 +286,9 @@ fn main() -> Result<()> {
             timeout_secs,
         } => {
             return run_cli_discover(as_json, timeout_secs);
+        }
+        CliAction::AdbScan { as_json } => {
+            return run_cli_adb_scan(as_json);
         }
         CliAction::NetworkTest { ip, pin, as_json } => {
             return run_cli_network_test(&ip, pin, as_json);
@@ -371,6 +388,34 @@ fn run_cli_discover(as_json: bool, timeout_secs: u64) -> Result<()> {
             "{:<24} {}:{}  {}  v{}{}",
             d.name, d.ip, d.stream_port, res, d.app_version, pin
         );
+    }
+    Ok(())
+}
+
+fn run_cli_adb_scan(as_json: bool) -> Result<()> {
+    let devices = adb_install::scan_adb_tvs_blocking();
+    if as_json {
+        let items: Vec<_> = devices
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "ip": d.ip,
+                    "port": d.port,
+                    "label": d.label,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+        return Ok(());
+    }
+
+    if devices.is_empty() {
+        println!("No Android TVs listening on ADB port 5555 found on the local network.");
+        return Ok(());
+    }
+
+    for d in devices {
+        println!("{:<20} {}:{}", d.label, d.ip, d.port);
     }
     Ok(())
 }
@@ -613,6 +658,16 @@ mod tests {
                 timeout_secs: 15,
             }
         );
+        assert_eq!(
+            parse_cli_args(&s(&["--adb-scan"])).unwrap(),
+            CliAction::AdbScan { as_json: false }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--adb-scan", "--json"])).unwrap(),
+            CliAction::AdbScan { as_json: true }
+        );
+        assert!(parse_cli_args(&s(&["--adb-scan", "--discover"])).is_err());
+        assert!(parse_cli_args(&s(&["--adb-scan", "--timeout", "3"])).is_err());
         assert_eq!(
             parse_cli_args(&s(&["--minimized", "--cast", "192.168.1.50"])).unwrap(),
             CliAction::LaunchGui {

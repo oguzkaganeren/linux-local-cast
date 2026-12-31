@@ -85,6 +85,17 @@ pub fn find_default_apk_path() -> String {
     String::new()
 }
 
+/// Scans local IPv4 /24 subnets synchronously for Android TVs listening on ADB TCP port 5555.
+pub fn scan_adb_tvs_blocking() -> Vec<AdbDevice> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    match rt {
+        Ok(rt) => rt.block_on(scan_subnets_async()),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Scans local IPv4 /24 subnets in parallel for Android TVs listening on ADB TCP port 5555.
 /// Completes in ~300ms using non-blocking async TCP connect probes.
 pub fn scan_adb_tvs(state: Arc<Mutex<AdbInstallState>>) {
@@ -98,14 +109,7 @@ pub fn scan_adb_tvs(state: Arc<Mutex<AdbInstallState>>) {
     }
 
     thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-
-        let found = match rt {
-            Ok(rt) => rt.block_on(scan_subnets_async()),
-            Err(_) => Vec::new(),
-        };
+        let found = scan_adb_tvs_blocking();
 
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         s.discovered = found;
