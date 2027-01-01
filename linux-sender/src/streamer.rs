@@ -235,6 +235,44 @@ fn has_gl_preprocess() -> bool {
         && has_gst_element("glcolorscale")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EncoderCapabilities {
+    pub nvenc_av1: bool,
+    pub nvenc_h265: bool,
+    pub nvenc_h264: bool,
+    pub vaapi_av1: bool,
+    pub vaapi_h265: bool,
+    pub vaapi_h264: bool,
+    pub x264: bool,
+    pub opus: bool,
+    pub gl_preprocess: bool,
+    pub vaapi_postproc: bool,
+    pub auto_encoder: String,
+    pub auto_codec: String,
+}
+
+/// Probes GStreamer plugin factories for available hardware/software video & audio encoders.
+pub fn detect_encoder_capabilities() -> EncoderCapabilities {
+    let has_av1parse = has_gst_element("av1parse");
+    let has_h265parse = has_gst_element("h265parse");
+    let (auto_encoder, auto_codec) =
+        resolve_encoder_and_codec(EncoderChoice::Auto, CodecChoice::Auto, true, true);
+    EncoderCapabilities {
+        nvenc_av1: has_gst_element("nvav1enc") && has_av1parse,
+        nvenc_h265: has_gst_element("nvh265enc") && has_h265parse,
+        nvenc_h264: has_gst_element("nvh264enc"),
+        vaapi_av1: has_gst_element("vaav1enc") && has_av1parse,
+        vaapi_h265: has_gst_element("vah265enc") && has_h265parse,
+        vaapi_h264: has_gst_element("vah264enc"),
+        x264: has_gst_element("x264enc"),
+        opus: has_gst_element("opusenc"),
+        gl_preprocess: has_gl_preprocess(),
+        vaapi_postproc: has_gst_element("vapostproc"),
+        auto_encoder: auto_encoder.to_string(),
+        auto_codec: auto_codec.to_string(),
+    }
+}
+
 /// Resolves the best (encoder_element, wire_codec) pair for the user's preferences
 /// and target receiver capabilities. Only selects AV1/H.265 when a hardware encoder
 /// (`nvav1enc`/`vaav1enc`, `nvh265enc`/`vah265enc`) is available to avoid CPU-bound software encode.

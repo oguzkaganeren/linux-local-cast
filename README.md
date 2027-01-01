@@ -75,6 +75,7 @@ localcast --stop                   # Stop active cast on running instance
 localcast --quit                   # Quit a running LocalCast instance cleanly
 localcast --discover [--json] [--timeout <SEC>] # Scan the LAN for receivers
 localcast --adb-scan [--json]      # Scan the LAN for Android TVs on ADB TCP port 5555
+localcast --encoders [--json]      # List detected GStreamer hardware/software encoders
 localcast --network-test <IP> [--pin <PIN>] [--json] # Run LAN speed/latency test and print recommended settings
 localcast --test-receiver          # Run local PC receiver simulator (add --no-play for counters only)
 localcast -v, --version            # Print version

@@ -40,6 +40,8 @@ fn print_help() {
                                   Scan the LAN for LocalCast TV receivers and print them\n\
            --adb-scan [--json]\n\
                                   Scan the LAN for Android TVs listening on ADB TCP port 5555\n\
+           --encoders [--json]\n\
+                                  List detected GStreamer hardware/software video & audio encoders\n\
            --network-test <IP> [--pin <PIN>] [--json]\n\
                                   Run a LAN network test against a TV IP and print recommended settings\n\
            --test-receiver        Run local PC receiver simulator (add --no-play for counters only)\n\
@@ -61,6 +63,9 @@ enum CliAction {
         timeout_secs: u64,
     },
     AdbScan {
+        as_json: bool,
+    },
+    Encoders {
         as_json: bool,
     },
     NetworkTest {
@@ -88,6 +93,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     let mut no_play = false;
     let mut discover = false;
     let mut adb_scan = false;
+    let mut encoders = false;
     let mut as_json = false;
     let mut has_timeout = false;
     let mut timeout_secs: u64 = 2;
@@ -116,6 +122,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
             }
             "--adb-scan" => {
                 adb_scan = true;
+                idx += 1;
+            }
+            "--encoders" => {
+                encoders = true;
                 idx += 1;
             }
             "--json" => {
@@ -214,6 +224,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     let mode_count = usize::from(test_receiver)
         + usize::from(discover)
         + usize::from(adb_scan)
+        + usize::from(encoders)
         + usize::from(network_test_ip.is_some())
         + usize::from(stop_only)
         + usize::from(quit_only)
@@ -229,8 +240,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     if has_timeout && !discover {
         anyhow::bail!("--timeout can only be used with --discover");
     }
-    if as_json && !discover && !adb_scan && network_test_ip.is_none() {
-        anyhow::bail!("--json can only be used with --discover, --adb-scan, or --network-test");
+    if as_json && !discover && !adb_scan && !encoders && network_test_ip.is_none() {
+        anyhow::bail!(
+            "--json can only be used with --discover, --adb-scan, --encoders, or --network-test"
+        );
     }
     if pin.is_some() && network_test_ip.is_none() {
         anyhow::bail!("--pin can only be used with --network-test");
@@ -249,6 +262,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     }
     if adb_scan {
         return Ok(CliAction::AdbScan { as_json });
+    }
+    if encoders {
+        return Ok(CliAction::Encoders { as_json });
     }
     if let Some(ip) = network_test_ip {
         return Ok(CliAction::NetworkTest { ip, pin, as_json });
@@ -289,6 +305,9 @@ fn main() -> Result<()> {
         }
         CliAction::AdbScan { as_json } => {
             return run_cli_adb_scan(as_json);
+        }
+        CliAction::Encoders { as_json } => {
+            return run_cli_encoders(as_json);
         }
         CliAction::NetworkTest { ip, pin, as_json } => {
             return run_cli_network_test(&ip, pin, as_json);
@@ -417,6 +436,43 @@ fn run_cli_adb_scan(as_json: bool) -> Result<()> {
     for d in devices {
         println!("{:<20} {}:{}", d.label, d.ip, d.port);
     }
+    Ok(())
+}
+
+fn format_encoder_capabilities(
+    caps: &streamer::EncoderCapabilities,
+    as_json: bool,
+) -> Result<String> {
+    if as_json {
+        return Ok(serde_json::to_string_pretty(caps)?);
+    }
+    let yn = |v: bool| if v { "yes" } else { "no" };
+    Ok(format!(
+        "Auto selection : {} ({})\n\
+         NVENC          : AV1={}, H.265={}, H.264={}\n\
+         VA-API         : AV1={}, H.265={}, H.264={}\n\
+         Software       : x264enc={}\n\
+         Audio          : opusenc={}\n\
+         Zero-copy GPU  : GL={}, VA-API postproc={}",
+        caps.auto_encoder,
+        caps.auto_codec,
+        yn(caps.nvenc_av1),
+        yn(caps.nvenc_h265),
+        yn(caps.nvenc_h264),
+        yn(caps.vaapi_av1),
+        yn(caps.vaapi_h265),
+        yn(caps.vaapi_h264),
+        yn(caps.x264),
+        yn(caps.opus),
+        yn(caps.gl_preprocess),
+        yn(caps.vaapi_postproc),
+    ))
+}
+
+fn run_cli_encoders(as_json: bool) -> Result<()> {
+    gstreamer::init()?;
+    let caps = streamer::detect_encoder_capabilities();
+    println!("{}", format_encoder_capabilities(&caps, as_json)?);
     Ok(())
 }
 
@@ -677,6 +733,16 @@ mod tests {
             parse_cli_args(&s(&["--adb-scan", "--json"])).unwrap(),
             CliAction::AdbScan { as_json: true }
         );
+        assert_eq!(
+            parse_cli_args(&s(&["--encoders"])).unwrap(),
+            CliAction::Encoders { as_json: false }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--encoders", "--json"])).unwrap(),
+            CliAction::Encoders { as_json: true }
+        );
+        assert!(parse_cli_args(&s(&["--encoders", "--discover"])).is_err());
+        assert!(parse_cli_args(&s(&["--encoders", "--timeout", "3"])).is_err());
         assert!(parse_cli_args(&s(&["--adb-scan", "--discover"])).is_err());
         assert!(parse_cli_args(&s(&["--adb-scan", "--timeout", "3"])).is_err());
         assert_eq!(
@@ -778,5 +844,36 @@ mod tests {
         assert!(parse_host_port("224.0.0.1:53320", 53320).is_err());
         assert!(parse_host_port("::", 53320).is_err());
         assert!(parse_host_port("[ff02::1]:53320", 53320).is_err());
+    }
+
+    #[test]
+    fn format_encoder_capabilities_renders_text_and_json() {
+        let caps = streamer::EncoderCapabilities {
+            nvenc_av1: true,
+            nvenc_h265: true,
+            nvenc_h264: true,
+            vaapi_av1: false,
+            vaapi_h265: true,
+            vaapi_h264: true,
+            x264: true,
+            opus: true,
+            gl_preprocess: true,
+            vaapi_postproc: false,
+            auto_encoder: "nvav1enc".to_string(),
+            auto_codec: "av1".to_string(),
+        };
+
+        let text = format_encoder_capabilities(&caps, false).unwrap();
+        assert!(text.contains("nvav1enc (av1)"));
+        assert!(text.contains("NVENC          : AV1=yes, H.265=yes, H.264=yes"));
+        assert!(text.contains("VA-API         : AV1=no, H.265=yes, H.264=yes"));
+        assert!(text.contains("opusenc=yes"));
+
+        let json_str = format_encoder_capabilities(&caps, true).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["auto_encoder"], "nvav1enc");
+        assert_eq!(val["auto_codec"], "av1");
+        assert_eq!(val["nvenc_av1"], true);
+        assert_eq!(val["vaapi_postproc"], false);
     }
 }
