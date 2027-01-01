@@ -376,11 +376,8 @@ pub fn save(settings: &AppSettings) {
     }
 }
 
-pub fn save_to(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = path.parent() {
+fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
@@ -388,6 +385,14 @@ pub fn save_to(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
+    Ok(())
+}
+
+pub fn save_to(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    ensure_parent_dir(path)?;
 
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -632,6 +637,7 @@ mod tests {
             & 0o777;
         assert_eq!(file_mode, 0o600);
         assert_eq!(dir_mode, 0o700);
+        assert!(ensure_parent_dir(Path::new("settings.json")).is_ok());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

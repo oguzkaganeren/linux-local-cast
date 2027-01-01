@@ -420,6 +420,14 @@ fn run_cli_adb_scan(as_json: bool) -> Result<()> {
     Ok(())
 }
 
+fn validate_target_ip(ip: std::net::IpAddr) -> Result<()> {
+    let is_broadcast = matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast());
+    if ip.is_unspecified() || ip.is_multicast() || is_broadcast {
+        anyhow::bail!("Target IP '{}' must be a unicast address", ip);
+    }
+    Ok(())
+}
+
 fn parse_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -429,6 +437,7 @@ fn parse_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
         anyhow::bail!("Invalid target host '{}'", trimmed);
     }
     if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        validate_target_ip(sa.ip())?;
         let port = if sa.port() == 0 {
             default_port
         } else {
@@ -437,6 +446,7 @@ fn parse_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
         return Ok((sa.ip().to_string(), port));
     }
     if let Ok(addr) = trimmed.parse::<std::net::IpAddr>() {
+        validate_target_ip(addr)?;
         return Ok((addr.to_string(), default_port));
     }
     if let Some(after_open) = trimmed.strip_prefix('[') {
@@ -447,6 +457,7 @@ fn parse_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
             anyhow::bail!("Empty bracketed host in '{}'", trimmed);
         }
         let host = if let Ok(addr) = inside.parse::<std::net::IpAddr>() {
+            validate_target_ip(addr)?;
             addr.to_string()
         } else {
             anyhow::bail!("Invalid bracketed IP address '{}'", trimmed);
@@ -761,5 +772,11 @@ mod tests {
         assert!(parse_host_port("[::1", 53320).is_err());
         assert!(parse_host_port("[]", 53320).is_err());
         assert!(parse_host_port("192.168.1.50 extra", 53320).is_err());
+        assert!(parse_host_port("0.0.0.0", 53320).is_err());
+        assert!(parse_host_port("0.0.0.0:53320", 53320).is_err());
+        assert!(parse_host_port("255.255.255.255", 53320).is_err());
+        assert!(parse_host_port("224.0.0.1:53320", 53320).is_err());
+        assert!(parse_host_port("::", 53320).is_err());
+        assert!(parse_host_port("[ff02::1]:53320", 53320).is_err());
     }
 }
