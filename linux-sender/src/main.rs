@@ -42,6 +42,8 @@ fn print_help() {
                                   Scan the LAN for Android TVs listening on ADB TCP port 5555\n\
            --encoders [--json]\n\
                                   List detected GStreamer hardware/software video & audio encoders\n\
+           --doctor [--json]\n\
+                                  Check runtime environment readiness (Wayland, GStreamer, uinput, audio, ADB)\n\
            --network-test <IP> [--pin <PIN>] [--json]\n\
                                   Run a LAN network test against a TV IP and print recommended settings\n\
            --test-receiver        Run local PC receiver simulator (add --no-play for counters only)\n\
@@ -66,6 +68,9 @@ enum CliAction {
         as_json: bool,
     },
     Encoders {
+        as_json: bool,
+    },
+    Doctor {
         as_json: bool,
     },
     NetworkTest {
@@ -94,6 +99,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     let mut discover = false;
     let mut adb_scan = false;
     let mut encoders = false;
+    let mut doctor = false;
     let mut as_json = false;
     let mut has_timeout = false;
     let mut timeout_secs: u64 = 2;
@@ -126,6 +132,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
             }
             "--encoders" => {
                 encoders = true;
+                idx += 1;
+            }
+            "--doctor" => {
+                doctor = true;
                 idx += 1;
             }
             "--json" => {
@@ -251,6 +261,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
         + usize::from(discover)
         + usize::from(adb_scan)
         + usize::from(encoders)
+        + usize::from(doctor)
         + usize::from(network_test_ip.is_some())
         + usize::from(stop_only)
         + usize::from(quit_only)
@@ -266,9 +277,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     if has_timeout && !discover {
         anyhow::bail!("--timeout can only be used with --discover");
     }
-    if as_json && !discover && !adb_scan && !encoders && network_test_ip.is_none() {
+    if as_json && !discover && !adb_scan && !encoders && !doctor && network_test_ip.is_none() {
         anyhow::bail!(
-            "--json can only be used with --discover, --adb-scan, --encoders, or --network-test"
+            "--json can only be used with --discover, --adb-scan, --encoders, --doctor, or --network-test"
         );
     }
     if pin.is_some() && network_test_ip.is_none() {
@@ -291,6 +302,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     }
     if encoders {
         return Ok(CliAction::Encoders { as_json });
+    }
+    if doctor {
+        return Ok(CliAction::Doctor { as_json });
     }
     if let Some(ip) = network_test_ip {
         return Ok(CliAction::NetworkTest { ip, pin, as_json });
@@ -334,6 +348,9 @@ fn main() -> Result<()> {
         }
         CliAction::Encoders { as_json } => {
             return run_cli_encoders(as_json);
+        }
+        CliAction::Doctor { as_json } => {
+            return run_cli_doctor(as_json);
         }
         CliAction::NetworkTest { ip, pin, as_json } => {
             return run_cli_network_test(&ip, pin, as_json);
@@ -499,6 +516,138 @@ fn run_cli_encoders(as_json: bool) -> Result<()> {
     gstreamer::init()?;
     let caps = streamer::detect_encoder_capabilities();
     println!("{}", format_encoder_capabilities(&caps, as_json)?);
+    Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct DoctorReport {
+    version: String,
+    session_type: String,
+    wayland_display: Option<String>,
+    desktop: Option<String>,
+    gstreamer_ok: bool,
+    encoders: Option<streamer::EncoderCapabilities>,
+    uinput_writable: bool,
+    pactl_available: bool,
+    adb_binary: Option<String>,
+    config_path: Option<String>,
+    autostart_enabled: bool,
+    lan_ips: Vec<String>,
+}
+
+fn format_doctor_report(report: &DoctorReport, as_json: bool) -> Result<String> {
+    if as_json {
+        return Ok(serde_json::to_string_pretty(report)?);
+    }
+    let ok_no = |v: bool, yes: &'static str, no: &'static str| if v { yes } else { no };
+    let enc_summary = match &report.encoders {
+        Some(c) => format!(
+            "{} ({}) [opus={}]",
+            c.auto_encoder,
+            c.auto_codec,
+            if c.opus { "yes" } else { "no" }
+        ),
+        None => "unavailable".to_string(),
+    };
+    let adb_summary = report
+        .adb_binary
+        .as_deref()
+        .unwrap_or("not found (optional: install android-tools for TV APK installer)");
+    let lan_summary = if report.lan_ips.is_empty() {
+        "none detected".to_string()
+    } else {
+        report.lan_ips.join(", ")
+    };
+    let cfg_summary = report.config_path.as_deref().unwrap_or("unavailable");
+    let desktop_summary = report.desktop.as_deref().unwrap_or("unknown");
+
+    Ok(format!(
+        "LocalCast Doctor v{}\n\
+         Session        : {} (desktop: {})\n\
+         GStreamer      : {} — {}\n\
+         /dev/uinput    : {}\n\
+         Audio (pactl)  : {}\n\
+         ADB binary     : {}\n\
+         LAN IPv4       : {}\n\
+         Config file    : {}\n\
+         Autostart      : {}",
+        report.version,
+        report.session_type,
+        desktop_summary,
+        ok_no(report.gstreamer_ok, "ok", "failed"),
+        enc_summary,
+        ok_no(
+            report.uinput_writable,
+            "writable (gamepad & remote input ready)",
+            "not writable (add user to 'input' group for gamepad/remote input)"
+        ),
+        ok_no(
+            report.pactl_available,
+            "available",
+            "missing (per-app audio & auto-mute unavailable)"
+        ),
+        adb_summary,
+        lan_summary,
+        cfg_summary,
+        ok_no(report.autostart_enabled, "enabled", "disabled"),
+    ))
+}
+
+fn run_cli_doctor(as_json: bool) -> Result<()> {
+    let wayland_display = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let session_type = if wayland_display.is_some() {
+        "wayland".to_string()
+    } else {
+        std::env::var("XDG_SESSION_TYPE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "unknown".to_string())
+    };
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let (gstreamer_ok, encoders) = match gstreamer::init() {
+        Ok(()) => (true, Some(streamer::detect_encoder_capabilities())),
+        Err(_) => (false, None),
+    };
+    let uinput_writable = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok();
+    let pactl_available = std::process::Command::new("pactl")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let adb_binary = adb_install::find_adb_binary();
+    let config_path = settings::config_path().map(|p| p.display().to_string());
+    let autostart_enabled = autostart::is_autostart_enabled();
+    let lan_ips = discovery::get_local_ipv4_addrs()
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .collect();
+
+    let report = DoctorReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        session_type,
+        wayland_display,
+        desktop,
+        gstreamer_ok,
+        encoders,
+        uinput_writable,
+        pactl_available,
+        adb_binary,
+        config_path,
+        autostart_enabled,
+        lan_ips,
+    };
+    println!("{}", format_doctor_report(&report, as_json)?);
     Ok(())
 }
 
@@ -767,6 +916,16 @@ mod tests {
             parse_cli_args(&s(&["--encoders", "--json"])).unwrap(),
             CliAction::Encoders { as_json: true }
         );
+        assert_eq!(
+            parse_cli_args(&s(&["--doctor"])).unwrap(),
+            CliAction::Doctor { as_json: false }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--doctor", "--json"])).unwrap(),
+            CliAction::Doctor { as_json: true }
+        );
+        assert!(parse_cli_args(&s(&["--doctor", "--discover"])).is_err());
+        assert!(parse_cli_args(&s(&["--doctor", "--timeout", "3"])).is_err());
         assert!(parse_cli_args(&s(&["--encoders", "--discover"])).is_err());
         assert!(parse_cli_args(&s(&["--encoders", "--timeout", "3"])).is_err());
         assert!(parse_cli_args(&s(&["--adb-scan", "--discover"])).is_err());
@@ -917,5 +1076,51 @@ mod tests {
         assert_eq!(val["auto_codec"], "av1");
         assert_eq!(val["nvenc_av1"], true);
         assert_eq!(val["vaapi_postproc"], false);
+    }
+
+    #[test]
+    fn format_doctor_report_renders_text_and_json() {
+        let report = DoctorReport {
+            version: "2.1.2".to_string(),
+            session_type: "wayland".to_string(),
+            wayland_display: Some("wayland-0".to_string()),
+            desktop: Some("KDE".to_string()),
+            gstreamer_ok: true,
+            encoders: Some(streamer::EncoderCapabilities {
+                nvenc_av1: false,
+                nvenc_h265: true,
+                nvenc_h264: true,
+                vaapi_av1: false,
+                vaapi_h265: false,
+                vaapi_h264: false,
+                x264: true,
+                opus: true,
+                gl_preprocess: true,
+                vaapi_postproc: false,
+                auto_encoder: "nvh265enc".to_string(),
+                auto_codec: "h265".to_string(),
+            }),
+            uinput_writable: false,
+            pactl_available: true,
+            adb_binary: Some("adb".to_string()),
+            config_path: Some("/home/user/.config/localcast/settings.json".to_string()),
+            autostart_enabled: true,
+            lan_ips: vec!["192.168.1.10".to_string()],
+        };
+
+        let text = format_doctor_report(&report, false).unwrap();
+        assert!(text.contains("LocalCast Doctor v2.1.2"));
+        assert!(text.contains("wayland (desktop: KDE)"));
+        assert!(text.contains("nvh265enc (h265) [opus=yes]"));
+        assert!(text.contains("add user to 'input' group"));
+        assert!(text.contains("192.168.1.10"));
+
+        let json_str = format_doctor_report(&report, true).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["session_type"], "wayland");
+        assert_eq!(val["uinput_writable"], false);
+        assert_eq!(val["pactl_available"], true);
+        assert_eq!(val["adb_binary"], "adb");
+        assert_eq!(val["encoders"]["auto_encoder"], "nvh265enc");
     }
 }

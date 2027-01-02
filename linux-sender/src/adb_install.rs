@@ -205,7 +205,7 @@ fn update_status(state: &Arc<Mutex<AdbInstallState>>, status: AdbStatus) {
     }
 }
 
-fn find_adb_binary() -> Option<String> {
+pub fn find_adb_binary() -> Option<String> {
     if Command::new("adb")
         .arg("version")
         .output()
