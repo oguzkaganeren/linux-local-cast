@@ -315,9 +315,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.106"
+version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5b13bfb3f64e9155c470b8d0b16e1dd2d18bb800d6733af3e0eb9815c32edc2"
+checksum = "12af172ee5656e51f33162e634a41a7db8a55e48108da58621a9ae7d6cba28d2"
 
 [[package]]
 name = "arbitrary"
@@ -663,7 +663,7 @@ dependencies = [
  "num-traits",
  "pastey 0.1.1",
  "rayon",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "v_frame",
  "y4m",
 ]
@@ -2211,7 +2211,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "windows 0.62.2",
 ]
 
@@ -2269,7 +2269,7 @@ dependencies = [
  "spin 0.10.1",
  "strum",
  "taffy",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "tiny-skia-path",
  "ttf-parser",
  "unicode-segmentation",
@@ -2437,7 +2437,7 @@ dependencies = [
  "spin 0.10.1",
  "strum",
  "taffy",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "tiny-skia-path",
  "ttf-parser",
  "unicode-segmentation",
@@ -2483,7 +2483,7 @@ dependencies = [
  "parking_lot",
  "pathfinder_geometry",
  "smallvec",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "zed-font-kit 0.14.1-zed",
 ]
 
@@ -2884,7 +2884,7 @@ dependencies = [
  "pathfinder_geometry",
  "serde_json",
  "smallvec",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "zed-font-kit 0.3.0",
 ]
 
@@ -3189,7 +3189,7 @@ dependencies = [
  "paste",
  "pin-project-lite",
  "smallvec",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4506,7 +4506,7 @@ dependencies = [
  "once_cell",
  "rustc-hash 1.1.0",
  "spirv",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "unicode-ident",
 ]
 
@@ -5619,7 +5619,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "rustls",
  "socket2 0.6.7",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "tokio",
  "tracing",
  "web-time",
@@ -5641,7 +5641,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "tinyvec",
  "tracing",
  "web-time",
@@ -5809,7 +5809,7 @@ dependencies = [
  "rand 0.9.5",
  "rand_chacha 0.9.0",
  "simd_helpers",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "v_frame",
  "wasm-bindgen",
 ]
@@ -5930,7 +5930,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -6966,7 +6966,7 @@ version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f37a6c354fd28fc9e322ed9bd47e3959576dad28c9d58ea1cf888cce1c7ccb36"
 dependencies = [
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "windows 0.62.2",
  "windows-version",
 ]
@@ -7015,11 +7015,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.31"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57fbff919f794f6ba95147b59dae8081ef492bc1074df2c8b37ce353e448a76c"
+checksum = "9e8694ddce8283bcba300341399ee0ec1700ca7765170f9b03f85e5ec829a35c"
 dependencies = [
- "thiserror-impl 2.0.31",
+ "thiserror-impl 2.0.32",
 ]
 
 [[package]]
@@ -7035,9 +7035,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.31"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "297f3dfdf5dc109245ee931890ac18b1c6f7402c64f9d30f011c9130f85afe1e"
+checksum = "dfb610aeb9fc84e5366be6490386efb0ea1525a3a194ddb143c6b2bfe6478a79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7913,7 +7913,7 @@ dependencies = [
  "rustc-hash 1.1.0",
  "scopeguard",
  "smallvec",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-linux-android-bsd",
@@ -8012,7 +8012,7 @@ dependencies = [
  "scopeguard",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
@@ -8148,7 +8148,7 @@ checksum = "3a4df73e95feddb9ec1a7e9c2ca6323b8c97d5eeeff78d28f1eccdf19c882b24"
 dependencies = [
  "parking_lot",
  "rayon",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "windows 0.61.3",
  "windows-future 0.2.1",
 ]
