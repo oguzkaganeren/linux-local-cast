@@ -133,6 +133,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                 idx += 1;
             }
             "--timeout" => {
+                if has_timeout {
+                    anyhow::bail!("Duplicate --timeout option specified");
+                }
                 let next = args
                     .get(idx + 1)
                     .ok_or_else(|| anyhow::anyhow!("--timeout requires a number of seconds"))?;
@@ -145,6 +148,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                 idx += 2;
             }
             "--network-test" => {
+                if network_test_ip.is_some() {
+                    anyhow::bail!("Duplicate --network-test option specified");
+                }
                 match args.get(idx + 1).map(|s| s.trim()) {
                     Some(next) if !next.is_empty() && !next.starts_with('-') => {
                         network_test_ip = Some(next.to_string());
@@ -153,13 +159,18 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                     _ => anyhow::bail!("--network-test requires a TV IP address"),
                 }
             }
-            "--pin" => match args.get(idx + 1).map(|s| s.trim()) {
-                Some(next) if !next.is_empty() && !next.starts_with('-') => {
-                    pin = Some(next.to_string());
-                    idx += 2;
+            "--pin" => {
+                if pin.is_some() {
+                    anyhow::bail!("Duplicate --pin option specified");
                 }
-                _ => anyhow::bail!("--pin requires a non-empty PIN"),
-            },
+                match args.get(idx + 1).map(|s| s.trim()) {
+                    Some(next) if !next.is_empty() && !next.starts_with('-') => {
+                        pin = Some(next.to_string());
+                        idx += 2;
+                    }
+                    _ => anyhow::bail!("--pin requires a non-empty PIN"),
+                }
+            }
             "--minimized" => {
                 start_minimized = true;
                 idx += 1;
@@ -173,6 +184,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                 idx += 1;
             }
             "--cast" => {
+                if cast_target.is_some() {
+                    anyhow::bail!("Duplicate --cast option specified");
+                }
                 match args.get(idx + 1).map(|s| s.trim()) {
                     Some(next) if !next.is_empty() && !next.starts_with('-') => {
                         cast_target = Some(next.to_string());
@@ -182,7 +196,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                 }
             }
             _ if arg.starts_with("--network-test=") => {
-                let rest = arg.trim_start_matches("--network-test=").trim();
+                if network_test_ip.is_some() {
+                    anyhow::bail!("Duplicate --network-test option specified");
+                }
+                let rest = arg.strip_prefix("--network-test=").unwrap_or("").trim();
                 if rest.is_empty() {
                     anyhow::bail!("--network-test requires a TV IP address");
                 }
@@ -190,7 +207,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                 idx += 1;
             }
             _ if arg.starts_with("--pin=") => {
-                let rest = arg.trim_start_matches("--pin=").trim();
+                if pin.is_some() {
+                    anyhow::bail!("Duplicate --pin option specified");
+                }
+                let rest = arg.strip_prefix("--pin=").unwrap_or("").trim();
                 if rest.is_empty() {
                     anyhow::bail!("--pin requires a non-empty PIN");
                 }
@@ -198,7 +218,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                 idx += 1;
             }
             _ if arg.starts_with("--cast=") => {
-                let rest = arg.trim_start_matches("--cast=").trim();
+                if cast_target.is_some() {
+                    anyhow::bail!("Duplicate --cast option specified");
+                }
+                let rest = arg.strip_prefix("--cast=").unwrap_or("").trim();
                 if rest.is_empty() {
                     anyhow::bail!("--cast requires a TV IP address or name");
                 }
@@ -206,7 +229,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                 idx += 1;
             }
             _ if arg.starts_with("--timeout=") => {
-                let rest = arg.trim_start_matches("--timeout=").trim();
+                if has_timeout {
+                    anyhow::bail!("Duplicate --timeout option specified");
+                }
+                let rest = arg.strip_prefix("--timeout=").unwrap_or("").trim();
                 timeout_secs = rest
                     .parse::<u64>()
                     .map_err(|_| anyhow::anyhow!("Invalid --timeout value '{}'", rest))?
@@ -799,6 +825,22 @@ mod tests {
         assert!(parse_cli_args(&s(&["--no-play"])).is_err());
         assert!(parse_cli_args(&s(&["--timeout", "5"])).is_err());
         assert!(parse_cli_args(&s(&["--json"])).is_err());
+        assert!(parse_cli_args(&s(&["--cast", "a", "--cast", "b"])).is_err());
+        assert!(parse_cli_args(&s(&["--discover", "--timeout", "2", "--timeout=4"])).is_err());
+        assert!(parse_cli_args(&s(&[
+            "--network-test",
+            "192.168.1.50",
+            "--network-test=192.168.1.51"
+        ]))
+        .is_err());
+        assert!(parse_cli_args(&s(&[
+            "--network-test",
+            "192.168.1.50",
+            "--pin",
+            "1234",
+            "--pin=5678"
+        ]))
+        .is_err());
     }
 
     #[test]

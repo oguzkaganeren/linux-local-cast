@@ -65,17 +65,25 @@ impl DiscoveredDevice {
 }
 
 fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
-    let clean = s.trim().trim_start_matches(['v', 'V']);
-    let mut parts = clean.split('.');
+    let trimmed = s.trim();
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = without_v.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
-    let minor = parts.next().unwrap_or("0").parse().ok()?;
-    let patch_raw = parts.next().unwrap_or("0");
-    let patch = patch_raw
-        .split(['-', '+'])
-        .next()
-        .unwrap_or("0")
-        .parse()
-        .ok()?;
+    let minor = match parts.next() {
+        Some(p) => p.parse().ok()?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(p) => p.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor, patch))
 }
 
@@ -443,7 +451,10 @@ mod tests {
         assert_eq!(parse_semver("v2.1.1"), Some((2, 1, 1)));
         assert_eq!(parse_semver("V2.1.1+build42"), Some((2, 1, 1)));
         assert_eq!(parse_semver("2.1.0-rc1+99"), Some((2, 1, 0)));
+        assert_eq!(parse_semver("2.1-rc1"), Some((2, 1, 0)));
         assert_eq!(parse_semver("2.1"), Some((2, 1, 0)));
+        assert_eq!(parse_semver("vv2.1.1"), None);
+        assert_eq!(parse_semver("2.1.1.4"), None);
         assert_eq!(parse_semver("invalid"), None);
     }
 

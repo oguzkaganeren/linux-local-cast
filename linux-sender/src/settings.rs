@@ -460,18 +460,20 @@ pub fn get_pair_token_for(device_id: Option<&str>, target_ip: &str) -> Option<St
 }
 
 pub fn save_pair_token_for(device_id: Option<&str>, target_ip: &str, token: &str) {
+    let token = token.trim();
+    let id = device_id.map(str::trim).filter(|id| !id.is_empty());
     let ip_key = target_ip.trim();
-    if token.is_empty() {
+    if token.is_empty() || (id.is_none() && ip_key.is_empty()) {
         return;
     }
     let mut s = load();
-    if let Some(id) = device_id.map(str::trim).filter(|id| !id.is_empty()) {
+    if let Some(id) = id {
         s.pair_tokens
             .insert(format!("id:{}", id), token.to_string());
         if !ip_key.is_empty() {
             s.pair_tokens.remove(ip_key);
         }
-    } else if !ip_key.is_empty() {
+    } else {
         s.pair_tokens.insert(ip_key.to_string(), token.to_string());
     }
     HAS_PAIR_TOKENS.store(
